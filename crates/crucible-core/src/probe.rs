@@ -1,0 +1,597 @@
+//! Host virtualization capability probing.
+//!
+//! Produces a structured [`HostCapabilities`] report used by both the CLI
+//! (`crucible doctor --json`, QEMU command assembly) and the GUI.
+
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::GraphicsMode;
+
+const KVM_DEVICE_PATH: &str = "/dev/kvm";
+
+const EXTRA_VIRTIOFSD_PATHS: &[&str] = &[
+    "/usr/libexec/virtiofsd",
+    "/usr/lib/virtiofsd",
+    "/usr/lib/qemu/virtiofsd",
+    "/usr/lib64/virtiofsd",
+];
+
+const WELL_KNOWN_OVMF_PAIRS: &[(&str, &str)] = &[
+    (
+        "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+        "/usr/share/edk2/ovmf/OVMF_VARS.fd",
+    ),
+    (
+        "/usr/share/OVMF/OVMF_CODE_4M.fd",
+        "/usr/share/OVMF/OVMF_VARS_4M.fd",
+    ),
+    (
+        "/usr/share/OVMF/OVMF_CODE.fd",
+        "/usr/share/OVMF/OVMF_VARS.fd",
+    ),
+    (
+        "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+        "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+    ),
+    (
+        "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd",
+        "/usr/share/edk2-ovmf/x64/OVMF_VARS.fd",
+    ),
+];
+
+/// KVM kernel acceleration status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvmStatus {
+    /// Device path checked (typically `/dev/kvm`).
+    pub path: PathBuf,
+    /// Whether the device node exists.
+    pub exists: bool,
+    /// Whether the current user can open the device read/write.
+    pub accessible: bool,
+}
+
+/// Discovered host binary and optional version string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryInfo {
+    /// Resolved path to the executable.
+    pub path: PathBuf,
+    /// First line of `--version` output, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// Discovered UEFI (OVMF / EDK2) firmware pair for `x86_64` `q35` guests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OvmfFirmware {
+    /// Read-only UEFI code flash image.
+    pub code: PathBuf,
+    /// Template NVRAM variables image (copied per VM to `ovmf_vars.fd`).
+    pub vars_template: PathBuf,
+    /// Whether this firmware requires SMM / Secure Boot.
+    pub secure_boot: bool,
+}
+
+/// Concrete graphics acceleration backend selected for a VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GraphicsBackend {
+    /// Vulkan Venus (`virtio-vga-gl,blob=true,venus=true`).
+    Venus,
+    /// OpenGL Virgl (`virtio-vga-gl`).
+    Virgl,
+    /// Safe 2D fallback (`virtio-vga`).
+    #[serde(rename = "2d")]
+    Safe2d,
+}
+
+/// Probed host graphics and QEMU display capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphicsCapabilities {
+    /// QEMU supports `virtio-vga-gl` with `venus=true` and `blob=true`.
+    pub venus: bool,
+    /// QEMU supports `virtio-vga-gl` (Virgl 3D).
+    pub virgl: bool,
+    /// Available QEMU `-display` backends (e.g. `gtk`, `sdl`, `egl-headless`, `none`).
+    pub display_backends: Vec<String>,
+    /// Best graphics backend supported by this host (`venus` -> `virgl` -> `2d`).
+    pub recommended: GraphicsBackend,
+}
+
+impl GraphicsCapabilities {
+    /// Compute capabilities from raw QEMU `-device virtio-vga-gl,help` and
+    /// `-display help` outputs.
+    pub fn from_qemu_probe(virtio_vga_gl_help: Option<&str>, display_help: Option<&str>) -> Self {
+        let virgl = virtio_vga_gl_help.is_some();
+        let venus =
+            virtio_vga_gl_help.is_some_and(|out| out.contains("venus=") && out.contains("blob="));
+        let display_backends = display_help.map(parse_display_backends).unwrap_or_default();
+
+        let has_gl_display = display_backends
+            .iter()
+            .any(|b| matches!(b.as_str(), "gtk" | "sdl" | "egl-headless" | "dbus"));
+
+        let recommended = if venus && virgl && has_gl_display {
+            GraphicsBackend::Venus
+        } else if virgl && has_gl_display {
+            GraphicsBackend::Virgl
+        } else {
+            GraphicsBackend::Safe2d
+        };
+
+        Self {
+            venus,
+            virgl,
+            display_backends,
+            recommended,
+        }
+    }
+
+    /// Pick the preferred graphical display backend (`gtk`, then `sdl`).
+    pub fn preferred_window_display(&self) -> Option<&str> {
+        ["gtk", "sdl"]
+            .into_iter()
+            .find(|&candidate| self.display_backends.iter().any(|b| b == candidate))
+    }
+}
+
+/// Complete host virtualization capability report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCapabilities {
+    /// `/dev/kvm` availability and access.
+    pub kvm: KvmStatus,
+    /// `qemu-system-x86_64` binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qemu: Option<BinaryInfo>,
+    /// `qemu-img` binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qemu_img: Option<BinaryInfo>,
+    /// `virtiofsd` binary (for shared folders).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtiofsd: Option<BinaryInfo>,
+    /// `passt` binary (for rootless user-mode networking).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passt: Option<BinaryInfo>,
+    /// Discovered x86_64 OVMF/EDK2 UEFI firmware.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ovmf: Option<OvmfFirmware>,
+    /// Graphics & display capabilities.
+    pub graphics: GraphicsCapabilities,
+}
+
+impl HostCapabilities {
+    /// Probe the current host environment.
+    pub fn probe() -> Self {
+        let kvm = probe_kvm(Path::new(KVM_DEVICE_PATH));
+        let qemu = find_binary("qemu-system-x86_64", &[]).map(probe_binary_version);
+        let qemu_img = find_binary("qemu-img", &[]).map(probe_binary_version);
+        let virtiofsd = find_binary("virtiofsd", EXTRA_VIRTIOFSD_PATHS).map(probe_binary_version);
+        let passt = find_binary("passt", &[]).map(probe_binary_version);
+
+        let qemu_path = qemu.as_ref().map(|b| b.path.as_path());
+        let ovmf = discover_ovmf(qemu_path);
+        let graphics = probe_graphics(qemu_path);
+
+        Self {
+            kvm,
+            qemu,
+            qemu_img,
+            virtiofsd,
+            passt,
+            ovmf,
+            graphics,
+        }
+    }
+
+    /// Whether the minimum requirements to boot a KVM UEFI VM are satisfied.
+    pub fn is_ready_to_boot(&self) -> bool {
+        self.kvm.accessible && self.qemu.is_some() && self.ovmf.is_some()
+    }
+
+    /// Resolve a requested [`GraphicsMode`] against the host's capabilities.
+    pub fn resolve_graphics(&self, requested: GraphicsMode) -> GraphicsBackend {
+        match requested {
+            GraphicsMode::Auto => self.graphics.recommended,
+            GraphicsMode::Venus => GraphicsBackend::Venus,
+            GraphicsMode::Virgl => GraphicsBackend::Virgl,
+            GraphicsMode::Safe2d => GraphicsBackend::Safe2d,
+        }
+    }
+
+    /// Return human-readable warnings for missing or degraded capabilities.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.kvm.exists {
+            out.push("/dev/kvm not found: KVM hardware acceleration is unavailable".into());
+        } else if !self.kvm.accessible {
+            out.push(
+                "/dev/kvm is not read/write accessible: add your user to the 'kvm' group".into(),
+            );
+        }
+        if self.qemu.is_none() {
+            out.push("qemu-system-x86_64 not found in PATH".into());
+        }
+        if self.qemu_img.is_none() {
+            out.push("qemu-img not found in PATH: disk and overlay creation will fail".into());
+        }
+        if self.ovmf.is_none() {
+            out.push("OVMF/EDK2 UEFI firmware for x86_64 not found".into());
+        }
+        if self.virtiofsd.is_none() {
+            out.push("virtiofsd not found: shared folders will be unavailable".into());
+        }
+        if self.passt.is_none() {
+            out.push("passt not found: rootless user-mode networking will be unavailable".into());
+        }
+        out
+    }
+}
+
+fn probe_kvm(path: &Path) -> KvmStatus {
+    let exists = path.exists();
+    let accessible = exists && OpenOptions::new().read(true).write(true).open(path).is_ok();
+    KvmStatus {
+        path: path.to_path_buf(),
+        exists,
+        accessible,
+    }
+}
+
+fn find_binary(name: &str, extra_paths: &[&str]) -> Option<PathBuf> {
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for extra in extra_paths {
+        let candidate = PathBuf::from(extra);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+fn probe_binary_version(path: PathBuf) -> BinaryInfo {
+    let version = Command::new(&path)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| text.lines().next().map(|l| l.trim().to_owned()))
+        .filter(|line| !line.is_empty());
+
+    BinaryInfo { path, version }
+}
+
+fn probe_graphics(qemu_path: Option<&Path>) -> GraphicsCapabilities {
+    let Some(qemu) = qemu_path else {
+        return GraphicsCapabilities::from_qemu_probe(None, None);
+    };
+
+    let gl_help = Command::new(qemu)
+        .args(["-device", "virtio-vga-gl,help"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&out.stderr));
+            combined
+        });
+
+    let display_help = Command::new(qemu)
+        .args(["-display", "help"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+
+    GraphicsCapabilities::from_qemu_probe(gl_help.as_deref(), display_help.as_deref())
+}
+
+fn parse_display_backends(output: &str) -> Vec<String> {
+    let mut backends = Vec::new();
+    let mut in_list = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Available display backend types:") {
+            in_list = true;
+            continue;
+        }
+        if !in_list {
+            continue;
+        }
+        if trimmed.is_empty() {
+            break;
+        }
+        if trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            backends.push(trimmed.to_owned());
+        }
+    }
+    backends
+}
+
+/// Discover x86_64 OVMF firmware from standard QEMU firmware JSON descriptors
+/// and well-known distro paths.
+fn discover_ovmf(qemu_path: Option<&Path>) -> Option<OvmfFirmware> {
+    let mut descriptor_dirs = vec![
+        PathBuf::from("/etc/qemu/firmware"),
+        PathBuf::from("/usr/share/qemu/firmware"),
+    ];
+
+    let qemu_share = qemu_path
+        .and_then(|p| fs::canonicalize(p).ok())
+        .and_then(|p| p.parent()?.parent().map(|root| root.join("share/qemu")));
+
+    if let Some(ref share) = qemu_share {
+        descriptor_dirs.push(share.join("firmware"));
+    }
+
+    if let Some(fw) = discover_ovmf_from_descriptor_dirs(&descriptor_dirs) {
+        return Some(fw);
+    }
+
+    for (code, vars) in WELL_KNOWN_OVMF_PAIRS {
+        let code_path = PathBuf::from(code);
+        let vars_path = PathBuf::from(vars);
+        if code_path.is_file() && vars_path.is_file() {
+            return Some(OvmfFirmware {
+                code: code_path,
+                vars_template: vars_path,
+                secure_boot: false,
+            });
+        }
+    }
+
+    if let Some(share) = qemu_share {
+        let code_path = share.join("edk2-x86_64-code.fd");
+        let vars_path = share.join("edk2-i386-vars.fd");
+        if code_path.is_file() && vars_path.is_file() {
+            return Some(OvmfFirmware {
+                code: code_path,
+                vars_template: vars_path,
+                secure_boot: false,
+            });
+        }
+    }
+
+    None
+}
+
+fn discover_ovmf_from_descriptor_dirs(dirs: &[PathBuf]) -> Option<OvmfFirmware> {
+    let mut fallback_secure: Option<OvmfFirmware> = None;
+
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut json_files: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        json_files.sort();
+
+        for file in json_files {
+            let Ok(raw) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let Some(fw) = parse_firmware_descriptor(&raw) else {
+                continue;
+            };
+            if !fw.code.is_file() || !fw.vars_template.is_file() {
+                continue;
+            }
+            if !fw.secure_boot {
+                return Some(fw);
+            }
+            if fallback_secure.is_none() {
+                fallback_secure = Some(fw);
+            }
+        }
+    }
+
+    fallback_secure
+}
+
+#[derive(Debug, Deserialize)]
+struct FirmwareDescriptor {
+    #[serde(rename = "interface-types", default)]
+    interface_types: Vec<String>,
+    #[serde(default)]
+    mapping: Option<FirmwareMapping>,
+    #[serde(default)]
+    targets: Vec<FirmwareTarget>,
+    #[serde(default)]
+    features: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FirmwareMapping {
+    device: String,
+    executable: Option<FirmwareFile>,
+    #[serde(rename = "nvram-template")]
+    nvram_template: Option<FirmwareFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FirmwareFile {
+    filename: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct FirmwareTarget {
+    architecture: String,
+    #[serde(default)]
+    machines: Vec<String>,
+}
+
+fn parse_firmware_descriptor(raw: &str) -> Option<OvmfFirmware> {
+    let desc: FirmwareDescriptor = serde_json::from_str(raw).ok()?;
+    if !desc.interface_types.iter().any(|t| t == "uefi") {
+        return None;
+    }
+    let matches_x86_q35 = desc.targets.iter().any(|t| {
+        t.architecture == "x86_64"
+            && (t.machines.is_empty() || t.machines.iter().any(|m| m.starts_with("pc-q35")))
+    });
+    if !matches_x86_q35 {
+        return None;
+    }
+
+    let mapping = desc.mapping?;
+    if mapping.device != "flash" {
+        return None;
+    }
+    let code = mapping.executable?.filename;
+    let vars_template = mapping.nvram_template?.filename;
+    let secure_boot = desc
+        .features
+        .iter()
+        .any(|f| f == "requires-smm" || f == "enrolled-keys");
+
+    Some(OvmfFirmware {
+        code,
+        vars_template,
+        secure_boot,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphics_probe_selects_venus_then_virgl_then_2d() {
+        let display_out = "Available display backend types:\nnone\ngtk\nsdl\negl-headless\n\nSome display backends...";
+
+        let venus_help = "virtio-vga-gl options:\n  blob=<bool>\n  venus=<bool>\n";
+        let caps = GraphicsCapabilities::from_qemu_probe(Some(venus_help), Some(display_out));
+        assert!(caps.venus);
+        assert!(caps.virgl);
+        assert_eq!(caps.recommended, GraphicsBackend::Venus);
+        assert_eq!(caps.preferred_window_display(), Some("gtk"));
+
+        let virgl_only = "virtio-vga-gl options:\n  blob=<bool>\n";
+        let caps = GraphicsCapabilities::from_qemu_probe(Some(virgl_only), Some(display_out));
+        assert!(!caps.venus);
+        assert!(caps.virgl);
+        assert_eq!(caps.recommended, GraphicsBackend::Virgl);
+
+        let caps = GraphicsCapabilities::from_qemu_probe(None, Some(display_out));
+        assert!(!caps.venus);
+        assert!(!caps.virgl);
+        assert_eq!(caps.recommended, GraphicsBackend::Safe2d);
+
+        let headless_only = "Available display backend types:\nnone\n";
+        let caps = GraphicsCapabilities::from_qemu_probe(Some(venus_help), Some(headless_only));
+        assert_eq!(caps.recommended, GraphicsBackend::Safe2d);
+        assert_eq!(caps.preferred_window_display(), None);
+    }
+
+    #[test]
+    fn firmware_descriptor_prefers_non_secure_boot_x86_64_uefi() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fw_dir = tmp.path().join("firmware");
+        fs::create_dir_all(&fw_dir).unwrap();
+
+        let sec_code = tmp.path().join("sec-code.fd");
+        let sec_vars = tmp.path().join("sec-vars.fd");
+        let std_code = tmp.path().join("std-code.fd");
+        let std_vars = tmp.path().join("std-vars.fd");
+        for p in [&sec_code, &sec_vars, &std_code, &std_vars] {
+            fs::write(p, b"fw").unwrap();
+        }
+
+        let sec_json = format!(
+            r#"{{
+                "interface-types": ["uefi"],
+                "mapping": {{
+                    "device": "flash",
+                    "executable": {{ "filename": "{}" }},
+                    "nvram-template": {{ "filename": "{}" }}
+                }},
+                "targets": [{{ "architecture": "x86_64", "machines": ["pc-q35-*"] }}],
+                "features": ["requires-smm", "enrolled-keys"]
+            }}"#,
+            sec_code.display(),
+            sec_vars.display()
+        );
+        let std_json = format!(
+            r#"{{
+                "interface-types": ["uefi"],
+                "mapping": {{
+                    "device": "flash",
+                    "executable": {{ "filename": "{}" }},
+                    "nvram-template": {{ "filename": "{}" }}
+                }},
+                "targets": [{{ "architecture": "x86_64", "machines": ["pc-q35-*"] }}],
+                "features": ["acpi-s3"]
+            }}"#,
+            std_code.display(),
+            std_vars.display()
+        );
+
+        fs::write(fw_dir.join("50-edk2-x86_64-secure.json"), sec_json).unwrap();
+        fs::write(fw_dir.join("60-edk2-x86_64.json"), std_json).unwrap();
+
+        let discovered = discover_ovmf_from_descriptor_dirs(&[fw_dir]).unwrap();
+        assert_eq!(discovered.code, std_code);
+        assert_eq!(discovered.vars_template, std_vars);
+        assert!(!discovered.secure_boot);
+    }
+
+    #[test]
+    fn host_capabilities_serializes_cleanly_to_json() {
+        let caps = HostCapabilities {
+            kvm: KvmStatus {
+                path: PathBuf::from("/dev/kvm"),
+                exists: true,
+                accessible: true,
+            },
+            qemu: Some(BinaryInfo {
+                path: PathBuf::from("/usr/bin/qemu-system-x86_64"),
+                version: Some("QEMU emulator version 10.0.0".into()),
+            }),
+            qemu_img: None,
+            virtiofsd: None,
+            passt: None,
+            ovmf: None,
+            graphics: GraphicsCapabilities::from_qemu_probe(None, None),
+        };
+
+        assert!(!caps.is_ready_to_boot());
+        assert_eq!(
+            caps.resolve_graphics(GraphicsMode::Auto),
+            GraphicsBackend::Safe2d
+        );
+        assert_eq!(
+            caps.resolve_graphics(GraphicsMode::Venus),
+            GraphicsBackend::Venus
+        );
+        assert!(!caps.warnings().is_empty());
+
+        let json = serde_json::to_string(&caps).unwrap();
+        let roundtrip: HostCapabilities = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, caps);
+    }
+}

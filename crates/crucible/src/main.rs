@@ -54,6 +54,7 @@ mod tests {
             "--ephemeral",
             "--headless",
             "--safe-2d",
+            "--detach",
         ])
         .unwrap();
         assert!(matches!(
@@ -62,6 +63,8 @@ mod tests {
                 ephemeral: true,
                 headless: true,
                 safe_2d: true,
+                detach: true,
+                detached_supervisor: false,
                 ..
             })
         ));

@@ -80,6 +80,19 @@ pub enum DisplayEvent {
     /// Coalesced notification that a new 2D RGBA frame is ready in the
     /// session's latest-frame mailbox ([`DbusDisplaySession::take_latest_rgba`]).
     RgbaReady,
+    /// Guest hardware cursor bitmap updated (`org.qemu.Display1.Listener.CursorDefine`).
+    ///
+    /// `rgba` is tightly packed RGBA8 (`width * height * 4` bytes). An empty
+    /// cursor (`width == 0 || height == 0`) clears the cursor image.
+    CursorDefine {
+        width: u32,
+        height: u32,
+        hot_x: i32,
+        hot_y: i32,
+        rgba: Vec<u8>,
+    },
+    /// Guest hardware cursor position and visibility (`org.qemu.Display1.Listener.MouseSet`).
+    MouseSet { x: i32, y: i32, visible: bool },
     /// Guest display was disabled (e.g. blanked or powered off).
     Disabled,
     /// Session ended (VM stopped or D-Bus connection closed).
@@ -390,13 +403,54 @@ impl QemuDisplayListener {
         (self.on_event)(DisplayEvent::Disabled);
     }
 
-    fn mouse_set(&self, _x: i32, _y: i32, _on: i32) {}
+    fn mouse_set(&self, x: i32, y: i32, on: i32) {
+        (self.on_event)(DisplayEvent::MouseSet {
+            x,
+            y,
+            visible: on != 0,
+        });
+    }
 
     #[allow(
         clippy::too_many_arguments,
         reason = "exact QEMU D-Bus org.qemu.Display1.Listener.CursorDefine signature"
     )]
-    fn cursor_define(&self, _width: i32, _height: i32, _hot_x: i32, _hot_y: i32, _data: Vec<u8>) {}
+    fn cursor_define(&self, width: i32, height: i32, hot_x: i32, hot_y: i32, data: Vec<u8>) {
+        if width <= 0 || height <= 0 {
+            (self.on_event)(DisplayEvent::CursorDefine {
+                width: 0,
+                height: 0,
+                hot_x: 0,
+                hot_y: 0,
+                rgba: Vec::new(),
+            });
+            return;
+        }
+        let w = width as u32;
+        let h = height as u32;
+        let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if data.len() < expected {
+            return;
+        }
+        // QEMU's QEMUCursor stores host-endian ARGB8888 (`[B, G, R, A]` on
+        // little-endian x86_64); swizzle to RGBA8 for `triton-engine`.
+        let mut rgba = Vec::with_capacity(expected);
+        for px in data[..expected].as_chunks::<4>().0 {
+            let argb = u32::from_ne_bytes(*px);
+            let a = ((argb >> 24) & 0xff) as u8;
+            let r = ((argb >> 16) & 0xff) as u8;
+            let g = ((argb >> 8) & 0xff) as u8;
+            let b = (argb & 0xff) as u8;
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+        (self.on_event)(DisplayEvent::CursorDefine {
+            width: w,
+            height: h,
+            hot_x,
+            hot_y,
+            rgba,
+        });
+    }
 }
 
 /// Separate `org.qemu.Display1.Listener.Unix.ScanoutDMABUF2` extension
@@ -624,17 +678,46 @@ async fn run_dbus_loop(
     let mut scroll_acc_h: i32 = 0;
     let mut last_abs_pos: (u32, u32) = (0, 0);
 
+    // Cache `org.qemu.Display1.Mouse.IsAbsolute` once and keep it updated via
+    // `PropertiesChanged` instead of doing a synchronous D-Bus round-trip on
+    // every single pointer motion event (which stalls the input loop whenever
+    // QEMU's main thread is busy with GPU/virgl work).
+    let mut is_absolute = mouse_proxy
+        .get_property::<bool>("IsAbsolute")
+        .await
+        .unwrap_or(true);
+    let mut is_abs_changes = mouse_proxy
+        .receive_property_changed::<bool>("IsAbsolute")
+        .await;
+
     // Monitor both D-Bus connections for peer closure alongside incoming commands.
     let mut conn_closed = Box::pin(wait_connection_closed(conn.clone()));
     let mut listener_closed = Box::pin(wait_connection_closed(listener_conn.clone()));
+    let mut is_abs_stream_open = true;
+    let mut pending_cmd: Option<DisplayCommand> = None;
 
     loop {
-        let cmd = tokio::select! {
-            _ = &mut conn_closed => break,
-            _ = &mut listener_closed => break,
-            maybe_cmd = cmd_rx.recv() => match maybe_cmd {
-                Some(cmd) => cmd,
-                None => break,
+        let cmd = if let Some(cmd) = pending_cmd.take() {
+            cmd
+        } else {
+            tokio::select! {
+                _ = &mut conn_closed => break,
+                _ = &mut listener_closed => break,
+                changed = futures_util_or_next::next_property(&mut is_abs_changes), if is_abs_stream_open => {
+                    match changed {
+                        Some(change) => {
+                            if let Ok(val) = change.get().await {
+                                is_absolute = val;
+                            }
+                        }
+                        None => is_abs_stream_open = false,
+                    }
+                    continue;
+                }
+                maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                    Some(cmd) => cmd,
+                    None => break,
+                }
             }
         };
 
@@ -660,22 +743,41 @@ async fn run_dbus_loop(
                     let _ = mouse_proxy.call_noreply("Release", &(qbtn,)).await;
                 }
             }
-            DisplayCommand::MouseAbs { x, y } => {
+            DisplayCommand::MouseAbs { mut x, mut y } => {
+                // Coalesce consecutive queued absolute moves so high-rate
+                // pointer input never builds up latency behind QEMU.
+                while let Ok(next) = cmd_rx.try_recv() {
+                    match next {
+                        DisplayCommand::MouseAbs { x: nx, y: ny } => {
+                            x = nx;
+                            y = ny;
+                        }
+                        other => {
+                            pending_cmd = Some(other);
+                            break;
+                        }
+                    }
+                }
                 last_abs_pos = (x, y);
-                let is_abs = mouse_proxy
-                    .get_property::<bool>("IsAbsolute")
-                    .await
-                    .unwrap_or(true);
-                if is_abs {
+                if is_absolute {
                     let _ = mouse_proxy.call_noreply("SetAbsPosition", &(x, y)).await;
                 }
             }
-            DisplayCommand::MouseRel { dx, dy } => {
-                let is_abs = mouse_proxy
-                    .get_property::<bool>("IsAbsolute")
-                    .await
-                    .unwrap_or(false);
-                if is_abs {
+            DisplayCommand::MouseRel { mut dx, mut dy } => {
+                // Coalesce consecutive queued relative deltas into one motion.
+                while let Ok(next) = cmd_rx.try_recv() {
+                    match next {
+                        DisplayCommand::MouseRel { dx: ndx, dy: ndy } => {
+                            dx = dx.saturating_add(ndx);
+                            dy = dy.saturating_add(ndy);
+                        }
+                        other => {
+                            pending_cmd = Some(other);
+                            break;
+                        }
+                    }
+                }
+                if is_absolute {
                     // Guest still uses an absolute tablet device; synthesize
                     // clamped absolute movement so locked pointer still moves.
                     let nx = (last_abs_pos.0 as i64 + i64::from(dx)).max(0) as u32;
@@ -717,7 +819,25 @@ async fn run_dbus_loop(
                     scroll_acc_h += 120;
                 }
             }
-            DisplayCommand::Resize { width, height } => {
+            DisplayCommand::Resize {
+                mut width,
+                mut height,
+            } => {
+                while let Ok(next) = cmd_rx.try_recv() {
+                    match next {
+                        DisplayCommand::Resize {
+                            width: nw,
+                            height: nh,
+                        } => {
+                            width = nw;
+                            height = nh;
+                        }
+                        other => {
+                            pending_cmd = Some(other);
+                            break;
+                        }
+                    }
+                }
                 if width > 0 && height > 0 {
                     tracing::debug!(width, height, "D-Bus Console.SetUIInfo resize request");
                     if let Err(err) = console_proxy
@@ -759,6 +879,16 @@ mod futures_util_or_next {
                 Poll::Ready(Some(Err(_)) | None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             }
+        })
+        .await
+    }
+
+    pub(super) async fn next_property<'a, T: Unpin>(
+        stream: &mut zbus::proxy::PropertyStream<'a, T>,
+    ) -> Option<zbus::proxy::PropertyChanged<'a, T>> {
+        poll_fn(|cx| {
+            use zbus::export::futures_core::Stream as _;
+            Pin::new(&mut *stream).poll_next(cx)
         })
         .await
     }

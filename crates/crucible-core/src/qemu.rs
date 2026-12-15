@@ -119,7 +119,13 @@ pub fn build_qemu_command(
     args.extend(["-accel".into(), "kvm".into()]);
     args.extend(["-cpu".into(), "host".into()]);
     args.extend(["-machine".into(), "q35,memory-backend=mem".into()]);
-    args.extend(["-smp".into(), config.vcpus.to_string()]);
+    args.extend([
+        "-smp".into(),
+        format!(
+            "cpus={},sockets=1,cores={},threads=1",
+            config.vcpus, config.vcpus
+        ),
+    ]);
     args.extend(["-m".into(), format!("{}M", config.memory_mib)]);
     args.extend([
         "-object".into(),
@@ -146,6 +152,9 @@ pub fn build_qemu_command(
     ]);
 
     // Graphics device & display backend.
+    // Note: `drm_native_context=true` is intentionally NOT enabled by default
+    // because Flatpak runtimes with mismatched Mesa break Wayland DMA-BUF
+    // `create_immed` negotiation against guest compositors using native context.
     let vga_device = match graphics_backend {
         GraphicsBackend::Venus => "virtio-vga-gl,blob=true,venus=true,hostmem=4G",
         GraphicsBackend::Virgl => "virtio-vga-gl",
@@ -176,11 +185,14 @@ pub fn build_qemu_command(
         args.extend(["-device".into(), "virtio-mouse-pci".into()]);
     }
 
-    // Primary virtio-blk storage (aio=io_uring, cache.direct=on).
+    // Primary virtio-blk storage (aio=io_uring, cache.direct=on) on a dedicated
+    // IOThread so disk completions never contend with virtio-gpu or D-Bus display
+    // on QEMU's main event loop (BQL).
     if let Some(disk_path) = options.effective_disk.as_ref().or(config.disk.as_ref()) {
         let fmt = options
             .disk_format
             .unwrap_or_else(|| DiskFormat::from_path(disk_path));
+        args.extend(["-object".into(), "iothread,id=io0".into()]);
         args.extend([
             "-drive".into(),
             format!(
@@ -191,7 +203,7 @@ pub fn build_qemu_command(
         ]);
         args.extend([
             "-device".into(),
-            "virtio-blk-pci,drive=disk0,bootindex=1".into(),
+            "virtio-blk-pci,drive=disk0,iothread=io0,bootindex=1".into(),
         ]);
     }
 
@@ -401,6 +413,15 @@ mod tests {
         assert!(
             spec.args
                 .contains(&"virtio-vga-gl,blob=true,venus=true,hostmem=4G".into())
+        );
+        assert!(
+            spec.args
+                .contains(&"cpus=4,sockets=1,cores=4,threads=1".into())
+        );
+        assert!(spec.args.contains(&"iothread,id=io0".into()));
+        assert!(
+            spec.args
+                .contains(&"virtio-blk-pci,drive=disk0,iothread=io0,bootindex=1".into())
         );
         assert!(spec.args.contains(&"gtk,gl=on".into()));
         assert!(spec.args.contains(&"virtio-keyboard-pci".into()));

@@ -419,11 +419,25 @@ impl Drop for VmSupervisor {
     }
 }
 
+/// Check whether a loaded [`RuntimeState`] corresponds to a live QEMU process.
+///
+/// Checks the recorded PID + `/proc/<pid>/stat` start time first. When called
+/// from a separate PID namespace (such as an independent `flatpak run` CLI
+/// invocation), the recorded PID is local to the launching sandbox, so we fall
+/// back to probing the shared `qmp.sock` Unix socket.
+pub fn is_vm_state_alive(state: &RuntimeState, runtime: &RuntimePaths) -> bool {
+    if state.qemu.is_alive() {
+        return true;
+    }
+    runtime.qmp_socket().exists()
+        && QmpClient::connect_with_timeout(&runtime.qmp_socket(), Duration::from_secs(2)).is_ok()
+}
+
 /// Check whether a VM currently has a live QEMU process matching its persisted
 /// process identity.
 pub fn is_vm_running(runtime: &RuntimePaths) -> bool {
     if let Ok(Some(state)) = RuntimeState::load(runtime) {
-        return state.qemu.is_alive();
+        return is_vm_state_alive(&state, runtime);
     }
     false
 }
@@ -470,6 +484,27 @@ pub fn stop_running_vm(runtime: &RuntimePaths, force: bool) -> Result<()> {
                 }
             }
         }
+    } else if runtime.qmp_socket().exists()
+        && let Ok(mut qmp) =
+            QmpClient::connect_with_timeout(&runtime.qmp_socket(), Duration::from_secs(2))
+    {
+        // Cross-PID-namespace fallback (e.g. separate `flatpak run` CLI calls):
+        // drive shutdown over the shared QMP socket and wait for EOF.
+        if force {
+            let _ = qmp.quit();
+            if !qmp.wait_for_close(Duration::from_secs(3)) {
+                return Err(Error::Timeout("QEMU to exit after QMP quit".to_owned()));
+            }
+        } else {
+            let exited =
+                qmp.system_powerdown().is_ok() && qmp.wait_for_close(ACPI_SHUTDOWN_TIMEOUT);
+            if !exited {
+                let _ = qmp.quit();
+                if !qmp.wait_for_close(Duration::from_secs(3)) {
+                    return Err(Error::Timeout("QEMU to exit after QMP quit".to_owned()));
+                }
+            }
+        }
     }
 
     for helper in state.helpers() {
@@ -490,7 +525,7 @@ pub fn cleanup_stale_runtime(runtime: &RuntimePaths) -> Result<()> {
         return Ok(());
     }
     if let Ok(Some(state)) = RuntimeState::load(runtime) {
-        if state.qemu.is_alive() {
+        if is_vm_state_alive(&state, runtime) {
             return Ok(());
         }
         for helper in state.helpers() {

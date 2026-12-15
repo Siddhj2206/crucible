@@ -16,6 +16,7 @@ use crate::config::GraphicsMode;
 const KVM_DEVICE_PATH: &str = "/dev/kvm";
 
 const EXTRA_VIRTIOFSD_PATHS: &[&str] = &[
+    "/app/libexec/virtiofsd",
     "/usr/libexec/virtiofsd",
     "/usr/lib/virtiofsd",
     "/usr/lib/qemu/virtiofsd",
@@ -95,6 +96,10 @@ pub enum GraphicsBackend {
 pub struct GraphicsCapabilities {
     /// QEMU supports `virtio-vga-gl` with `venus=true` and `blob=true`.
     pub venus: bool,
+    /// QEMU supports `virtio-vga-gl` with `drm_native_context=true` and `blob=true`
+    /// (allows native AMDGPU/Intel/Freedreno Mesa drivers in guest without Virgl BQL stalls).
+    #[serde(default)]
+    pub drm_native_context: bool,
     /// QEMU supports `virtio-vga-gl` (Virgl 3D).
     pub virgl: bool,
     /// Whether an accessible DRM render node (`/dev/dri/renderD*`) was found.
@@ -122,6 +127,8 @@ impl GraphicsCapabilities {
         let virgl = virtio_vga_gl_help.is_some();
         let venus =
             virtio_vga_gl_help.is_some_and(|out| out.contains("venus=") && out.contains("blob="));
+        let drm_native_context = virtio_vga_gl_help
+            .is_some_and(|out| out.contains("drm_native_context=") && out.contains("blob="));
         let display_backends = display_help.map(parse_display_backends).unwrap_or_default();
 
         let has_gl_display = display_backends
@@ -138,6 +145,7 @@ impl GraphicsCapabilities {
 
         Self {
             venus,
+            drm_native_context,
             virgl,
             render_node_accessible,
             display_backends,
@@ -260,7 +268,19 @@ fn probe_kvm(path: &Path) -> KvmStatus {
     }
 }
 
+fn is_flatpak() -> bool {
+    env::var_os("FLATPAK_ID").is_some()
+}
+
 fn find_binary(name: &str, extra_paths: &[&str]) -> Option<PathBuf> {
+    if is_flatpak() {
+        for dir in ["/app/bin", "/app/libexec"] {
+            let candidate = Path::new(dir).join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
             let candidate = dir.join(name);
@@ -377,10 +397,11 @@ fn parse_display_backends(output: &str) -> Vec<String> {
 /// Discover x86_64 OVMF firmware from standard QEMU firmware JSON descriptors
 /// and well-known distro paths.
 fn discover_ovmf(qemu_path: Option<&Path>) -> Option<OvmfFirmware> {
-    let mut descriptor_dirs = vec![
-        PathBuf::from("/etc/qemu/firmware"),
-        PathBuf::from("/usr/share/qemu/firmware"),
-    ];
+    let mut descriptor_dirs = Vec::new();
+
+    if is_flatpak() {
+        descriptor_dirs.push(PathBuf::from("/app/share/qemu/firmware"));
+    }
 
     let qemu_share = qemu_path
         .and_then(|p| fs::canonicalize(p).ok())
@@ -390,8 +411,23 @@ fn discover_ovmf(qemu_path: Option<&Path>) -> Option<OvmfFirmware> {
         descriptor_dirs.push(share.join("firmware"));
     }
 
+    descriptor_dirs.push(PathBuf::from("/etc/qemu/firmware"));
+    descriptor_dirs.push(PathBuf::from("/usr/share/qemu/firmware"));
+
     if let Some(fw) = discover_ovmf_from_descriptor_dirs(&descriptor_dirs) {
         return Some(fw);
+    }
+
+    if is_flatpak() {
+        let code_path = PathBuf::from("/app/share/qemu/edk2-x86_64-code.fd");
+        let vars_path = PathBuf::from("/app/share/qemu/edk2-i386-vars.fd");
+        if code_path.is_file() && vars_path.is_file() {
+            return Some(OvmfFirmware {
+                code: code_path,
+                vars_template: vars_path,
+                secure_boot: false,
+            });
+        }
     }
 
     for (code, vars) in WELL_KNOWN_OVMF_PAIRS {

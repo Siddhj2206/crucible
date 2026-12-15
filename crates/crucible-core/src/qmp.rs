@@ -163,6 +163,35 @@ impl QmpClient {
         Ok(())
     }
 
+    /// Wait until QEMU closes the QMP connection (EOF) or `timeout` elapses.
+    ///
+    /// Returns `true` if the peer closed the connection before the deadline.
+    pub fn wait_for_close(&mut self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut line = String::new();
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let _ = self.reader.get_ref().set_read_timeout(Some(remaining));
+            line.clear();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => return true,
+                Ok(_) => continue,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return false;
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+
     /// Attach a peer-to-peer D-Bus display client (`-display dbus,p2p=on`) by
     /// creating a Unix socketpair, passing one end to QEMU via `getfd`
     /// (`SCM_RIGHTS`), and registering it with `add_client(protocol="@dbus-display")`.

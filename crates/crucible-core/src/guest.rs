@@ -71,6 +71,9 @@ pub struct VmStatus {
     pub ephemeral: bool,
     /// Whether the running instance is headless.
     pub headless: bool,
+    /// Whether the running instance uses QEMU's embedded D-Bus display (`-display dbus,p2p=on`).
+    #[serde(default)]
+    pub embedded_display: bool,
     /// Active graphics backend when running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphics_backend: Option<GraphicsBackend>,
@@ -453,6 +456,7 @@ pub fn query_vm_status(name: &str, runtime: &RuntimePaths) -> Result<VmStatus> {
             serial_ready: false,
             ephemeral: false,
             headless: false,
+            embedded_display: false,
             graphics_backend: None,
         });
     };
@@ -484,6 +488,7 @@ pub fn query_vm_status(name: &str, runtime: &RuntimePaths) -> Result<VmStatus> {
         serial_ready: is_serial_ready(runtime),
         ephemeral: rt_state.ephemeral,
         headless: rt_state.headless,
+        embedded_display: rt_state.embedded_display,
         graphics_backend: Some(rt_state.graphics_backend),
     })
 }

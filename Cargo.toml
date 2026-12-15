@@ -11,7 +11,7 @@ publish = false
 [workspace.dependencies]
 # internal
 crucible-core = { path = "crates/crucible-core" }
-# Triton UI stack (override locally with `.cargo/config.toml` [patch] when iterating on ../triton)
+# Triton UI stack (pinned via Cargo.lock)
 triton-design = { git = "https://github.com/projectsolstice/triton.git", branch = "main" }
 triton-engine = { git = "https://github.com/projectsolstice/triton.git", branch = "main" }
 triton-kit = { git = "https://github.com/projectsolstice/triton.git", branch = "main" }
@@ -26,9 +26,11 @@ serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", default-features = false }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false }
+zbus = { version = "6.5", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

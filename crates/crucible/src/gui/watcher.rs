@@ -15,9 +15,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use crucible_core::{
-    BoundedLineBuffer, CreationMode, Error, QmpClient, StorageLayout, VmConfig, VmStatus,
-    create_vm, delete_vm, is_vm_running, mount_shared_folder, query_vm_status, read_serial_log,
-    set_vm_iso, stop_running_vm, verify_ephemeral_overlay,
+    BoundedLineBuffer, CreationMode, DisplayEvent, Error, QmpClient, StorageLayout, VmConfig,
+    VmStatus, create_vm, delete_vm, is_vm_running, mount_shared_folder, query_vm_status,
+    read_serial_log, set_vm_iso, stop_running_vm, verify_ephemeral_overlay,
 };
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use triton_engine::{EventSender, PortalError};
@@ -70,6 +70,8 @@ pub enum GuiEvent {
         purpose: FileDialogPurpose,
         result: Result<Vec<PathBuf>, PortalError>,
     },
+    /// Zero-copy DMA-BUF or 2D display event from a running VM's D-Bus display.
+    Display { vm: String, event: DisplayEvent },
     /// A background VM action or clipboard copy finished.
     ActionCompleted {
         title: String,
@@ -112,6 +114,7 @@ pub fn scan_vms(layout: &StorageLayout) -> Vec<VmSnapshot> {
             serial_ready: false,
             ephemeral: false,
             headless: false,
+            embedded_display: false,
             graphics_backend: None,
         });
 
@@ -564,7 +567,11 @@ pub fn spawn_launch_vm(
         };
 
         let mut cmd = Command::new(&exe);
-        cmd.arg("run").arg(&target).arg("--detach").arg("--json");
+        cmd.arg("run")
+            .arg(&target)
+            .arg("--detach")
+            .arg("--embedded")
+            .arg("--json");
         if ephemeral {
             cmd.arg("--ephemeral");
         }
@@ -699,7 +706,11 @@ pub fn spawn_reset_vm(
                 let exe =
                     std::env::current_exe().map_err(|e| Error::io(PathBuf::from("crucible"), e))?;
                 let mut cmd = Command::new(&exe);
-                cmd.arg("run").arg(&vm).arg("--detach").arg("--json");
+                cmd.arg("run")
+                    .arg(&vm)
+                    .arg("--detach")
+                    .arg("--embedded")
+                    .arg("--json");
                 if recreate_ephemeral {
                     cmd.arg("--ephemeral");
                 }
@@ -869,6 +880,7 @@ pub fn spawn_create_vm(
                 .arg("run")
                 .arg(&params.media_path)
                 .arg("--detach")
+                .arg("--embedded")
                 .arg("--json")
                 .output();
             return match out {
@@ -906,6 +918,7 @@ pub fn spawn_create_vm(
                 cmd.arg("run")
                     .arg(&params.name)
                     .arg("--detach")
+                    .arg("--embedded")
                     .arg("--json");
                 if params.mode == CreationMode::BootDiskImage && params.ephemeral_overlay {
                     cmd.arg("--ephemeral");

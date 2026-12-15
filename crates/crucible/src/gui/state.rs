@@ -11,12 +11,14 @@ use crucible_core::{
     validate_vm_name,
 };
 use triton_engine::{
-    AppCommand, DesktopApp, DesktopWindow, Element, EventSender, FileDialogRequest, FileDropEvent,
-    FileFilter, InputEvent, NodeKey, PortalError, ViewContext, WindowSpec, spawn_file_dialog,
+    AppCommand, BuiltFrame, DesktopApp, DesktopWindow, DragEvent, DragPhase, Element, EventSender,
+    FileDialogRequest, FileDropEvent, FileFilter, ImageStore, InputEvent, InputGrab, NodeKey,
+    PointerButton, PortalError, RawInputEvent, ViewContext, WindowSpec, spawn_file_dialog,
 };
 use triton_kit::{ConsoleLine, ConsoleView, TextInputAction, TextInputState, Theme};
 
 use super::view;
+use super::viewport::ViewportManager;
 use super::watcher::{
     CreateVmParams, FileDialogPurpose, GuiEvent, ScanWorker, SerialStreamHandle, VmSnapshot,
     scan_vms, spawn_create_vm, spawn_delete_vm, spawn_launch_vm, spawn_mount_shared_folder,
@@ -177,6 +179,18 @@ pub enum Msg {
     ClearSerialLog,
     CopySerialLog,
 
+    // Embedded zero-copy VM viewport (#12)
+    GrabViewport {
+        vm: String,
+        lock_pointer: bool,
+    },
+    ReleaseViewportGrab,
+    ToggleViewportTheater,
+    ViewportDrag {
+        vm: String,
+        event: DragEvent,
+    },
+
     // Toast
     DismissToast,
 }
@@ -207,6 +221,10 @@ pub struct CrucibleApp {
     pub serial_lines: Vec<ConsoleLine>,
     pub serial_connected: bool,
 
+    // Embedded zero-copy VM viewports & live sidebar thumbnails (#12)
+    pub viewports: ViewportManager,
+    pub viewport_theater: bool,
+
     // Background event channel, scanner & serial stream handle
     events: Option<EventSender<GuiEvent>>,
     scanner: Option<ScanWorker>,
@@ -227,6 +245,9 @@ impl CrucibleApp {
         let vms = scan_vms(&layout);
         let selected_vm = vms.first().map(|v| v.config.name.clone());
 
+        let mut viewports = ViewportManager::new();
+        viewports.sync_running_vms(&vms, &layout, events.as_ref());
+
         Self {
             theme,
             layout,
@@ -243,6 +264,8 @@ impl CrucibleApp {
             serial_open: false,
             serial_lines: Vec::new(),
             serial_connected: false,
+            viewports,
+            viewport_theater: false,
             events,
             scanner,
             serial_stream: SerialStreamHandle::default(),
@@ -286,7 +309,27 @@ impl CrucibleApp {
         match event {
             GuiEvent::VmsReloaded(vms) => {
                 self.apply_vm_list(vms);
+                let vp_out =
+                    self.viewports
+                        .sync_running_vms(&self.vms, &self.layout, self.events.as_ref());
+                if vp_out.release_grab {
+                    cmds.push(AppCommand::SetInputGrab(None));
+                }
                 self.sync_serial_stream();
+            }
+            GuiEvent::Display { vm, event } => {
+                let disconnected =
+                    matches!(event, crucible_core::DisplayEvent::Disconnected { .. });
+                let vp_out = self.viewports.on_display_event(&vm, event);
+                if !vp_out.dirty {
+                    cmds.clear();
+                }
+                if vp_out.release_grab {
+                    cmds.push(AppCommand::SetInputGrab(None));
+                }
+                if disconnected && let Some(ref scanner) = self.scanner {
+                    scanner.request();
+                }
             }
             GuiEvent::ThemeChanged(theme) => {
                 self.theme = *theme;
@@ -544,6 +587,10 @@ impl DesktopApp for CrucibleApp {
         match msg {
             Msg::SelectVm(name) => {
                 if self.selected_vm.as_deref() != Some(name.as_str()) {
+                    if self.viewports.grabbed_vm.is_some() {
+                        self.viewports.release_grab();
+                        cmds.push(AppCommand::SetInputGrab(None));
+                    }
                     self.selected_vm = Some(name);
                     self.serial_lines.clear();
                     self.serial_connected = false;
@@ -875,6 +922,53 @@ impl DesktopApp for CrucibleApp {
                 cmds.extend(self.show_toast("Copied serial console log".into(), None, false));
             }
 
+            // ── Embedded zero-copy VM viewport (#12) ────────────────────────
+            Msg::GrabViewport { vm, lock_pointer } => {
+                self.viewports.start_grab(vm, lock_pointer);
+                cmds.push(AppCommand::SetInputGrab(Some((
+                    DesktopWindow,
+                    InputGrab {
+                        lock_pointer,
+                        inhibit_shortcuts: true,
+                    },
+                ))));
+            }
+            Msg::ReleaseViewportGrab => {
+                self.viewports.release_grab();
+                cmds.push(AppCommand::SetInputGrab(None));
+            }
+            Msg::ToggleViewportTheater => {
+                self.viewport_theater = !self.viewport_theater;
+                self.viewports.last_viewport_rect = None;
+            }
+            Msg::ViewportDrag { vm, event } => {
+                self.viewports.last_viewport_rect = Some(event.rect);
+                match event.phase {
+                    DragPhase::Start => {
+                        if self.viewports.grabbed_vm.as_deref() != Some(vm.as_str()) {
+                            self.viewports.start_grab(vm.clone(), false);
+                            cmds.push(AppCommand::SetInputGrab(Some((
+                                DesktopWindow,
+                                InputGrab {
+                                    lock_pointer: false,
+                                    inhibit_shortcuts: true,
+                                },
+                            ))));
+                        }
+                        self.viewports.send_abs_pointer(&vm, event.pos, event.rect);
+                        self.viewports
+                            .send_mouse_button(&vm, PointerButton::BTN_LEFT, true);
+                    }
+                    DragPhase::Move => {
+                        self.viewports.send_abs_pointer(&vm, event.pos, event.rect);
+                    }
+                    DragPhase::End | DragPhase::Cancel => {
+                        self.viewports.send_abs_pointer(&vm, event.pos, event.rect);
+                        self.viewports
+                            .send_mouse_button(&vm, PointerButton::BTN_LEFT, false);
+                    }
+                }
+            }
             Msg::DismissToast => {
                 self.toast = None;
                 cmds.push(AppCommand::CancelTimer(GuiTimer::ToastDismiss));
@@ -896,6 +990,30 @@ impl DesktopApp for CrucibleApp {
         }
     }
 
+    fn on_raw_input(
+        &mut self,
+        event: RawInputEvent,
+        _now: Instant,
+    ) -> Vec<AppCommand<DesktopWindow, Self::Timer>> {
+        let released = self
+            .viewports
+            .handle_raw_input(event, self.selected_vm.as_deref());
+        if released {
+            vec![
+                AppCommand::SetInputGrab(None),
+                AppCommand::Redraw(DesktopWindow),
+            ]
+        } else if matches!(event, RawInputEvent::PointerLockChanged { .. }) {
+            vec![AppCommand::Redraw(DesktopWindow)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn sync_images(&mut self, images: &mut ImageStore) {
+        self.viewports.sync_images(images);
+    }
+
     fn on_file_drop(
         &mut self,
         event: FileDropEvent,
@@ -915,6 +1033,14 @@ impl DesktopApp for CrucibleApp {
             }
         }
         cmds
+    }
+
+    fn on_layout(&mut self, frame: &BuiltFrame<Self::Message>, scale: f32, _now: Instant) {
+        if let Some(vm_name) = self.selected_vm.clone()
+            && let Some(rect) = frame.rect_of(view::viewport_surface_key(&vm_name))
+        {
+            self.viewports.update_viewport_layout(&vm_name, rect, scale);
+        }
     }
 }
 

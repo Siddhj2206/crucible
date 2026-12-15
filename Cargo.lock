@@ -318,14 +318,17 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "libc",
+ "notify",
  "png",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
  "toml",
  "tracing",
+ "zbus",
 ]
 
 [[package]]
@@ -1351,7 +1354,19 @@ dependencies = [
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
+ "tokio-macros",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]
@@ -1442,12 +1457,12 @@ dependencies = [
 [[package]]
 name = "triton-design"
 version = "0.1.0"
-source = "git+https://github.com/projectsolstice/triton.git?branch=main#d9de7ad691da0033d5cc4368d0b76a21e70748a3"
+source = "git+https://github.com/projectsolstice/triton.git?branch=main#bf09605a5d8d006dafa33410389522d277b6ba6e"
 
 [[package]]
 name = "triton-engine"
 version = "0.1.0"
-source = "git+https://github.com/projectsolstice/triton.git?branch=main#d9de7ad691da0033d5cc4368d0b76a21e70748a3"
+source = "git+https://github.com/projectsolstice/triton.git?branch=main#bf09605a5d8d006dafa33410389522d277b6ba6e"
 dependencies = [
  "cosmic-text",
  "etagere",
@@ -1472,7 +1487,7 @@ dependencies = [
 [[package]]
 name = "triton-kit"
 version = "0.1.0"
-source = "git+https://github.com/projectsolstice/triton.git?branch=main#d9de7ad691da0033d5cc4368d0b76a21e70748a3"
+source = "git+https://github.com/projectsolstice/triton.git?branch=main#bf09605a5d8d006dafa33410389522d277b6ba6e"
 dependencies = [
  "serde_json",
  "triton-design",
@@ -1547,6 +1562,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

@@ -63,14 +63,30 @@ pub struct ViewportSyncOutcome {
     pub release_grab: bool,
 }
 
-/// Manages embedded zero-copy viewports and live sidebar thumbnails for all
+/// How the guest framebuffer scales inside the viewport canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplayScaleMode {
+    /// Preserve guest aspect ratio, letterboxing if needed (`ImageFit::Contain`).
+    #[default]
+    Fit,
+    /// Stretch guest framebuffer to fill the entire viewport (`ImageFit::Fill`).
+    Fill,
+}
+
+/// Manages embedded zero-copy viewports and live thumbnails for all
 /// running embedded-display VMs in the unified Crucible window.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ViewportManager {
     sessions: HashMap<String, VmViewport>,
     /// Pre-seeded or test-only static thumbnails/frames (no live QEMU session).
     static_frames: HashMap<String, (ImageId, (u32, u32), bool)>,
     pending_removals: Vec<ImageId>,
+
+    /// Automatically resize the guest display (`SetUIInfo`) when the viewport
+    /// changes size (GNOME Boxes / UTM behavior). Defaults to `true`.
+    pub auto_resize: bool,
+    /// Active display scaling mode (`Fit` preserves aspect ratio; `Fill` stretches).
+    pub scale_mode: DisplayScaleMode,
 
     /// VM currently capturing keyboard + pointer input.
     pub grabbed_vm: Option<String>,
@@ -81,7 +97,7 @@ pub struct ViewportManager {
     /// Last known guest-facing viewport rect (for absolute pointer mapping & scroll hit test).
     pub last_viewport_rect: Option<Rect>,
     /// Desired physical-pixel resolution per VM from the latest layout pass,
-    /// applied automatically as soon as the D-Bus display connects or resizes.
+    /// applied automatically when `auto_resize` is enabled.
     desired_resizes: HashMap<String, (u32, u32)>,
 
     // Held keys & mouse buttons for clean synthetic release on grab loss/teardown.
@@ -90,6 +106,27 @@ pub struct ViewportManager {
     // Fractional unaccelerated relative pointer accumulators.
     rel_acc_x: f64,
     rel_acc_y: f64,
+}
+
+impl Default for ViewportManager {
+    fn default() -> Self {
+        Self {
+            sessions: HashMap::new(),
+            static_frames: HashMap::new(),
+            pending_removals: Vec::new(),
+            auto_resize: true,
+            scale_mode: DisplayScaleMode::Fit,
+            grabbed_vm: None,
+            pointer_lock_requested: false,
+            pointer_locked: false,
+            last_viewport_rect: None,
+            desired_resizes: HashMap::new(),
+            held_keys: HashSet::new(),
+            held_buttons: HashSet::new(),
+            rel_acc_x: 0.0,
+            rel_acc_y: 0.0,
+        }
+    }
 }
 
 impl ViewportManager {
@@ -112,20 +149,6 @@ impl ViewportManager {
             .get(vm)
             .and_then(|v| v.resolution)
             .or_else(|| self.static_frames.get(vm).map(|(_, res, _)| *res))
-    }
-
-    /// Whether `vm`'s live viewport is currently backed by a zero-copy DMA-BUF.
-    pub fn is_dmabuf(&self, vm: &str) -> bool {
-        self.sessions
-            .get(vm)
-            .map(|v| v.is_dmabuf)
-            .or_else(|| self.static_frames.get(vm).map(|(_, _, dma)| *dma))
-            .unwrap_or(false)
-    }
-
-    /// Whether `vm` has an active D-Bus display connection.
-    pub fn is_connected(&self, vm: &str) -> bool {
-        self.sessions.get(vm).is_some_and(|v| v.connected) || self.static_frames.contains_key(vm)
     }
 
     /// Inject a synthetic frame for headless screenshot/UI tests.
@@ -247,7 +270,8 @@ impl ViewportManager {
         match event {
             DisplayEvent::Connected => {
                 vp.connected = true;
-                if let Some(&(w, h)) = self.desired_resizes.get(vm)
+                if self.auto_resize
+                    && let Some(&(w, h)) = self.desired_resizes.get(vm)
                     && vp.last_sent_resize != Some((w, h))
                 {
                     vp.last_sent_resize = Some((w, h));
@@ -366,7 +390,8 @@ impl ViewportManager {
     }
 
     /// Update the resolved viewport rectangle and HiDPI scale from `on_layout`
-    /// and automatically request a matching physical-pixel guest resolution.
+    /// and automatically request a matching physical-pixel guest resolution
+    /// when `auto_resize` is enabled.
     pub fn update_viewport_layout(&mut self, vm: &str, rect: Rect, scale: f32) {
         self.last_viewport_rect = Some(rect);
         let eff_scale = if scale.is_finite() && scale > 0.25 {
@@ -374,15 +399,66 @@ impl ViewportManager {
         } else {
             1.0
         };
-        // Even-align physical pixels so GPU/video scanouts avoid odd-dimension
-        // stride quirks, and clamp to sane display bounds.
-        let phys_w = (((rect.w * eff_scale).round().max(0.0) as u32) & !1).min(7680);
-        let phys_h = (((rect.h * eff_scale).round().max(0.0) as u32) & !1).min(4320);
+        // Match `triton-engine`'s exact physical pixel edge rounding so the
+        // guest framebuffer maps 1:1 onto the physical buffer without 1 px
+        // fractional-scale resampling blur.
+        let x0 = (rect.x * eff_scale).round();
+        let y0 = (rect.y * eff_scale).round();
+        let x1 = ((rect.x + rect.w) * eff_scale).round();
+        let y1 = ((rect.y + rect.h) * eff_scale).round();
+        let phys_w = ((x1 - x0).max(0.0) as u32).min(7680);
+        let phys_h = ((y1 - y0).max(0.0) as u32).min(4320);
         if phys_w < 320 || phys_h < 200 {
             return;
         }
         self.desired_resizes.insert(vm.to_owned(), (phys_w, phys_h));
-        self.request_resize(vm, phys_w, phys_h);
+        if self.auto_resize {
+            self.request_resize(vm, phys_w, phys_h);
+        }
+    }
+
+    /// Toggle automatic resize-to-window behavior; when turned on, immediately
+    /// resizes `vm` to match the current viewport dimensions.
+    pub fn set_auto_resize(&mut self, vm: Option<&str>, enabled: bool) {
+        self.auto_resize = enabled;
+        if enabled && let Some(name) = vm {
+            self.force_resize_to_window(name);
+        }
+    }
+
+    /// Force an immediate `SetUIInfo` resize for `vm` matching the last measured
+    /// viewport size (even if the same dimensions were sent previously).
+    pub fn force_resize_to_window(&mut self, vm: &str) {
+        let Some(&(w, h)) = self.desired_resizes.get(vm) else {
+            return;
+        };
+        if let Some(vp) = self.sessions.get_mut(vm) {
+            vp.last_sent_resize = None;
+        }
+        self.request_resize(vm, w, h);
+    }
+
+    /// Switch `vm` to a fixed guest resolution and disable `auto_resize`.
+    pub fn set_fixed_resolution(&mut self, vm: &str, width: u32, height: u32) {
+        self.auto_resize = false;
+        if let Some(vp) = self.sessions.get_mut(vm) {
+            vp.last_sent_resize = None;
+        }
+        self.request_resize(vm, width, height);
+    }
+
+    /// Send a synthetic key chord (e.g. `Ctrl+Alt+Del`, `Ctrl+Alt+F2`, `Super`)
+    /// directly to `vm` via QEMU's D-Bus keyboard interface.
+    pub fn send_key_chord(&self, vm: &str, evdev_codes: &[u32]) {
+        let Some(vp) = self.sessions.get(vm) else {
+            return;
+        };
+        for &code in evdev_codes {
+            vp.session.send(DisplayCommand::KeyPress(code));
+        }
+        for &code in evdev_codes.iter().rev() {
+            vp.session.send(DisplayCommand::KeyRelease(code));
+        }
     }
 
     /// Request the guest display to resize to `(width, height)` if changed.
@@ -451,7 +527,7 @@ impl ViewportManager {
         let Some((gw, gh)) = vp.resolution else {
             return;
         };
-        if let Some((gx, gy)) = map_viewport_to_guest(pos, rect, (gw, gh)) {
+        if let Some((gx, gy)) = map_viewport_to_guest(pos, rect, (gw, gh), self.scale_mode) {
             vp.session.send(DisplayCommand::MouseAbs { x: gx, y: gy });
         }
     }
@@ -626,23 +702,26 @@ fn convert_dmabuf(buf: DisplayDmaBuf) -> Option<DmaBufData> {
     Some(data)
 }
 
-/// Map a window-space pointer position `pos` inside an `ImageFit::Contain`
-/// viewport `rect` to exact guest framebuffer pixel coordinates `(x, y)`.
+/// Map a window-space pointer position `pos` inside a viewport `rect` to exact
+/// guest framebuffer pixel coordinates `(x, y)` respecting [`DisplayScaleMode`].
 pub fn map_viewport_to_guest(
     pos: (f32, f32),
     rect: Rect,
     guest_size: (u32, u32),
+    scale_mode: DisplayScaleMode,
 ) -> Option<(u32, u32)> {
     let (gw, gh) = guest_size;
     if gw == 0 || gh == 0 || rect.w <= 0.0 || rect.h <= 0.0 {
         return None;
     }
-    let contained = triton_engine::image::compute_contain_dst(
-        gw as f32,
-        gh as f32,
-        [rect.x, rect.y, rect.w, rect.h],
-    );
-    let [cx, cy, cw, ch] = contained;
+    let [cx, cy, cw, ch] = match scale_mode {
+        DisplayScaleMode::Fit => triton_engine::image::compute_contain_dst(
+            gw as f32,
+            gh as f32,
+            [rect.x, rect.y, rect.w, rect.h],
+        ),
+        DisplayScaleMode::Fill => [rect.x, rect.y, rect.w, rect.h],
+    };
     if cw <= 0.0 || ch <= 0.0 {
         return None;
     }
@@ -660,14 +739,26 @@ mod tests {
     #[test]
     fn map_viewport_to_guest_respects_contain_letterbox() {
         let rect = Rect::new(100.0, 50.0, 1000.0, 1000.0);
-        let top_left = map_viewport_to_guest((100.0, 268.75), rect, (1920, 1080)).unwrap();
+        let top_left =
+            map_viewport_to_guest((100.0, 268.75), rect, (1920, 1080), DisplayScaleMode::Fit)
+                .unwrap();
         assert_eq!(top_left, (0, 0));
 
-        let center = map_viewport_to_guest((600.0, 550.0), rect, (1920, 1080)).unwrap();
+        let center =
+            map_viewport_to_guest((600.0, 550.0), rect, (1920, 1080), DisplayScaleMode::Fit)
+                .unwrap();
         assert!((center.0 as i32 - 960).abs() <= 1);
         assert!((center.1 as i32 - 540).abs() <= 1);
 
-        let bottom_right = map_viewport_to_guest((1100.0, 831.25), rect, (1920, 1080)).unwrap();
+        let bottom_right =
+            map_viewport_to_guest((1100.0, 831.25), rect, (1920, 1080), DisplayScaleMode::Fit)
+                .unwrap();
         assert_eq!(bottom_right, (1919, 1079));
+
+        // Fill mode maps directly across the full rect with no letterboxing.
+        let fill_top =
+            map_viewport_to_guest((100.0, 50.0), rect, (1920, 1080), DisplayScaleMode::Fill)
+                .unwrap();
+        assert_eq!(fill_top, (0, 0));
     }
 }

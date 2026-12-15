@@ -45,8 +45,11 @@ mod tests {
     };
     use triton_kit::{ConsoleLine, ConsoleView, Theme};
 
-    use super::state::{CrucibleApp, Msg};
+    use super::state::{
+        ActiveMenu, CrucibleApp, KeyChordPreset, LibraryLayout, Msg, PrefsTab, ViewPage,
+    };
     use super::view;
+    use super::viewport::DisplayScaleMode;
     use super::watcher::{FileDialogPurpose, GuiEvent, scan_vms};
 
     fn render_tree_json(app: &CrucibleApp) -> String {
@@ -56,7 +59,7 @@ mod tests {
         let images = ImageStore::new();
         let mut ctx = ViewContext {
             now: Instant::now(),
-            logical_size: (1120, 740),
+            logical_size: (1160, 760),
             scale: 1.0,
             interaction: &interaction,
             text: &mut text_engine,
@@ -67,7 +70,7 @@ mod tests {
         let mut layout = LayoutTree::new();
         let frame = layout.layout_and_paint(
             root,
-            (Some(1120.0), Some(740.0)),
+            (Some(1160.0), Some(760.0)),
             &mut ctx,
             &mut triton_engine::draw::DrawList::default(),
         );
@@ -84,11 +87,12 @@ mod tests {
     fn empty_state_renders_three_instant_creation_flows() {
         let (_tmp, layout) = temp_layout();
         let app = CrucibleApp::new(layout, None, None);
+        assert_eq!(app.page, ViewPage::Library);
         let json = render_tree_json(&app);
-        assert!(json.contains("No virtual machines yet"));
-        assert!(json.contains("Install from ISO"));
+        assert!(json.contains("No virtual machines"));
+        assert!(json.contains("Install ISO"));
         assert!(json.contains("Live ISO"));
-        assert!(json.contains("Boot Disk Image"));
+        assert!(json.contains("Disk Image"));
         assert!(json.contains("\"role\": \"button\""));
     }
 
@@ -106,7 +110,7 @@ mod tests {
         );
         assert!(app.drop_hover);
         let hover_json = render_tree_json(&app);
-        assert!(hover_json.contains("Drop ISO or Disk Image"));
+        assert!(hover_json.contains("Drop image to create VM"));
 
         let _ = app.on_file_drop(
             FileDropEvent::Dropped {
@@ -122,8 +126,8 @@ mod tests {
         assert_eq!(dialog.name.value, "mercury-dev");
 
         let dialog_json = render_tree_json(&app);
-        assert!(dialog_json.contains("New Virtual Machine"));
-        assert!(dialog_json.contains("Ephemeral overlay"));
+        assert!(dialog_json.contains("New VM"));
+        assert!(dialog_json.contains("Ephemeral"));
 
         let _ = app.on_file_drop(
             FileDropEvent::Dropped {
@@ -138,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn vm_detail_shared_folders_networking_serial_drawer_and_live_theme() {
+    fn library_grid_list_preferences_serial_drawer_and_live_theme() {
         let (_tmp, layout) = temp_layout();
         let vm_paths = layout.ensure_vm_dir("mercury").expect("vm dir");
         let mut cfg = VmConfig::new("mercury", CreationMode::BootDiskImage);
@@ -147,9 +151,45 @@ mod tests {
 
         let mut app = CrucibleApp::new(layout.clone(), None, None);
         let now = Instant::now();
-        assert_eq!(app.selected_vm.as_deref(), Some("mercury"));
+        assert_eq!(app.page, ViewPage::Library);
+        assert_eq!(app.library_layout, LibraryLayout::Grid);
 
-        // Toggle Auto SSH and add a custom port forward -> persists to vm.toml.
+        // Library renders card grid and switches cleanly to List mode.
+        let grid_json = render_tree_json(&app);
+        assert!(grid_json.contains("mercury"));
+        let _ = app.update(Msg::ToggleLibraryLayout, now);
+        assert_eq!(app.library_layout, LibraryLayout::List);
+        let list_json = render_tree_json(&app);
+        assert!(list_json.contains("mercury"));
+
+        // Open Preferences modal -> edit vCPUs, RAM, Shared Folders, Networking.
+        let _ = app.update(
+            Msg::OpenPrefs {
+                vm: "mercury".into(),
+                tab: PrefsTab::Resources,
+            },
+            now,
+        );
+        let _ = app.update(
+            Msg::SetVmVcpus {
+                vm: "mercury".into(),
+                vcpus: 6,
+            },
+            now,
+        );
+        let _ = app.update(
+            Msg::SetVmMemory {
+                vm: "mercury".into(),
+                memory_mib: 8192,
+            },
+            now,
+        );
+        let saved = VmConfig::load(&vm_paths.config_file()).expect("reload");
+        assert_eq!(saved.vcpus, 6);
+        assert_eq!(saved.memory_mib, 8192);
+
+        // Network tab: Toggle Auto SSH and add/remove a custom port forward.
+        let _ = app.update(Msg::SetPrefsTab(PrefsTab::Network), now);
         let _ = app.update(Msg::ToggleAutoSsh("mercury".into()), now);
         app.port_input.insert_str("8080:80");
         let _ = app.update(Msg::AddPortForward("mercury".into()), now);
@@ -158,7 +198,6 @@ mod tests {
         assert_eq!(saved.network.port_forwards[0].guest_port, 22);
         assert_eq!(saved.network.port_forwards[1].host_port, 8080);
 
-        // Remove the custom port forward.
         let _ = app.update(
             Msg::RemovePortForward {
                 vm: "mercury".into(),
@@ -170,7 +209,8 @@ mod tests {
         let saved = VmConfig::load(&vm_paths.config_file()).expect("reload");
         assert_eq!(saved.network.port_forwards.len(), 1);
 
-        // Add shared folder via FileDialogResult and toggle RO.
+        // Devices tab: Add shared folder via FileDialogResult and toggle RO.
+        let _ = app.update(Msg::SetPrefsTab(PrefsTab::Devices), now);
         let _ = app.on_background_event(
             GuiEvent::FileDialogResult {
                 purpose: FileDialogPurpose::AddSharedFolder {
@@ -191,7 +231,21 @@ mod tests {
         assert_eq!(saved.shared_folders.len(), 1);
         assert!(saved.shared_folders[0].readonly);
 
-        // Open serial console drawer and stream a batch of lines.
+        let prefs_json = render_tree_json(&app);
+        assert!(prefs_json.contains("mercury"));
+        assert!(prefs_json.contains("projects"));
+        let _ = app.update(Msg::ClosePrefs, now);
+
+        // Open VM display page and stream serial console drawer.
+        let _ = app.update(
+            Msg::OpenVm {
+                vm: "mercury".into(),
+                auto_start: false,
+            },
+            now,
+        );
+        assert_eq!(app.page, ViewPage::Vm("mercury".into()));
+
         let _ = app.update(Msg::ToggleSerialDrawer, now);
         let cmds = app.on_background_event(
             GuiEvent::SerialBatch {
@@ -213,20 +267,17 @@ mod tests {
         let _ = app.on_background_event(GuiEvent::ThemeChanged(Box::new(Theme::light())), now);
         assert_eq!(app.theme.variant, triton_design::color::Variant::Light);
 
-        // Live VM list reload keeps selection and renders full detail + console view.
+        // Reload VM list preserves active VM page and renders serial drawer.
         let reloaded = scan_vms(&layout);
         let _ = app.on_background_event(GuiEvent::VmsReloaded(reloaded), now);
         let json = render_tree_json(&app);
         assert!(json.contains("mercury"));
-        assert!(json.contains("Shared Folders"));
-        assert!(json.contains("Networking"));
         assert!(json.contains("Booting Mercury Linux"));
         assert!(json.contains("\"role\": \"log\""));
-        assert!(json.contains("\"role\": \"switch\""));
     }
 
     #[test]
-    fn embedded_viewport_grab_release_and_theater_mode() {
+    fn embedded_viewport_grab_display_menu_send_keys_and_back_nav() {
         use crucible_core::{GraphicsBackend, VmStatus};
         use std::collections::HashSet;
         use triton_engine::{ImageId, InputGrab, RawInputEvent};
@@ -257,11 +308,39 @@ mod tests {
         app.viewports
             .set_test_frame("mercury-dev", ImageId(42), (1920, 1080), true);
 
+        // Open VM from Library -> enters edge-to-edge Display page.
+        let _ = app.update(
+            Msg::OpenVm {
+                vm: "mercury-dev".into(),
+                auto_start: false,
+            },
+            now,
+        );
         let json = render_tree_json(&app);
-        assert!(json.contains("DMA-BUF Zero-Copy"));
-        assert!(json.contains("1920×1080"));
         assert!(json.contains("Live display for mercury-dev"));
-        assert!(json.contains("Lock Pointer"));
+
+        // Open Display menu -> Resize Guest to Window, Fit/Fill, Fixed presets, Pointer Lock.
+        let _ = app.update(Msg::ToggleMenu(ActiveMenu::Display), now);
+        let menu_json = render_tree_json(&app);
+        assert!(menu_json.contains("Auto-resize"));
+        assert!(menu_json.contains("Fit"));
+        assert!(menu_json.contains("Fill"));
+        assert!(menu_json.contains("Lock Pointer"));
+
+        // Toggle auto-resize off & switch to Fill mode.
+        assert!(app.viewports.auto_resize);
+        let _ = app.update(Msg::ToggleAutoResize, now);
+        assert!(!app.viewports.auto_resize);
+        let _ = app.update(Msg::SetScaleMode(DisplayScaleMode::Fill), now);
+        assert_eq!(app.viewports.scale_mode, DisplayScaleMode::Fill);
+
+        // Open Send Keys menu & send Ctrl+Alt+Del.
+        let _ = app.update(Msg::ToggleMenu(ActiveMenu::SendKeys), now);
+        let keys_json = render_tree_json(&app);
+        assert!(keys_json.contains("Ctrl + Alt + Delete"));
+        assert!(keys_json.contains("Ctrl + Alt + F2 (TTY 2)"));
+        let _ = app.update(Msg::SendKeyChord(KeyChordPreset::CtrlAltDel), now);
+        assert!(app.active_menu.is_none());
 
         // Grab with pointer lock -> issues SetInputGrab(Some(...)); confirmed on PointerLockChanged.
         let cmds = app.update(
@@ -279,9 +358,6 @@ mod tests {
             },
         )))));
         assert_eq!(app.viewports.grabbed_vm.as_deref(), Some("mercury-dev"));
-        assert!(app.viewports.pointer_lock_requested);
-        assert!(!app.viewports.pointer_locked);
-
         let _ = app.on_raw_input(RawInputEvent::PointerLockChanged { locked: true }, now);
         assert!(app.viewports.pointer_locked);
 
@@ -304,11 +380,9 @@ mod tests {
         assert!(app.viewports.grabbed_vm.is_none());
         assert!(!app.viewports.pointer_locked);
 
-        // Toggle Theater mode -> unified full-window viewport with Exit Expand bar.
-        let _ = app.update(Msg::ToggleViewportTheater, now);
-        let theater_json = render_tree_json(&app);
-        assert!(theater_json.contains("Exit Expand"));
-        assert!(theater_json.contains("Live display for mercury-dev"));
+        // Navigate back to Library cleanly.
+        let _ = app.update(Msg::GoLibrary, now);
+        assert_eq!(app.page, ViewPage::Library);
     }
 
     #[test]
@@ -326,14 +400,14 @@ mod tests {
         fs::create_dir_all(&out_dir).expect("create screenshot dir");
 
         let mut renderer = HeadlessRenderer::new().expect("headless GLES3 renderer");
-        let mut session = HeadlessSession::new((1120.0, 740.0), 1.0);
+        let mut session = HeadlessSession::new((1160.0, 760.0), 1.0);
         let now = Instant::now();
 
         let snap = |renderer: &mut HeadlessRenderer,
                     session: &mut HeadlessSession<Msg>,
                     shell: &mut DesktopShell<CrucibleApp>,
                     filename: &str| {
-            session.render_surface(shell, DesktopWindow, SurfaceSize::Fixed(1120, 740));
+            session.render_surface(shell, DesktopWindow, SurfaceSize::Fixed(1160, 760));
             renderer
                 .snap_png(session, out_dir.join(filename))
                 .expect("write png");
@@ -350,24 +424,10 @@ mod tests {
             "01-empty-welcome.png",
         );
 
-        // 2. Drag-and-drop overlay
-        let _ = shell.inner_mut().on_file_drop(
-            FileDropEvent::Entered {
-                pos: (560.0, 370.0),
-            },
-            now,
-        );
-        snap(
-            &mut renderer,
-            &mut session,
-            &mut shell,
-            "02-drop-overlay.png",
-        );
-
-        // 3. New VM creation modal (dropped disk image -> Ephemeral Overlay ON)
+        // 2. New VM creation modal (dropped disk image -> Ephemeral Overlay ON)
         let _ = shell.inner_mut().on_file_drop(
             FileDropEvent::Dropped {
-                pos: (560.0, 370.0),
+                pos: (580.0, 380.0),
                 paths: vec![PathBuf::from("/home/user/images/mercury-os.img")],
             },
             now,
@@ -376,11 +436,11 @@ mod tests {
             &mut renderer,
             &mut session,
             &mut shell,
-            "03-create-dialog.png",
+            "02-create-dialog.png",
         );
         let _ = shell.inner_mut().update(Msg::CloseCreateDialog, now);
 
-        // 4. Populate realistic VMs (running Mercury + stopped Fedora) + open Serial Drawer (Dark)
+        // Populate realistic VMs (running Mercury + stopped Fedora + stopped Ubuntu Live)
         let mut mercury = VmConfig::new("mercury-dev", CreationMode::BootDiskImage);
         mercury.vcpus = 6;
         mercury.memory_mib = 8192;
@@ -407,10 +467,17 @@ mod tests {
         });
 
         let mut fedora = VmConfig::new("fedora-42", CreationMode::InstallFromIso);
+        fedora.vcpus = 4;
+        fedora.memory_mib = 4096;
         fedora.disk = Some(PathBuf::from("disk.qcow2"));
         fedora.iso = Some(PathBuf::from(
             "/home/user/Downloads/Fedora-Workstation-42.iso",
         ));
+
+        let mut arch_live = VmConfig::new("arch-live", CreationMode::LiveIso);
+        arch_live.vcpus = 4;
+        arch_live.memory_mib = 4096;
+        arch_live.iso = Some(PathBuf::from("/home/user/Downloads/archlinux-2026.iso"));
 
         let mut active_shares = HashSet::new();
         active_shares.insert("mercury".to_owned());
@@ -450,11 +517,69 @@ mod tests {
                 stale_overlay: false,
                 active_shares: HashSet::new(),
             },
+            super::watcher::VmSnapshot {
+                config: arch_live,
+                status: VmStatus {
+                    name: "arch-live".into(),
+                    state: "stopped".into(),
+                    pid: None,
+                    display_size: None,
+                    guest_agent: false,
+                    serial_ready: false,
+                    ephemeral: false,
+                    headless: false,
+                    embedded_display: false,
+                    graphics_backend: None,
+                },
+                stale_overlay: false,
+                active_shares: HashSet::new(),
+            },
         ];
 
         let _ = shell
             .inner_mut()
             .on_background_event(GuiEvent::VmsReloaded(snapshots), now);
+
+        // 3. Library Grid view (Dark)
+        snap(
+            &mut renderer,
+            &mut session,
+            &mut shell,
+            "03-library-grid-dark.png",
+        );
+
+        // 4. Library List view (Dark)
+        let _ = shell.inner_mut().update(Msg::ToggleLibraryLayout, now);
+        snap(
+            &mut renderer,
+            &mut session,
+            &mut shell,
+            "04-library-list-dark.png",
+        );
+        let _ = shell.inner_mut().update(Msg::ToggleLibraryLayout, now);
+
+        // 5. Edge-to-edge VM Display view + Display/Resize menu open + Serial Drawer
+        let _ = shell.inner_mut().update(
+            Msg::OpenVm {
+                vm: "mercury-dev".into(),
+                auto_start: false,
+            },
+            now,
+        );
+        // First render populates trigger rects for anchored popover placement.
+        session.render_surface(&mut shell, DesktopWindow, SurfaceSize::Fixed(1160, 760));
+        let _ = shell
+            .inner_mut()
+            .update(Msg::ToggleMenu(ActiveMenu::Display), now);
+        snap(
+            &mut renderer,
+            &mut session,
+            &mut shell,
+            "05-vm-display-menu.png",
+        );
+        let _ = shell.inner_mut().update(Msg::CloseMenu, now);
+
+        // 6. VM Display with Serial Console drawer open
         shell.inner_mut().serial_open = true;
         shell.inner_mut().serial_connected = true;
         shell.inner_mut().serial_lines = vec![
@@ -468,20 +593,37 @@ mod tests {
             &mut renderer,
             &mut session,
             &mut shell,
-            "04-vm-detail-dark.png",
+            "06-vm-display-serial.png",
         );
 
-        // 5. Same VM detail following Triton Light theme (settled after theme switch)
+        // 7. VM Preferences modal (Resources tab)
+        let _ = shell.inner_mut().update(
+            Msg::OpenPrefs {
+                vm: "mercury-dev".into(),
+                tab: PrefsTab::Resources,
+            },
+            now,
+        );
+        snap(
+            &mut renderer,
+            &mut session,
+            &mut shell,
+            "07-vm-prefs-resources.png",
+        );
+
+        // 8. Library Grid in Light theme
+        let _ = shell.inner_mut().update(Msg::ClosePrefs, now);
+        let _ = shell.inner_mut().update(Msg::GoLibrary, now);
         let _ = shell
             .inner_mut()
             .on_background_event(GuiEvent::ThemeChanged(Box::new(Theme::light())), now);
-        session.render_surface(&mut shell, DesktopWindow, SurfaceSize::Fixed(1120, 740));
+        session.render_surface(&mut shell, DesktopWindow, SurfaceSize::Fixed(1160, 760));
         session.advance(std::time::Duration::from_secs(1));
         snap(
             &mut renderer,
             &mut session,
             &mut shell,
-            "05-vm-detail-light.png",
+            "08-library-grid-light.png",
         );
     }
 }

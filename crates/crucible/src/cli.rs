@@ -1,0 +1,877 @@
+//! Agent-first CLI subcommands, JSON output formatting, and predictable exit codes.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use crucible_core::{
+    CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, Error, GraphicsMode, HostCapabilities,
+    LaunchOptions, PortForward, PortProtocol, QmpClient, SharedFolder, StorageLayout, VmConfig,
+    VmStatus, VmSupervisor, cleanup_runtime_files, create_sparse_qcow2, exec_in_guest,
+    follow_serial, is_vm_running, prepare_ovmf_vars, query_vm_status, read_serial_log,
+    recreate_ephemeral_overlay, stop_running_vm, verify_ephemeral_overlay,
+};
+use serde::Serialize;
+
+/// Predictable CLI exit codes documented in `SKILL.md`.
+pub mod exit_code {
+    /// Success.
+    pub const OK: u8 = 0;
+    /// General runtime or I/O error.
+    pub const GENERAL: u8 = 1;
+    /// Invalid arguments or configuration validation error.
+    pub const INVALID: u8 = 2;
+    /// Requested VM or required host capability not found.
+    pub const NOT_FOUND: u8 = 3;
+    /// VM state conflict (e.g. already running or not running).
+    pub const STATE: u8 = 4;
+}
+
+/// Map a `crucible_core::Error` to a predictable process exit code.
+pub fn error_to_exit_code(err: &Error) -> u8 {
+    match err {
+        Error::InvalidVmName { .. } | Error::Validation(_) => exit_code::INVALID,
+        Error::VmNotFound(_) | Error::MissingCapability(_) => exit_code::NOT_FOUND,
+        Error::VmState { .. } | Error::VmAlreadyExists(_) | Error::StaleOverlay { .. } => {
+            exit_code::STATE
+        }
+        _ => exit_code::GENERAL,
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "crucible",
+    version,
+    about = "Fast, lightweight, Wayland-native Linux VM manager and agent-first CLI"
+)]
+pub struct Cli {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliGraphicsMode {
+    Auto,
+    Venus,
+    Virgl,
+    #[value(name = "2d")]
+    Safe2d,
+}
+
+impl From<CliGraphicsMode> for GraphicsMode {
+    fn from(value: CliGraphicsMode) -> Self {
+        match value {
+            CliGraphicsMode::Auto => Self::Auto,
+            CliGraphicsMode::Venus => Self::Venus,
+            CliGraphicsMode::Virgl => Self::Virgl,
+            CliGraphicsMode::Safe2d => Self::Safe2d,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Show Crucible environment and host virtualization capabilities.
+    Doctor,
+
+    /// List all configured VMs and their live state.
+    List,
+
+    /// Create a new VM configuration and (when installing from ISO) sparse qcow2 disk.
+    Create {
+        /// Unique VM name.
+        name: String,
+        /// ISO image path (creates an install-from-iso VM unless --live is set).
+        #[arg(long)]
+        iso: Option<PathBuf>,
+        /// Existing disk image path (.img or .qcow2) for boot-disk-image mode.
+        #[arg(long)]
+        disk: Option<PathBuf>,
+        /// Boot as a throwaway live ISO with no persistent disk.
+        #[arg(long)]
+        live: bool,
+        /// Sparse disk size in GiB (for install-from-iso mode).
+        #[arg(long, default_value_t = 32)]
+        size_gib: u64,
+        /// Number of vCPUs.
+        #[arg(long, default_value_t = DEFAULT_VCPUS)]
+        vcpus: u32,
+        /// Guest RAM in MiB.
+        #[arg(long, default_value_t = DEFAULT_MEMORY_MIB)]
+        memory_mib: u64,
+        /// Graphics acceleration mode.
+        #[arg(long, value_enum, default_value_t = CliGraphicsMode::Auto)]
+        graphics: CliGraphicsMode,
+        /// Disable networking (`passt`).
+        #[arg(long)]
+        offline: bool,
+        /// Port forward in `host:guest` or `host:guest/udp` format (repeatable).
+        #[arg(long = "port")]
+        ports: Vec<String>,
+        /// Shared folder in `host_path:tag` or `host_path:tag:ro` format (repeatable).
+        #[arg(long = "share")]
+        shares: Vec<String>,
+    },
+
+    /// Remove a VM's persistent data and runtime state.
+    Rm {
+        /// VM name.
+        vm: String,
+        /// Stop the VM first if it is currently running.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Boot a named VM or a direct disk/ISO image path.
+    Run {
+        /// Named VM or path to an `.iso`, `.img`, or `.qcow2` file.
+        target: String,
+        /// Boot via a fresh ephemeral qcow2 overlay (discarding previous overlay state).
+        #[arg(long)]
+        ephemeral: bool,
+        /// Run without a graphical window (`-display none`).
+        #[arg(long)]
+        headless: bool,
+        /// Force safe 2D graphics (`virtio-vga`), bypassing 3D acceleration.
+        #[arg(long)]
+        safe_2d: bool,
+    },
+
+    /// Stop a running VM (graceful ACPI shutdown by default, or --force kill).
+    Stop {
+        /// VM name.
+        vm: String,
+        /// Force-kill QEMU and helper processes immediately.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Show honest live status for a VM (state, display_size, guest_agent, serial_ready).
+    Status {
+        /// VM name.
+        vm: String,
+    },
+
+    /// Read or follow a VM's serial console output.
+    Console {
+        /// VM name.
+        vm: String,
+        /// Print only the last N lines of the serial log.
+        #[arg(long)]
+        tail: Option<usize>,
+        /// Stream live output from `serial.sock`.
+        #[arg(long)]
+        follow: bool,
+    },
+
+    /// Capture a PNG screenshot of a running VM with exact pixel dimensions.
+    Screenshot {
+        /// VM name.
+        vm: String,
+        /// Output PNG file path (defaults to `<state_dir>/<vm>/screenshot.png`).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Execute a command inside a running VM (QGA first, SSH-over-passt fallback).
+    Exec {
+        /// VM name.
+        vm: String,
+        /// SSH username used if falling back to SSH-over-passt.
+        #[arg(long)]
+        user: Option<String>,
+        /// Command and arguments to run inside the guest.
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct DoctorReport {
+    app: &'static str,
+    ready: bool,
+    storage: StorageLayout,
+    capabilities: HostCapabilities,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct VmListEntry {
+    name: String,
+    mode: CreationMode,
+    vcpus: u32,
+    memory_mib: u64,
+    state: String,
+    pid: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorReport {
+    error: String,
+    code: u8,
+}
+
+/// Run the parsed CLI command and return a predictable [`ExitCode`].
+pub fn dispatch(cli: Cli) -> ExitCode {
+    let as_json = cli.json;
+    match run_command(cli) {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            let code = error_to_exit_code(&err);
+            if as_json {
+                let report = ErrorReport {
+                    error: err.to_string(),
+                    code,
+                };
+                if let Ok(text) = serde_json::to_string_pretty(&report) {
+                    println!("{text}");
+                }
+            } else {
+                eprintln!("error: {err}");
+            }
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn run_command(cli: Cli) -> crucible_core::Result<u8> {
+    let as_json = cli.json;
+    let Some(command) = cli.command else {
+        tracing::info!(app = crucible_core::APP_ID, "GUI not implemented yet");
+        println!(
+            "crucible {} (triton-engine/triton-kit wired; GUI coming in Phase 2)",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(exit_code::OK);
+    };
+
+    match command {
+        Command::Doctor => cmd_doctor(as_json),
+        Command::List => cmd_list(as_json),
+        Command::Create {
+            name,
+            iso,
+            disk,
+            live,
+            size_gib,
+            vcpus,
+            memory_mib,
+            graphics,
+            offline,
+            ports,
+            shares,
+        } => cmd_create(
+            CreateArgs {
+                name,
+                iso,
+                disk,
+                live,
+                size_gib,
+                vcpus,
+                memory_mib,
+                graphics: graphics.into(),
+                offline,
+                ports,
+                shares,
+            },
+            as_json,
+        ),
+        Command::Rm { vm, force } => cmd_rm(&vm, force, as_json),
+        Command::Run {
+            target,
+            ephemeral,
+            headless,
+            safe_2d,
+        } => cmd_run(&target, ephemeral, headless, safe_2d, as_json),
+        Command::Stop { vm, force } => cmd_stop(&vm, force, as_json),
+        Command::Status { vm } => cmd_status(&vm, as_json),
+        Command::Console { vm, tail, follow } => cmd_console(&vm, tail, follow, as_json),
+        Command::Screenshot { vm, output } => cmd_screenshot(&vm, output, as_json),
+        Command::Exec { vm, user, cmd } => cmd_exec(&vm, user.as_deref(), &cmd, as_json),
+    }
+}
+
+fn cmd_doctor(as_json: bool) -> crucible_core::Result<u8> {
+    let storage = StorageLayout::from_env()?;
+    let capabilities = HostCapabilities::probe();
+    let warnings = capabilities.warnings();
+    let report = DoctorReport {
+        app: crucible_core::APP_ID,
+        ready: capabilities.is_ready_to_boot(),
+        storage,
+        capabilities,
+        warnings,
+    };
+
+    if as_json {
+        print_json(&report)?;
+        return Ok(exit_code::OK);
+    }
+
+    println!(
+        "crucible {} — host check ({})",
+        env!("CARGO_PKG_VERSION"),
+        if report.ready { "ready" } else { "not ready" }
+    );
+    println!("  data dir:   {}", report.storage.data_dir.display());
+    println!("  state dir:  {}", report.storage.state_dir.display());
+    println!(
+        "  kvm:        {} ({})",
+        report.capabilities.kvm.path.display(),
+        if report.capabilities.kvm.accessible {
+            "rw"
+        } else if report.capabilities.kvm.exists {
+            "no access"
+        } else {
+            "missing"
+        }
+    );
+    print_binary("qemu", report.capabilities.qemu.as_ref());
+    print_binary("qemu-img", report.capabilities.qemu_img.as_ref());
+    print_binary("virtiofsd", report.capabilities.virtiofsd.as_ref());
+    print_binary("passt", report.capabilities.passt.as_ref());
+    match &report.capabilities.ovmf {
+        Some(ovmf) => println!("  ovmf:       {}", ovmf.code.display()),
+        None => println!("  ovmf:       missing"),
+    }
+    println!(
+        "  graphics:   recommended={:?} (venus={}, virgl={}, displays=[{}])",
+        report.capabilities.graphics.recommended,
+        report.capabilities.graphics.venus,
+        report.capabilities.graphics.virgl,
+        report.capabilities.graphics.display_backends.join(", ")
+    );
+    if !report.warnings.is_empty() {
+        println!("warnings:");
+        for w in &report.warnings {
+            println!("  - {w}");
+        }
+    }
+    Ok(exit_code::OK)
+}
+
+fn cmd_list(as_json: bool) -> crucible_core::Result<u8> {
+    let layout = StorageLayout::from_env()?;
+    let names = layout.list_vm_names()?;
+    let mut entries = Vec::with_capacity(names.len());
+
+    for name in names {
+        let vm_paths = layout.vm_paths(&name)?;
+        let rt_paths = layout.runtime_paths(&name)?;
+        let cfg = VmConfig::load(&vm_paths.config_file())?;
+        let status = query_vm_status(&name, &rt_paths)?;
+        entries.push(VmListEntry {
+            name: cfg.name,
+            mode: cfg.mode,
+            vcpus: cfg.vcpus,
+            memory_mib: cfg.memory_mib,
+            state: status.state,
+            pid: status.pid,
+        });
+    }
+
+    if as_json {
+        print_json(&entries)?;
+    } else if entries.is_empty() {
+        println!("No VMs configured. Run `crucible create <name> ...` to create one.");
+    } else {
+        println!(
+            "{:<20} {:<16} {:<6} {:<10} STATE",
+            "NAME", "MODE", "VCPUS", "RAM(MiB)"
+        );
+        for e in &entries {
+            println!(
+                "{:<20} {:<16} {:<6} {:<10} {}",
+                e.name,
+                format!("{:?}", e.mode),
+                e.vcpus,
+                e.memory_mib,
+                e.state
+            );
+        }
+    }
+    Ok(exit_code::OK)
+}
+
+struct CreateArgs {
+    name: String,
+    iso: Option<PathBuf>,
+    disk: Option<PathBuf>,
+    live: bool,
+    size_gib: u64,
+    vcpus: u32,
+    memory_mib: u64,
+    graphics: GraphicsMode,
+    offline: bool,
+    ports: Vec<String>,
+    shares: Vec<String>,
+}
+
+fn cmd_create(args: CreateArgs, as_json: bool) -> crucible_core::Result<u8> {
+    let layout = StorageLayout::from_env()?;
+    let vm_paths = layout.vm_paths(&args.name)?;
+    if vm_paths.config_file().exists() {
+        return Err(Error::VmAlreadyExists(args.name));
+    }
+
+    let mode = if args.live {
+        CreationMode::LiveIso
+    } else if args.disk.is_some() {
+        CreationMode::BootDiskImage
+    } else {
+        CreationMode::InstallFromIso
+    };
+
+    let mut cfg = VmConfig::new(args.name.clone(), mode);
+    cfg.vcpus = args.vcpus;
+    cfg.memory_mib = args.memory_mib;
+    cfg.graphics = args.graphics;
+    cfg.network.online = !args.offline;
+    cfg.iso = args.iso;
+
+    for spec in &args.ports {
+        cfg.network.port_forwards.push(parse_port_forward(spec)?);
+    }
+    for spec in &args.shares {
+        cfg.shared_folders.push(parse_shared_folder(spec)?);
+    }
+
+    match mode {
+        CreationMode::InstallFromIso => {
+            let caps = HostCapabilities::probe();
+            let qemu_img = caps
+                .qemu_img
+                .as_ref()
+                .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
+            let disk_path = vm_paths.disk_file();
+            cfg.disk = Some(disk_path.clone());
+            cfg.validate()?;
+            layout.ensure_vm_dir(&args.name)?;
+            create_sparse_qcow2(&qemu_img.path, &disk_path, args.size_gib)?;
+        }
+        CreationMode::BootDiskImage => {
+            cfg.disk = args.disk;
+            cfg.validate()?;
+            layout.ensure_vm_dir(&args.name)?;
+        }
+        CreationMode::LiveIso => {
+            cfg.validate()?;
+            layout.ensure_vm_dir(&args.name)?;
+        }
+    }
+
+    cfg.save(&vm_paths.config_file())?;
+
+    if as_json {
+        print_json(&cfg)?;
+    } else {
+        println!(
+            "created VM '{}' ({:?}) at {}",
+            cfg.name,
+            cfg.mode,
+            vm_paths.config_file().display()
+        );
+    }
+    Ok(exit_code::OK)
+}
+
+fn cmd_rm(vm: &str, force: bool, as_json: bool) -> crucible_core::Result<u8> {
+    let layout = StorageLayout::from_env()?;
+    let vm_paths = layout.vm_paths(vm)?;
+    let rt_paths = layout.runtime_paths(vm)?;
+
+    if !vm_paths.dir().exists() && !rt_paths.dir().exists() {
+        return Err(Error::VmNotFound(vm.to_owned()));
+    }
+
+    if is_vm_running(&rt_paths) {
+        if !force {
+            return Err(Error::VmState {
+                name: vm.to_owned(),
+                message: "VM is running; pass --force to stop and remove it".into(),
+            });
+        }
+        stop_running_vm(&rt_paths, true)?;
+    }
+
+    if vm_paths.dir().exists() {
+        fs::remove_dir_all(vm_paths.dir()).map_err(|e| Error::io(vm_paths.dir(), e))?;
+    }
+    if rt_paths.dir().exists() {
+        fs::remove_dir_all(rt_paths.dir()).map_err(|e| Error::io(rt_paths.dir(), e))?;
+    }
+
+    if as_json {
+        print_json(&serde_json::json!({ "removed": vm }))?;
+    } else {
+        println!("removed VM '{vm}'");
+    }
+    Ok(exit_code::OK)
+}
+
+fn cmd_run(
+    target: &str,
+    ephemeral: bool,
+    headless: bool,
+    safe_2d: bool,
+    as_json: bool,
+) -> crucible_core::Result<u8> {
+    let layout = StorageLayout::from_env()?;
+    let caps = HostCapabilities::probe();
+    let ovmf = caps
+        .ovmf
+        .as_ref()
+        .ok_or_else(|| Error::MissingCapability("OVMF/EDK2 UEFI firmware not found".into()))?;
+
+    let target_path = Path::new(target);
+    let (cfg, vm_paths, rt_paths, is_ephemeral) = if target_path.is_file() {
+        let stem = target_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vm")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>();
+        let vm_name = if stem.is_empty()
+            || !stem
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            format!("run-{stem}")
+        } else {
+            stem
+        };
+        let is_iso = target_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("iso"));
+
+        let mut cfg = VmConfig::new(
+            vm_name.clone(),
+            if is_iso {
+                CreationMode::LiveIso
+            } else {
+                CreationMode::BootDiskImage
+            },
+        );
+        if is_iso {
+            cfg.iso = Some(target_path.to_path_buf());
+        } else {
+            cfg.disk = Some(target_path.to_path_buf());
+        }
+        let rt_paths = layout.ensure_runtime_dir(&vm_name)?;
+        (cfg, None, rt_paths, true)
+    } else {
+        let vm_paths = layout.vm_paths(target)?;
+        if !vm_paths.config_file().exists() {
+            return Err(Error::VmNotFound(target.to_owned()));
+        }
+        let cfg = VmConfig::load(&vm_paths.config_file())?;
+        let rt_paths = layout.ensure_runtime_dir(&cfg.name)?;
+        let eph = ephemeral || cfg.mode == CreationMode::LiveIso;
+        (cfg, Some(vm_paths), rt_paths, eph)
+    };
+
+    // Prepare OVMF vars file.
+    let ovmf_vars = match (&vm_paths, is_ephemeral) {
+        (Some(vp), false) => {
+            let p = vp.ovmf_vars_file();
+            prepare_ovmf_vars(&ovmf.vars_template, &p, false)?;
+            p
+        }
+        _ => {
+            let p = rt_paths.runtime_ovmf_vars_file();
+            prepare_ovmf_vars(&ovmf.vars_template, &p, true)?;
+            p
+        }
+    };
+
+    // Prepare effective disk (recreating ephemeral overlay when requested or stale).
+    let effective_disk = if let Some(backing) = &cfg.disk {
+        if is_ephemeral || cfg.mode == CreationMode::BootDiskImage {
+            let qemu_img = caps
+                .qemu_img
+                .as_ref()
+                .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
+            let overlay_path = vm_paths
+                .as_ref()
+                .map(|vp| vp.overlay_file())
+                .unwrap_or_else(|| rt_paths.dir().join("overlay.qcow2"));
+            let meta_path = rt_paths.ephemeral_meta_file();
+
+            let needs_recreate = is_ephemeral
+                || match verify_ephemeral_overlay(&overlay_path, &meta_path) {
+                    Ok(true) => false,
+                    Ok(false) => true,
+                    Err(Error::StaleOverlay { .. }) => true,
+                    Err(e) => return Err(e),
+                };
+
+            if needs_recreate {
+                recreate_ephemeral_overlay(&qemu_img.path, backing, &overlay_path, &meta_path)?;
+            }
+            Some(overlay_path)
+        } else {
+            Some(backing.clone())
+        }
+    } else {
+        None
+    };
+
+    let launch_opts = LaunchOptions {
+        headless,
+        safe_2d,
+        effective_disk,
+        disk_format: None,
+        ovmf_vars,
+    };
+
+    let supervisor =
+        VmSupervisor::spawn(&cfg, &caps, rt_paths.clone(), &launch_opts, is_ephemeral)?;
+    if as_json {
+        print_json(supervisor.state())?;
+    } else {
+        println!(
+            "running VM '{}' (pid={}, graphics={:?}, headless={}, ephemeral={})",
+            cfg.name,
+            supervisor.state().qemu_pid,
+            supervisor.state().graphics_backend,
+            headless,
+            is_ephemeral
+        );
+    }
+
+    let status = supervisor.wait()?;
+    if is_ephemeral && vm_paths.is_none() {
+        cleanup_runtime_files(&rt_paths);
+    }
+
+    if status.success() {
+        Ok(exit_code::OK)
+    } else {
+        Ok(exit_code::GENERAL)
+    }
+}
+
+fn cmd_stop(vm: &str, force: bool, as_json: bool) -> crucible_core::Result<u8> {
+    let layout = StorageLayout::from_env()?;
+    let rt_paths = layout.runtime_paths(vm)?;
+
+    if !is_vm_running(&rt_paths) {
+        return Err(Error::VmState {
+            name: vm.to_owned(),
+            message: "VM is not running".into(),
+        });
+    }
+
+    if !force && let Ok(mut qmp) = QmpClient::connect(&rt_paths.qmp_socket()) {
+        let _ = qmp.system_powerdown();
+    }
+
+    stop_running_vm(&rt_paths, force)?;
+
+    if as_json {
+        print_json(&serde_json::json!({ "stopped": vm, "force": force }))?;
+    } else {
+        println!("stopped VM '{vm}'");
+    }
+    Ok(exit_code::OK)
+}
+
+fn cmd_status(vm: &str, as_json: bool) -> crucible_core::Result<u8> {
+    let layout = StorageLayout::from_env()?;
+    let vm_paths = layout.vm_paths(vm)?;
+    let rt_paths = layout.runtime_paths(vm)?;
+
+    if !vm_paths.config_file().exists() && !rt_paths.dir().exists() {
+        return Err(Error::VmNotFound(vm.to_owned()));
+    }
+
+    let status: VmStatus = query_vm_status(vm, &rt_paths)?;
+    if as_json {
+        print_json(&status)?;
+    } else {
+        println!("vm:           {}", status.name);
+        println!("state:        {}", status.state);
+        if let Some(pid) = status.pid {
+            println!("pid:          {pid}");
+        }
+        if let Some((w, h)) = status.display_size {
+            println!("display_size: {w}x{h}");
+        }
+        println!("guest_agent:  {}", status.guest_agent);
+        println!("serial_ready: {}", status.serial_ready);
+    }
+    Ok(exit_code::OK)
+}
+
+fn cmd_console(
+    vm: &str,
+    tail: Option<usize>,
+    follow: bool,
+    as_json: bool,
+) -> crucible_core::Result<u8> {
+    let layout = StorageLayout::from_env()?;
+    let rt_paths = layout.runtime_paths(vm)?;
+
+    let log = read_serial_log(&rt_paths, tail)?;
+    if as_json && !follow {
+        print_json(&serde_json::json!({ "vm": vm, "output": log }))?;
+        return Ok(exit_code::OK);
+    }
+
+    if !log.is_empty() {
+        print!("{log}");
+    }
+    if follow {
+        let mut stdout = io::stdout().lock();
+        follow_serial(&rt_paths, &mut stdout)?;
+    }
+    Ok(exit_code::OK)
+}
+
+fn cmd_screenshot(vm: &str, output: Option<PathBuf>, as_json: bool) -> crucible_core::Result<u8> {
+    let layout = StorageLayout::from_env()?;
+    let rt_paths = layout.runtime_paths(vm)?;
+
+    if !is_vm_running(&rt_paths) {
+        return Err(Error::VmState {
+            name: vm.to_owned(),
+            message: "VM is not running".into(),
+        });
+    }
+
+    let dest = output.unwrap_or_else(|| rt_paths.dir().join("screenshot.png"));
+    let mut qmp = QmpClient::connect(&rt_paths.qmp_socket())?;
+    let info = qmp.screendump_png(&dest)?;
+
+    if as_json {
+        print_json(&info)?;
+    } else {
+        println!("{} ({}x{})", info.path.display(), info.width, info.height);
+    }
+    Ok(exit_code::OK)
+}
+
+fn cmd_exec(
+    vm: &str,
+    user: Option<&str>,
+    cmd: &[String],
+    as_json: bool,
+) -> crucible_core::Result<u8> {
+    let layout = StorageLayout::from_env()?;
+    let vm_paths = layout.vm_paths(vm)?;
+    let rt_paths = layout.runtime_paths(vm)?;
+
+    if !is_vm_running(&rt_paths) {
+        return Err(Error::VmState {
+            name: vm.to_owned(),
+            message: "VM is not running".into(),
+        });
+    }
+
+    let cfg = if vm_paths.config_file().exists() {
+        VmConfig::load(&vm_paths.config_file())?
+    } else {
+        VmConfig::new(vm, CreationMode::LiveIso)
+    };
+
+    let output = exec_in_guest(&cfg, &rt_paths, cmd, user)?;
+    if as_json {
+        print_json(&output)?;
+    } else {
+        if !output.stdout.is_empty() {
+            print!("{}", output.stdout);
+        }
+        if !output.stderr.is_empty() {
+            eprint!("{}", output.stderr);
+        }
+    }
+
+    Ok(u8::try_from(output.exit_code).unwrap_or(exit_code::GENERAL))
+}
+
+fn parse_port_forward(spec: &str) -> crucible_core::Result<PortForward> {
+    let (ports_part, proto) = match spec.split_once('/') {
+        Some((p, "tcp")) => (p, PortProtocol::Tcp),
+        Some((p, "udp")) => (p, PortProtocol::Udp),
+        Some((_, other)) => {
+            return Err(Error::Validation(format!(
+                "invalid port protocol '{other}' in '{spec}' (expected tcp or udp)"
+            )));
+        }
+        None => (spec, PortProtocol::Tcp),
+    };
+
+    let (host_str, guest_str) = ports_part.split_once(':').ok_or_else(|| {
+        Error::Validation(format!(
+            "invalid port forward '{spec}' (expected host_port:guest_port[/tcp|udp])"
+        ))
+    })?;
+
+    let host_port: u16 = host_str
+        .parse()
+        .map_err(|_| Error::Validation(format!("invalid host_port '{host_str}'")))?;
+    let guest_port: u16 = guest_str
+        .parse()
+        .map_err(|_| Error::Validation(format!("invalid guest_port '{guest_str}'")))?;
+
+    Ok(PortForward {
+        host_port,
+        guest_port,
+        protocol: proto,
+    })
+}
+
+fn parse_shared_folder(spec: &str) -> crucible_core::Result<SharedFolder> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    match parts.as_slice() {
+        [host_path, tag] => Ok(SharedFolder {
+            host_path: PathBuf::from(host_path),
+            tag: (*tag).to_owned(),
+            readonly: false,
+        }),
+        [host_path, tag, mode] if *mode == "ro" || *mode == "rw" => Ok(SharedFolder {
+            host_path: PathBuf::from(host_path),
+            tag: (*tag).to_owned(),
+            readonly: *mode == "ro",
+        }),
+        _ => Err(Error::Validation(format!(
+            "invalid shared folder '{spec}' (expected host_path:tag[:ro|rw])"
+        ))),
+    }
+}
+
+fn print_json<T: Serialize>(value: &T) -> crucible_core::Result<()> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| Error::Protocol {
+        protocol: "json",
+        message: e.to_string(),
+    })?;
+    println!("{text}");
+    Ok(())
+}
+
+fn print_binary(label: &str, info: Option<&crucible_core::BinaryInfo>) {
+    let tag = format!("{label}:");
+    match info {
+        Some(b) => match &b.version {
+            Some(v) => println!("  {tag:<11} {} ({v})", b.path.display()),
+            None => println!("  {tag:<11} {}", b.path.display()),
+        },
+        None => println!("  {tag:<11} missing"),
+    }
+}

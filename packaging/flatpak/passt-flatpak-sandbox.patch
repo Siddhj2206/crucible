@@ -1,0 +1,25 @@
+--- a/isolation.c
++++ b/isolation.c
+@@ -396,6 +396,12 @@
+ {
+ 	uint64_t ns_caps = 0;
+ 
++	/* Flatpak already runs us inside a bubblewrap user/mount/IPC/PID
++	 * sandbox and blocks nested CLONE_NEWUSER via seccomp.
++	 */
++	if (getenv("FLATPAK_ID"))
++		return;
++
+ 	/* First set our UID & GID in the original namespace */
+ 	if (setgroups(0, NULL)) {
+ 		/* If we don't have CAP_SETGID, this will EPERM */
+@@ -492,6 +498,9 @@
+ 	int flags = CLONE_NEWIPC | CLONE_NEWNS | CLONE_NEWUTS;
+ 	uint64_t ns_caps = 0;
+ 
++	if (getenv("FLATPAK_ID"))
++		return 0;
++
+ 	/* If we run in foreground, we have no chance to actually move to a new
+ 	 * PID namespace. For passt, use CLONE_NEWPID anyway, in case somebody
+ 	 * ever gets around seccomp profiles -- there's no harm in passing it.

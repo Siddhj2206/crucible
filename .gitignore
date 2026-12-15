@@ -3,3 +3,7 @@
 /dev/lib
 /dist-out
 /.cargo/config.toml
+/.flatpak-builder
+/flatpak-build
+/flatpak-repo
+/*.flatpak

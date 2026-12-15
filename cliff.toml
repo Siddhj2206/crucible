@@ -1,0 +1,41 @@
+# git-cliff configuration for Crucible (`area: what changed` commit subjects)
+[changelog]
+header = """
+# Changelog
+
+All notable changes to Crucible are documented in this file.
+"""
+body = """
+{% if version %}\
+    ## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+{% else %}\
+    ## [Unreleased]
+{% endif %}\
+{% for group, commits in commits | group_by(attribute="group") %}
+    ### {{ group | striptags | trim | upper_first }}
+    {% for commit in commits %}
+        - {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message | upper_first }} ({{ commit.id | truncate(length=7, end="") }})\
+    {% endfor %}
+{% endfor %}\n
+"""
+trim = true
+
+[git]
+conventional_commits = false
+filter_unconventional = false
+split_commits = false
+commit_parsers = [
+  { message = "^gui:", group = "Desktop & Viewport" },
+  { message = "^cli:", group = "CLI & Agent Interface" },
+  { message = "^core:", group = "VM Engine & Core" },
+  { message = "^perf:", group = "Performance" },
+  { message = "^docs:", group = "Documentation" },
+  { message = "^ci:", group = "Build, Packaging & CI" },
+  { message = "^chore: release", skip = true },
+  { message = "^chore:", group = "Build, Packaging & CI" },
+  { message = ".*", group = "Other" },
+]
+protect_breaking_commits = false
+filter_commits = false
+tag_pattern = "v[0-9].*"
+sort_commits = "oldest"

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Crucible
+GenericName=Virtual Machine Manager
+Comment=Fast, lightweight, Wayland-native Linux VM manager
+Exec=crucible
+Icon=io.github.siddhj2206.crucible
+Terminal=false
+Categories=System;Emulator;Utility;
+Keywords=vm;qemu;kvm;virtual;machine;linux;wayland;
+StartupNotify=true
+StartupWMClass=io.github.siddhj2206.crucible

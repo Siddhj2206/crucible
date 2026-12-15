@@ -190,12 +190,6 @@ pub enum Msg {
         vm: String,
         event: DragEvent,
     },
-    ViewportSecondaryClick {
-        vm: String,
-    },
-    ViewportMiddleClick {
-        vm: String,
-    },
 
     // Toast
     DismissToast,
@@ -315,13 +309,21 @@ impl CrucibleApp {
         match event {
             GuiEvent::VmsReloaded(vms) => {
                 self.apply_vm_list(vms);
-                self.viewports
-                    .sync_running_vms(&self.vms, &self.layout, self.events.as_ref());
+                let vp_out =
+                    self.viewports
+                        .sync_running_vms(&self.vms, &self.layout, self.events.as_ref());
+                if vp_out.release_grab {
+                    cmds.push(AppCommand::SetInputGrab(None));
+                }
                 self.sync_serial_stream();
             }
             GuiEvent::Display { vm, event } => {
-                if !self.viewports.on_display_event(&vm, event) {
+                let vp_out = self.viewports.on_display_event(&vm, event);
+                if !vp_out.dirty {
                     cmds.clear();
+                }
+                if vp_out.release_grab {
+                    cmds.push(AppCommand::SetInputGrab(None));
                 }
             }
             GuiEvent::ThemeChanged(theme) => {
@@ -932,6 +934,7 @@ impl DesktopApp for CrucibleApp {
             }
             Msg::ToggleViewportTheater => {
                 self.viewport_theater = !self.viewport_theater;
+                self.viewports.last_viewport_rect = None;
             }
             Msg::ViewportDrag { vm, event } => {
                 self.viewports.last_viewport_rect = Some(event.rect);
@@ -966,19 +969,6 @@ impl DesktopApp for CrucibleApp {
                     }
                 }
             }
-            Msg::ViewportSecondaryClick { vm } => {
-                self.viewports
-                    .send_mouse_button(&vm, PointerButton::BTN_RIGHT, true);
-                self.viewports
-                    .send_mouse_button(&vm, PointerButton::BTN_RIGHT, false);
-            }
-            Msg::ViewportMiddleClick { vm } => {
-                self.viewports
-                    .send_mouse_button(&vm, PointerButton::BTN_MIDDLE, true);
-                self.viewports
-                    .send_mouse_button(&vm, PointerButton::BTN_MIDDLE, false);
-            }
-
             Msg::DismissToast => {
                 self.toast = None;
                 cmds.push(AppCommand::CancelTimer(GuiTimer::ToastDismiss));

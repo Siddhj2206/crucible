@@ -382,7 +382,13 @@ fn send_bytes_with_fd(stream: &UnixStream, bytes: &[u8], fd: i32) -> Result<()> 
     let cmsg_space =
         // SAFETY: `CMSG_SPACE` is a pure size calculation on Linux/glibc.
         unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as usize };
-    let mut cmsg_buf = vec![0u8; cmsg_space];
+    // Allocate storage with `align_of::<libc::cmsghdr>()` alignment so
+    // `CMSG_FIRSTHDR` returns a properly aligned `*mut libc::cmsghdr`.
+    let hdr_size = std::mem::size_of::<libc::cmsghdr>();
+    let num_units = cmsg_space.div_ceil(hdr_size).max(1);
+    let mut cmsg_buf: Vec<libc::cmsghdr> =
+        // SAFETY: `libc::cmsghdr` is a plain C struct; zero-initialization is valid.
+        vec![unsafe { std::mem::zeroed() }; num_units];
 
     let mut hdr: libc::msghdr =
         // SAFETY: zero-initializing POSIX `msghdr` before populating fields is standard.
@@ -390,9 +396,10 @@ fn send_bytes_with_fd(stream: &UnixStream, bytes: &[u8], fd: i32) -> Result<()> 
     hdr.msg_iov = &mut iov;
     hdr.msg_iovlen = 1;
     hdr.msg_control = cmsg_buf.as_mut_ptr().cast();
-    hdr.msg_controllen = cmsg_buf.len();
+    hdr.msg_controllen = cmsg_space;
 
-    // SAFETY: `cmsg_buf` has `CMSG_SPACE(sizeof(c_int))` bytes and `hdr.msg_control` points to it.
+    // SAFETY: `cmsg_buf` is `align_of::<libc::cmsghdr>()`-aligned with at least
+    // `CMSG_SPACE(sizeof(c_int))` bytes and `hdr.msg_control` points to it.
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&hdr);
         if cmsg.is_null() {

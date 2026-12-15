@@ -11,10 +11,10 @@ publish = false
 [workspace.dependencies]
 # internal
 crucible-core = { path = "crates/crucible-core" }
-# Triton UI stack (override locally with `.cargo/config.toml` [patch] when iterating on ../triton)
-triton-design = { git = "https://github.com/projectsolstice/triton.git", branch = "main" }
-triton-engine = { git = "https://github.com/projectsolstice/triton.git", branch = "main" }
-triton-kit = { git = "https://github.com/projectsolstice/triton.git", branch = "main" }
+# Triton UI stack (temporarily tracks `feat/dmabuf-viewport-input` until Triton PR merges to `main`)
+triton-design = { git = "https://github.com/projectsolstice/triton.git", branch = "feat/dmabuf-viewport-input" }
+triton-engine = { git = "https://github.com/projectsolstice/triton.git", branch = "feat/dmabuf-viewport-input" }
+triton-kit = { git = "https://github.com/projectsolstice/triton.git", branch = "feat/dmabuf-viewport-input" }
 # external (members re-enable the features they need)
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }

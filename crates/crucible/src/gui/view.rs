@@ -7,8 +7,7 @@ use triton_design::icon::{Icon, IconStyle};
 use triton_design::shape::{CORNER_SMOOTHING, RADII, SIZE, SPACE};
 use triton_design::typography::TypeStyle;
 use triton_engine::{
-    Edges, Element, ImageFit, ImageStyle, NodeKey, Rgba, ViewContext, box_, col, icon, image, row,
-    text,
+    Edges, Element, ImageFit, ImageStyle, NodeKey, ViewContext, box_, col, icon, image, row, text,
 };
 use triton_kit::{
     Button, ButtonSize, ButtonTone, Chip, ChipKind, ConfirmDialog, ConsoleView, DialogCard,
@@ -50,6 +49,7 @@ pub fn build_view(app: &CrucibleApp, ctx: &mut ViewContext<'_>) -> Element<Msg> 
         && let Some(vm) = app.current_vm()
         && (vm.status.state == "running" || vm.status.state == "paused")
         && !vm.status.headless
+        && vm.status.embedded_display
     {
         build_theater_view(app, vm, theme, ctx)
     } else {
@@ -431,8 +431,8 @@ fn build_vm_detail_column(
         .gap(SPACE[5])
         .child(col().w_full().gap(SPACE[2]).child(header).child(toolbar));
 
-    // Embedded zero-copy live VM viewport (#12) when running non-headless.
-    if is_running && !vm.status.headless {
+    // Embedded zero-copy live VM viewport (#12) when running with embedded D-Bus display.
+    if is_running && !vm.status.headless && vm.status.embedded_display {
         column = column.child(build_embedded_viewport_card(app, vm, theme, ctx, false));
     }
 
@@ -677,10 +677,7 @@ fn build_viewport_surface(
     fill_height: bool,
 ) -> Element<Msg> {
     let s = &theme.scheme;
-    let vm_name = vm.config.name.clone();
-    let vm_drag = vm_name.clone();
-    let vm_right = vm_name.clone();
-    let vm_mid = vm_name.clone();
+    let vm_drag = vm.config.name.clone();
     let grabbed = app.viewports.grabbed_vm.as_deref() == Some(vm.config.name.as_str());
 
     let mut frame = box_()
@@ -688,7 +685,7 @@ fn build_viewport_surface(
         .semantic_role("region")
         .semantic_label(format!("Live display for {}", vm.config.name))
         .w_full()
-        .bg(Rgba::from_rgb(0.04, 0.05, 0.06))
+        .bg(s.surface_container_lowest)
         .rounded(RADII.md)
         .smoothing(CORNER_SMOOTHING)
         .border(
@@ -704,11 +701,7 @@ fn build_viewport_surface(
                 vm: vm_drag.clone(),
                 event,
             })
-        })
-        .on_secondary_click(move || Msg::ViewportSecondaryClick {
-            vm: vm_right.clone(),
-        })
-        .on_middle_click(move || Msg::ViewportMiddleClick { vm: vm_mid.clone() });
+        });
 
     frame = if fill_height {
         frame.flex_1().min_h(0.0)

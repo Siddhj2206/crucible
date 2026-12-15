@@ -1,10 +1,13 @@
 //! Zero-copy QEMU `-display dbus,p2p=on` display and input client.
 //!
 //! Connects to a running QEMU instance over a peer-to-peer Unix socketpair
-//! handed off via QMP `add_client(protocol="@dbus-display")`, registers an
-//! `org.qemu.Display1.Listener` on `/org/qemu/Display1/Listener`, streams
-//! zero-copy DMA-BUF frames (or 2D RGBA fallback frames) to the GUI, and
-//! forwards raw evdev scancodes, absolute/relative mouse motion, clicks,
+//! handed off via QMP `add_client(protocol="@dbus-display")` (immediately
+//! releasing the QMP connection afterward so status/control QMP clients are
+//! never blocked), registers both `org.qemu.Display1.Listener` and
+//! `org.qemu.Display1.Listener.Unix.ScanoutDMABUF2` on
+//! `/org/qemu/Display1/Listener`, streams zero-copy DMA-BUF frames (or
+//! coalesced 2D RGBA fallback frames via a latest-frame mailbox), and forwards
+//! raw evdev scancodes, absolute/relative mouse motion, clicks,
 //! `axis_value120` smooth scrolling, and dynamic viewport resizes (`SetUIInfo`).
 //!
 //! Runs on a dedicated single-threaded `tokio` runtime sleeping on `epoll`
@@ -13,14 +16,19 @@
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use zbus::{Connection, OwnedFd as ZbusOwnedFd, Proxy, interface};
 
 use crate::error::{Error, Result};
 use crate::qmp::QmpClient;
+
+/// Bounded timeout for the initial p2p D-Bus handshake and `RegisterListener`.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One DMA-BUF plane received from QEMU `ScanoutDMABUF` / `ScanoutDMABUF2`.
 #[derive(Debug)]
@@ -33,12 +41,25 @@ pub struct DisplayDmaBufPlane {
 /// Zero-copy DMA-BUF frame descriptor received from QEMU.
 #[derive(Debug)]
 pub struct DisplayDmaBuf {
+    /// Backing buffer width in pixels.
     pub width: u32,
+    /// Backing buffer height in pixels.
     pub height: u32,
+    /// Optional visible sub-rectangle `[x, y, w, h]` within the backing buffer
+    /// (populated by `ScanoutDMABUF2` when cropped).
+    pub crop: Option<[u32; 4]>,
     pub fourcc: u32,
     pub modifier: u64,
     pub y0_top: bool,
     pub planes: Vec<DisplayDmaBufPlane>,
+}
+
+/// Coalesced latest 2D RGBA framebuffer snapshot.
+#[derive(Debug)]
+pub struct RgbaFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// Events emitted by a live [`DbusDisplaySession`] to the GUI.
@@ -56,12 +77,9 @@ pub enum DisplayEvent {
         width: i32,
         height: i32,
     },
-    /// 2D software/Safe2d RGBA8 framebuffer scanout or update.
-    ScanoutRgba {
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-    },
+    /// Coalesced notification that a new 2D RGBA frame is ready in the
+    /// session's latest-frame mailbox ([`DbusDisplaySession::take_latest_rgba`]).
+    RgbaReady,
     /// Guest display was disabled (e.g. blanked or powered off).
     Disabled,
     /// Session ended (VM stopped or D-Bus connection closed).
@@ -94,9 +112,33 @@ pub enum DisplayCommand {
     Disconnect,
 }
 
+/// Coalesced single-slot mailbox for 2D RGBA fallback frames so high-rate
+/// `Update` calls never queue unbounded multi-megabyte framebuffer clones.
+#[derive(Default)]
+struct RgbaMailbox {
+    latest: Mutex<Option<RgbaFrame>>,
+    notified: AtomicBool,
+}
+
+impl RgbaMailbox {
+    fn publish(&self, frame: RgbaFrame) -> bool {
+        if let Ok(mut guard) = self.latest.lock() {
+            *guard = Some(frame);
+        }
+        // Only wake the GUI thread if a previous wakeup hasn't been drained yet.
+        !self.notified.swap(true, Ordering::AcqRel)
+    }
+
+    fn take(&self) -> Option<RgbaFrame> {
+        self.notified.store(false, Ordering::Release);
+        self.latest.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
 /// Non-blocking handle to an active QEMU D-Bus display session.
 pub struct DbusDisplaySession {
     cmd_tx: mpsc::UnboundedSender<DisplayCommand>,
+    rgba_mailbox: Arc<RgbaMailbox>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -115,10 +157,14 @@ impl DbusDisplaySession {
     {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let on_event: Arc<dyn Fn(DisplayEvent) + Send + Sync> = Arc::new(on_event);
+        let rgba_mailbox = Arc::new(RgbaMailbox::default());
+        let mailbox_worker = Arc::clone(&rgba_mailbox);
+
         let thread = thread::Builder::new()
             .name("crucible-dbus-display".into())
             .spawn(move || {
-                let res = run_display_thread(&qmp_socket, cmd_rx, Arc::clone(&on_event));
+                let res =
+                    run_display_thread(&qmp_socket, cmd_rx, Arc::clone(&on_event), mailbox_worker);
                 let reason = res.err().map(|e| e.to_string());
                 on_event(DisplayEvent::Disconnected { reason });
             })
@@ -128,8 +174,15 @@ impl DbusDisplaySession {
             })?;
         Ok(Self {
             cmd_tx,
+            rgba_mailbox,
             thread: Some(thread),
         })
+    }
+
+    /// Take the latest coalesced 2D RGBA frame published by the background
+    /// listener, if any.
+    pub fn take_latest_rgba(&self) -> Option<RgbaFrame> {
+        self.rgba_mailbox.take()
     }
 
     /// Send an input or resize command to QEMU without blocking the GUI thread.
@@ -146,8 +199,8 @@ impl DbusDisplaySession {
 impl Drop for DbusDisplaySession {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(DisplayCommand::Disconnect);
-        // Detach rather than blocking the GUI thread on drop; the background
-        // runtime exits immediately upon seeing `Disconnect` or channel close.
+        // Detach rather than blocking the GUI thread on drop; the worker exits
+        // promptly via `tokio::select!` upon seeing `Disconnect` or channel close.
         let _ = self.thread.take();
     }
 }
@@ -156,9 +209,14 @@ fn run_display_thread(
     qmp_socket: &std::path::Path,
     cmd_rx: mpsc::UnboundedReceiver<DisplayCommand>,
     on_event: Arc<dyn Fn(DisplayEvent) + Send + Sync>,
+    rgba_mailbox: Arc<RgbaMailbox>,
 ) -> Result<()> {
-    let mut qmp = QmpClient::connect(qmp_socket)?;
-    let std_stream = qmp.add_dbus_display_client()?;
+    // Open QMP, hand off the p2p D-Bus socketpair, and IMMEDIATELY drop `qmp`
+    // so QEMU's single QMP monitor stays free for status/pause/stop/reset!
+    let std_stream = {
+        let mut qmp = QmpClient::connect(qmp_socket)?;
+        qmp.add_dbus_display_client()?
+    };
     std_stream
         .set_nonblocking(true)
         .map_err(|e| Error::Protocol {
@@ -168,13 +226,14 @@ fn run_display_thread(
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_io()
+        .enable_time()
         .build()
         .map_err(|e| Error::Protocol {
             protocol: "dbus-display",
             message: format!("tokio runtime failed: {e}"),
         })?;
 
-    rt.block_on(run_dbus_loop(std_stream, cmd_rx, on_event))
+    rt.block_on(run_dbus_loop(std_stream, cmd_rx, on_event, rgba_mailbox))
 }
 
 /// CPU-side 2D framebuffer backing store for `Scanout` / `Update` (Safe2d fallback).
@@ -189,11 +248,19 @@ struct SoftwareFramebuffer {
 /// dedicated listener socketpair.
 struct QemuDisplayListener {
     on_event: Arc<dyn Fn(DisplayEvent) + Send + Sync>,
+    rgba_mailbox: Arc<RgbaMailbox>,
     fb: Mutex<SoftwareFramebuffer>,
 }
 
 #[interface(name = "org.qemu.Display1.Listener")]
 impl QemuDisplayListener {
+    /// Advertise the `ScanoutDMABUF2` extension interface per QEMU's
+    /// `ui/dbus-listener.c` capability negotiation.
+    #[zbus(property)]
+    fn interfaces(&self) -> Vec<String> {
+        vec!["org.qemu.Display1.Listener.Unix.ScanoutDMABUF2".into()]
+    }
+
     fn scanout(&self, width: u32, height: u32, stride: u32, format: u32, data: Vec<u8>) {
         if width == 0 || height == 0 {
             return;
@@ -212,11 +279,13 @@ impl QemuDisplayListener {
             fb.height = height;
             fb.rgba = rgba.clone();
         }
-        (self.on_event)(DisplayEvent::ScanoutRgba {
+        if self.rgba_mailbox.publish(RgbaFrame {
             width,
             height,
             rgba,
-        });
+        }) {
+            (self.on_event)(DisplayEvent::RgbaReady);
+        }
     }
 
     #[allow(
@@ -257,11 +326,13 @@ impl QemuDisplayListener {
         );
         let rgba = fb.rgba.clone();
         drop(fb);
-        (self.on_event)(DisplayEvent::ScanoutRgba {
+        if self.rgba_mailbox.publish(RgbaFrame {
             width: fb_w,
             height: fb_h,
             rgba,
-        });
+        }) {
+            (self.on_event)(DisplayEvent::RgbaReady);
+        }
     }
 
     #[allow(
@@ -283,6 +354,7 @@ impl QemuDisplayListener {
         (self.on_event)(DisplayEvent::ScanoutDmaBuf(DisplayDmaBuf {
             width,
             height,
+            crop: None,
             fourcc,
             modifier,
             y0_top,
@@ -291,53 +363,6 @@ impl QemuDisplayListener {
                 offset: 0,
                 stride,
             }],
-        }));
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "exact QEMU D-Bus org.qemu.Display1.Listener.ScanoutDMABUF2 signature"
-    )]
-    #[zbus(name = "ScanoutDMABUF2")]
-    fn scanout_dmabuf2(
-        &self,
-        dmabuf: Vec<ZbusOwnedFd>,
-        _x: u32,
-        _y: u32,
-        width: u32,
-        height: u32,
-        offset: Vec<u32>,
-        stride: Vec<u32>,
-        num_planes: u32,
-        fourcc: u32,
-        _backing_width: u32,
-        _backing_height: u32,
-        modifier: u64,
-        y0_top: bool,
-    ) {
-        let count = (num_planes as usize)
-            .min(dmabuf.len())
-            .min(offset.len())
-            .min(stride.len())
-            .min(4);
-        if count == 0 {
-            return;
-        }
-        let mut planes = Vec::with_capacity(count);
-        for ((fd, off), pitch) in dmabuf.into_iter().zip(offset).zip(stride).take(count) {
-            planes.push(DisplayDmaBufPlane {
-                fd: fd.into(),
-                offset: off,
-                stride: pitch,
-            });
-        }
-        (self.on_event)(DisplayEvent::ScanoutDmaBuf(DisplayDmaBuf {
-            width,
-            height,
-            fourcc,
-            modifier,
-            y0_top,
-            planes,
         }));
     }
 
@@ -364,24 +389,119 @@ impl QemuDisplayListener {
     fn cursor_define(&self, _width: i32, _height: i32, _hot_x: i32, _hot_y: i32, _data: Vec<u8>) {}
 }
 
+/// Separate `org.qemu.Display1.Listener.Unix.ScanoutDMABUF2` extension
+/// interface exported at `/org/qemu/Display1/Listener` for multi-plane and
+/// cropped DMA-BUF scanouts.
+struct QemuScanoutDmabuf2Listener {
+    on_event: Arc<dyn Fn(DisplayEvent) + Send + Sync>,
+}
+
+#[interface(name = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2")]
+impl QemuScanoutDmabuf2Listener {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "exact QEMU D-Bus org.qemu.Display1.Listener.Unix.ScanoutDMABUF2 signature"
+    )]
+    #[zbus(name = "ScanoutDMABUF2")]
+    fn scanout_dmabuf2(
+        &self,
+        dmabuf: Vec<ZbusOwnedFd>,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        offset: Vec<u32>,
+        stride: Vec<u32>,
+        num_planes: u32,
+        fourcc: u32,
+        backing_width: u32,
+        backing_height: u32,
+        modifier: u64,
+        y0_top: bool,
+    ) {
+        let count = (num_planes as usize).min(4);
+        if count == 0 || offset.len() < count || stride.len() < count || dmabuf.is_empty() {
+            return;
+        }
+        // QEMU may pass a single shared backing FD when all planes live in the
+        // same GEM buffer at different offsets; duplicate it for planes 1..N.
+        let mut planes = Vec::with_capacity(count);
+        let mut fds: Vec<OwnedFd> = dmabuf.into_iter().map(OwnedFd::from).collect();
+        for idx in 0..count {
+            let fd = if idx < fds.len() {
+                if idx + 1 == count && idx == 0 && fds.len() == 1 {
+                    fds.remove(0)
+                } else {
+                    match fds[idx].try_clone() {
+                        Ok(dup) => dup,
+                        Err(_) => return,
+                    }
+                }
+            } else {
+                match fds[0].try_clone() {
+                    Ok(dup) => dup,
+                    Err(_) => return,
+                }
+            };
+            planes.push(DisplayDmaBufPlane {
+                fd,
+                offset: offset[idx],
+                stride: stride[idx],
+            });
+        }
+
+        let bw = if backing_width > 0 {
+            backing_width
+        } else {
+            width
+        };
+        let bh = if backing_height > 0 {
+            backing_height
+        } else {
+            height
+        };
+        let crop = if x != 0 || y != 0 || width != bw || height != bh {
+            Some([x, y, width, height])
+        } else {
+            None
+        };
+
+        (self.on_event)(DisplayEvent::ScanoutDmaBuf(DisplayDmaBuf {
+            width: bw,
+            height: bh,
+            crop,
+            fourcc,
+            modifier,
+            y0_top,
+            planes,
+        }));
+    }
+}
+
 async fn run_dbus_loop(
     std_stream: StdUnixStream,
     mut cmd_rx: mpsc::UnboundedReceiver<DisplayCommand>,
     on_event: Arc<dyn Fn(DisplayEvent) + Send + Sync>,
+    rgba_mailbox: Arc<RgbaMailbox>,
 ) -> Result<()> {
-    let conn = zbus::connection::Builder::unix_stream(std_stream)
-        .p2p()
-        .build()
-        .await
-        .map_err(|e| Error::Protocol {
-            protocol: "dbus-display",
-            message: format!("D-Bus p2p handshake failed: {e}"),
-        })?;
+    let conn = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        zbus::connection::Builder::unix_stream(std_stream)
+            .p2p()
+            .build(),
+    )
+    .await
+    .map_err(|_| Error::Protocol {
+        protocol: "dbus-display",
+        message: "D-Bus p2p handshake timed out".into(),
+    })?
+    .map_err(|e| Error::Protocol {
+        protocol: "dbus-display",
+        message: format!("D-Bus p2p handshake failed: {e}"),
+    })?;
 
-    // Discover console 0 (or first console reported by org.qemu.Display1.VM).
     let console_path = "/org/qemu/Display1/Console_0";
 
-    // Create dedicated p2p socketpair for `org.qemu.Display1.Listener`.
     let (listener_local, listener_remote) = StdUnixStream::pair().map_err(|e| Error::Protocol {
         protocol: "dbus-display",
         message: format!("listener socketpair failed: {e}"),
@@ -431,33 +551,43 @@ async fn run_dbus_loop(
 
     let listener = QemuDisplayListener {
         on_event: Arc::clone(&on_event),
+        rgba_mailbox,
         fb: Mutex::new(SoftwareFramebuffer::default()),
     };
+    let dmabuf2_listener = QemuScanoutDmabuf2Listener {
+        on_event: Arc::clone(&on_event),
+    };
 
-    // RegisterListener must be called concurrently with our p2p server handshake
-    // on `listener_local`, because QEMU connects as the client on `listener_remote`.
     // QEMU acts as the D-Bus authentication server on `remote_fd` while our
-    // side authenticates as the client and exports `org.qemu.Display1.Listener`.
+    // side authenticates as the client and exports both listener interfaces.
     let remote_fd = ZbusOwnedFd::from(OwnedFd::from(listener_remote));
     let listener_conn_fut = zbus::connection::Builder::unix_stream(listener_local)
         .p2p()
         .serve_at("/org/qemu/Display1/Listener", listener)
+        .serve_at("/org/qemu/Display1/Listener", dmabuf2_listener)
         .build();
 
     let register_fut = async {
         console_proxy
-            .call_noreply("RegisterListener", &(remote_fd,))
+            .call::<_, _, ()>("RegisterListener", &(remote_fd,))
             .await
     };
 
     let (reg_res, listener_res): (zbus::Result<()>, zbus::Result<Connection>) =
-        tokio::join!(register_fut, listener_conn_fut);
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            tokio::join!(register_fut, listener_conn_fut)
+        })
+        .await
+        .map_err(|_| Error::Protocol {
+            protocol: "dbus-display",
+            message: "RegisterListener handshake timed out".into(),
+        })?;
 
     reg_res.map_err(|e| Error::Protocol {
         protocol: "dbus-display",
         message: format!("RegisterListener failed: {e}"),
     })?;
-    let _listener_conn = listener_res.map_err(|e| Error::Protocol {
+    let listener_conn = listener_res.map_err(|e| Error::Protocol {
         protocol: "dbus-display",
         message: format!("listener p2p handshake failed: {e}"),
     })?;
@@ -468,8 +598,22 @@ async fn run_dbus_loop(
     // high-res wheel motion never drop fractional increments.
     let mut scroll_acc_v: i32 = 0;
     let mut scroll_acc_h: i32 = 0;
+    let mut last_abs_pos: (u32, u32) = (0, 0);
 
-    while let Some(cmd) = cmd_rx.recv().await {
+    // Monitor both D-Bus connections for peer closure alongside incoming commands.
+    let mut conn_closed = Box::pin(wait_connection_closed(conn.clone()));
+    let mut listener_closed = Box::pin(wait_connection_closed(listener_conn.clone()));
+
+    loop {
+        let cmd = tokio::select! {
+            _ = &mut conn_closed => break,
+            _ = &mut listener_closed => break,
+            maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                Some(cmd) => cmd,
+                None => break,
+            }
+        };
+
         match cmd {
             DisplayCommand::Disconnect => break,
             DisplayCommand::KeyPress(evdev) => {
@@ -493,10 +637,30 @@ async fn run_dbus_loop(
                 }
             }
             DisplayCommand::MouseAbs { x, y } => {
-                let _ = mouse_proxy.call_noreply("SetAbsPosition", &(x, y)).await;
+                last_abs_pos = (x, y);
+                let is_abs = mouse_proxy
+                    .get_property::<bool>("IsAbsolute")
+                    .await
+                    .unwrap_or(true);
+                if is_abs {
+                    let _ = mouse_proxy.call_noreply("SetAbsPosition", &(x, y)).await;
+                }
             }
             DisplayCommand::MouseRel { dx, dy } => {
-                let _ = mouse_proxy.call_noreply("RelMotion", &(dx, dy)).await;
+                let is_abs = mouse_proxy
+                    .get_property::<bool>("IsAbsolute")
+                    .await
+                    .unwrap_or(false);
+                if is_abs {
+                    // Guest still uses an absolute tablet device; synthesize
+                    // clamped absolute movement so locked pointer still moves.
+                    let nx = (last_abs_pos.0 as i64 + i64::from(dx)).max(0) as u32;
+                    let ny = (last_abs_pos.1 as i64 + i64::from(dy)).max(0) as u32;
+                    last_abs_pos = (nx, ny);
+                    let _ = mouse_proxy.call_noreply("SetAbsPosition", &(nx, ny)).await;
+                } else {
+                    let _ = mouse_proxy.call_noreply("RelMotion", &(dx, dy)).await;
+                }
             }
             DisplayCommand::Scroll120 {
                 horizontal_120,
@@ -539,7 +703,37 @@ async fn run_dbus_loop(
         }
     }
 
+    let _ = listener_conn.close().await;
+    let _ = conn.close().await;
     Ok(())
+}
+
+/// Resolves when `conn`'s peer closes or the underlying transport fails.
+async fn wait_connection_closed(conn: Connection) {
+    let mut stream = zbus::MessageStream::from(&conn);
+    use futures_util_or_next::next_message;
+    while next_message(&mut stream).await.is_some() {}
+}
+
+mod futures_util_or_next {
+    use std::future::poll_fn;
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    use zbus::MessageStream;
+
+    pub(super) async fn next_message(stream: &mut MessageStream) -> Option<()> {
+        poll_fn(|cx| {
+            // `zbus::MessageStream` implements `futures_core::Stream`.
+            use zbus::export::futures_core::Stream as _;
+            match Pin::new(&mut *stream).poll_next(cx) {
+                Poll::Ready(Some(Ok(_))) => Poll::Ready(Some(())),
+                Poll::Ready(Some(Err(_)) | None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
+    }
 }
 
 /// Convert a pixman 32-bit pixel rectangle (typically `PIXMAN_x8r8g8b8` /
@@ -614,7 +808,8 @@ pub const fn evdev_button_to_qemu(btn: u32) -> Option<u32> {
 }
 
 /// Map a Linux evdev keycode (`KEY_*` from `<linux/input-event-codes.h>`) to
-/// QEMU's QNum (XT Set 1 scancode, with `0x80 | code` for extended keys).
+/// QEMU's QNum (XT Set 1 scancode, with `0x80 | code` for extended keys,
+/// derived from QEMU `keycodemapdb`).
 pub const fn evdev_to_qnum(evdev: u32) -> Option<u32> {
     let q = match evdev {
         1 => 0x01,   // KEY_ESC
@@ -700,9 +895,14 @@ pub const fn evdev_to_qnum(evdev: u32) -> Option<u32> {
         81 => 0x51,  // KEY_KP3
         82 => 0x52,  // KEY_KP0
         83 => 0x53,  // KEY_KPDOT
+        85 => 0x76,  // KEY_ZENKAKUHANKAKU
         86 => 0x56,  // KEY_102ND
         87 => 0x57,  // KEY_F11
         88 => 0x58,  // KEY_F12
+        89 => 0x73,  // KEY_RO
+        92 => 0x79,  // KEY_HENKAN
+        93 => 0x70,  // KEY_KATAKANAHIRAGANA
+        94 => 0x7b,  // KEY_MUHENKAN
         96 => 0x9c,  // KEY_KPENTER
         97 => 0x9d,  // KEY_RIGHTCTRL
         98 => 0xb5,  // KEY_KPSLASH
@@ -724,9 +924,49 @@ pub const fn evdev_to_qnum(evdev: u32) -> Option<u32> {
         116 => 0xde, // KEY_POWER
         117 => 0x59, // KEY_KPEQUAL
         119 => 0xc6, // KEY_PAUSE
+        121 => 0x7e, // KEY_KPCOMMA
+        124 => 0x7d, // KEY_YEN
         125 => 0xdb, // KEY_LEFTMETA (Super)
         126 => 0xdc, // KEY_RIGHTMETA
         127 => 0xdd, // KEY_COMPOSE (Menu)
+        128 => 0xe8, // KEY_STOP
+        129 => 0xe5, // KEY_AGAIN
+        130 => 0xe6, // KEY_PROPS
+        131 => 0xe7, // KEY_UNDO
+        132 => 0xec, // KEY_FRONT
+        133 => 0xf8, // KEY_COPY
+        134 => 0xe4, // KEY_OPEN
+        135 => 0xe2, // KEY_PASTE
+        136 => 0xe1, // KEY_FIND
+        137 => 0xbc, // KEY_CUT
+        138 => 0xf5, // KEY_HELP
+        140 => 0xa1, // KEY_CALC
+        142 => 0xdf, // KEY_SLEEP
+        143 => 0xe3, // KEY_WAKEUP
+        155 => 0xec, // KEY_MAIL
+        156 => 0xe6, // KEY_BOOKMARKS
+        157 => 0xeb, // KEY_COMPUTER
+        158 => 0xea, // KEY_BACK
+        159 => 0xe9, // KEY_FORWARD
+        163 => 0x99, // KEY_NEXTSONG
+        164 => 0xa2, // KEY_PLAYPAUSE
+        165 => 0x90, // KEY_PREVIOUSSONG
+        166 => 0xa4, // KEY_STOPCD
+        172 => 0xb2, // KEY_HOMEPAGE
+        173 => 0xe7, // KEY_REFRESH
+        183 => 0x5d, // KEY_F13
+        184 => 0x5e, // KEY_F14
+        185 => 0x5f, // KEY_F15
+        186 => 0x55, // KEY_F16
+        187 => 0x83, // KEY_F17
+        188 => 0xf7, // KEY_F18
+        189 => 0x84, // KEY_F19
+        190 => 0x5a, // KEY_F20
+        191 => 0x74, // KEY_F21
+        192 => 0xf9, // KEY_F22
+        193 => 0x6d, // KEY_F23
+        194 => 0x6f, // KEY_F24
+        217 => 0xe5, // KEY_SEARCH
         _ => return None,
     };
     Some(q)
@@ -743,6 +983,7 @@ mod tests {
         assert_eq!(evdev_to_qnum(97), Some(0x9d)); // Right Ctrl
         assert_eq!(evdev_to_qnum(103), Some(0xc8)); // Up arrow
         assert_eq!(evdev_to_qnum(125), Some(0xdb)); // Left Super
+        assert_eq!(evdev_to_qnum(164), Some(0xa2)); // Play/Pause
         assert_eq!(evdev_to_qnum(0), None);
     }
 
@@ -764,10 +1005,9 @@ mod tests {
     }
 
     #[test]
-    fn live_qemu_dbus_p2p_handshake_and_listener_registration() {
+    fn live_qemu_dbus_p2p_handshake_releases_qmp_and_detects_disconnect() {
         use std::process::{Command, Stdio};
         use std::sync::mpsc as std_mpsc;
-        use std::time::Duration;
 
         let caps = crate::probe::HostCapabilities::probe();
         let Some(qemu) = caps.qemu else {
@@ -802,14 +1042,28 @@ mod tests {
             .spawn()
             .expect("spawn qemu");
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while !qmp_sock.exists() && std::time::Instant::now() < deadline {
-            std::thread::yield_now();
+        // Event-driven inotify wait (0 busy polling).
+        let (tx_ready, rx_ready) = std_mpsc::channel();
+        let wait_path = qmp_sock.clone();
+        let _watcher = {
+            let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                if res.is_ok() && wait_path.exists() {
+                    let _ = tx_ready.send(());
+                }
+            })
+            .expect("watcher");
+            use notify::Watcher as _;
+            w.watch(tmp.path(), notify::RecursiveMode::NonRecursive)
+                .expect("watch tmp");
+            w
+        };
+        if !qmp_sock.exists() {
+            let _ = rx_ready.recv_timeout(Duration::from_secs(3));
         }
         assert!(qmp_sock.exists(), "QMP socket did not appear");
 
         let (tx, rx) = std_mpsc::channel();
-        let session = DbusDisplaySession::connect(qmp_sock, move |ev| {
+        let session = DbusDisplaySession::connect(qmp_sock.clone(), move |ev| {
             let _ = tx.send(ev);
         })
         .expect("connect dbus display session");
@@ -820,25 +1074,18 @@ mod tests {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(DisplayEvent::Connected) => {
                     connected = true;
-                    // Send a resize & key press to verify input/console proxies don't error.
+                    // Verify QMP was released immediately after handoff!
+                    let mut qmp = QmpClient::connect(&qmp_sock)
+                        .expect("QMP monitor must be free while display session is connected");
+                    let st = qmp.query_status().expect("query_status");
+                    assert_eq!(st.status, "prelaunch");
                     session.send(DisplayCommand::Resize {
                         width: 1024,
                         height: 768,
                     });
                     session.send(DisplayCommand::KeyPress(30));
                     session.send(DisplayCommand::KeyRelease(30));
-                }
-                Ok(DisplayEvent::ScanoutRgba { width, height, .. }) => {
-                    assert!(width > 0 && height > 0);
-                    if connected {
-                        break;
-                    }
-                }
-                Ok(DisplayEvent::ScanoutDmaBuf(buf)) => {
-                    assert!(buf.width > 0 && buf.height > 0);
-                    if connected {
-                        break;
-                    }
+                    break;
                 }
                 Ok(DisplayEvent::Disconnected { reason }) => {
                     panic!("display disconnected unexpectedly: {reason:?}");
@@ -846,13 +1093,28 @@ mod tests {
                 _ => {}
             }
         }
-
-        session.disconnect();
-        let _ = child.kill();
-        let _ = child.wait();
         assert!(
             connected,
             "expected DisplayEvent::Connected from QEMU D-Bus"
+        );
+
+        // Killing QEMU must cause the display worker to observe peer closure
+        // and emit DisplayEvent::Disconnected promptly.
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut saw_disconnect = false;
+        let disc_until = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < disc_until {
+            if let Ok(DisplayEvent::Disconnected { .. }) =
+                rx.recv_timeout(Duration::from_millis(200))
+            {
+                saw_disconnect = true;
+                break;
+            }
+        }
+        assert!(
+            saw_disconnect,
+            "expected DisplayEvent::Disconnected after QEMU exited"
         );
     }
 }

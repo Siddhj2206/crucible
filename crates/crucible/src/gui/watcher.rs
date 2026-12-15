@@ -114,6 +114,7 @@ pub fn scan_vms(layout: &StorageLayout) -> Vec<VmSnapshot> {
             serial_ready: false,
             ephemeral: false,
             headless: false,
+            embedded_display: false,
             graphics_backend: None,
         });
 

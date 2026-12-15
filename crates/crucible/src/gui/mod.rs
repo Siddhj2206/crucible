@@ -247,6 +247,7 @@ mod tests {
                 serial_ready: true,
                 ephemeral: true,
                 headless: false,
+                embedded_display: true,
                 graphics_backend: Some(GraphicsBackend::Venus),
             },
             stale_overlay: false,
@@ -262,7 +263,7 @@ mod tests {
         assert!(json.contains("Live display for mercury-dev"));
         assert!(json.contains("Lock Pointer"));
 
-        // Grab with pointer lock -> issues SetInputGrab(Some(...)).
+        // Grab with pointer lock -> issues SetInputGrab(Some(...)); confirmed on PointerLockChanged.
         let cmds = app.update(
             Msg::GrabViewport {
                 vm: "mercury-dev".into(),
@@ -278,6 +279,10 @@ mod tests {
             },
         )))));
         assert_eq!(app.viewports.grabbed_vm.as_deref(), Some("mercury-dev"));
+        assert!(app.viewports.pointer_lock_requested);
+        assert!(!app.viewports.pointer_locked);
+
+        let _ = app.on_raw_input(RawInputEvent::PointerLockChanged { locked: true }, now);
         assert!(app.viewports.pointer_locked);
 
         // Right Ctrl + Left Alt chord releases grab cleanly.
@@ -422,6 +427,7 @@ mod tests {
                     serial_ready: true,
                     ephemeral: true,
                     headless: false,
+                    embedded_display: true,
                     graphics_backend: Some(GraphicsBackend::Venus),
                 },
                 stale_overlay: false,
@@ -438,6 +444,7 @@ mod tests {
                     serial_ready: false,
                     ephemeral: false,
                     headless: false,
+                    embedded_display: false,
                     graphics_backend: None,
                 },
                 stale_overlay: false,

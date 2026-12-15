@@ -30,7 +30,7 @@ pub use disk::{
     recreate_ephemeral_overlay, verify_ephemeral_overlay,
 };
 pub use display::{
-    DbusDisplaySession, DisplayCommand, DisplayDmaBuf, DisplayDmaBufPlane, DisplayEvent,
+    DbusDisplaySession, DisplayCommand, DisplayDmaBuf, DisplayDmaBufPlane, DisplayEvent, RgbaFrame,
     evdev_button_to_qemu, evdev_to_qnum,
 };
 pub use error::{Error, Result};

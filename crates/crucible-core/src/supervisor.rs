@@ -122,6 +122,9 @@ pub struct RuntimeState {
     pub ephemeral: bool,
     /// Whether this run is headless (`-display none`).
     pub headless: bool,
+    /// Whether this run uses QEMU's embedded D-Bus display (`-display dbus,p2p=on`).
+    #[serde(default)]
+    pub embedded_display: bool,
     /// Graphics backend selected for this launch.
     pub graphics_backend: GraphicsBackend,
 }
@@ -333,6 +336,9 @@ impl VmSupervisor {
             virtiofsd: virtiofsd_ids,
             ephemeral,
             headless: options.headless,
+            embedded_display: !options.headless
+                && options.embedded_display
+                && caps.graphics.supports_dbus_display(),
             graphics_backend: qemu_spec.graphics_backend,
         };
         state.save(&runtime)?;
@@ -945,6 +951,7 @@ mod tests {
             virtiofsd: Vec::new(),
             ephemeral: false,
             headless: true,
+            embedded_display: false,
             graphics_backend: GraphicsBackend::Safe2d,
         };
         state.save(&rt).unwrap();

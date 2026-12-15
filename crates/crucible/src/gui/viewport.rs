@@ -15,7 +15,6 @@ use triton_engine::{
 use super::watcher::{GuiEvent, VmSnapshot};
 
 /// Linux evdev keycodes for the release-grab chord (`Right Ctrl + Alt`).
-const KEY_LEFTCTRL: u32 = 29;
 const KEY_LEFTALT: u32 = 56;
 const KEY_RIGHTCTRL: u32 = 97;
 const KEY_RIGHTALT: u32 = 100;
@@ -31,7 +30,7 @@ enum PendingFrame {
     Disabled,
 }
 
-/// Live display state for one running non-headless VM.
+/// Live display state for one running embedded-display VM.
 pub struct VmViewport {
     session: DbusDisplaySession,
     pub connected: bool,
@@ -53,8 +52,17 @@ impl std::fmt::Debug for VmViewport {
     }
 }
 
+/// Outcome of reconciling display sessions or processing a display event.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ViewportSyncOutcome {
+    /// Whether the UI should redraw.
+    pub dirty: bool,
+    /// Whether an active Wayland input grab must be revoked via `AppCommand::SetInputGrab(None)`.
+    pub release_grab: bool,
+}
+
 /// Manages embedded zero-copy viewports and live sidebar thumbnails for all
-/// running VMs in the unified Crucible window.
+/// running embedded-display VMs in the unified Crucible window.
 #[derive(Debug, Default)]
 pub struct ViewportManager {
     sessions: HashMap<String, VmViewport>,
@@ -64,13 +72,16 @@ pub struct ViewportManager {
 
     /// VM currently capturing keyboard + pointer input.
     pub grabbed_vm: Option<String>,
-    /// Whether `zwp_pointer_constraints_v1` lock is active for `grabbed_vm`.
+    /// Whether the user requested pointer lock (awaiting compositor `Locked`).
+    pub pointer_lock_requested: bool,
+    /// Whether `zwp_pointer_constraints_v1` lock is confirmed active by the compositor.
     pub pointer_locked: bool,
-    /// Last known guest-facing viewport rect (for absolute pointer mapping).
+    /// Last known guest-facing viewport rect (for absolute pointer mapping & scroll hit test).
     pub last_viewport_rect: Option<Rect>,
 
-    // Held modifier tracking for clean grab release (`Right Ctrl + Alt`).
+    // Held keys & mouse buttons for clean synthetic release on grab loss/teardown.
     held_keys: HashSet<u32>,
+    held_buttons: HashSet<u32>,
     // Fractional unaccelerated relative pointer accumulators.
     rel_acc_x: f64,
     rel_acc_y: f64,
@@ -126,25 +137,27 @@ impl ViewportManager {
 
     /// Reconcile active D-Bus display sessions against the latest VM inventory.
     ///
-    /// Attaches to every running non-headless VM so both the main embedded
-    /// viewport and sidebar thumbnails update live with zero copies, and tears
-    /// down sessions for VMs that stopped.
+    /// Attaches only to running non-headless VMs launched with `embedded_display`
+    /// (`-display dbus,p2p=on`), and tears down sessions for VMs that stopped.
+    /// Returns whether an active Wayland grab must be released.
     pub fn sync_running_vms(
         &mut self,
         vms: &[VmSnapshot],
         layout: &StorageLayout,
         events: Option<&EventSender<GuiEvent>>,
-    ) {
+    ) -> ViewportSyncOutcome {
+        let mut outcome = ViewportSyncOutcome::default();
         let mut active_names: HashSet<&str> = HashSet::new();
         for vm in vms {
-            let running = (vm.status.state == "running" || vm.status.state == "paused")
-                && !vm.status.headless;
-            if running {
+            let running_embedded = (vm.status.state == "running" || vm.status.state == "paused")
+                && !vm.status.headless
+                && vm.status.embedded_display;
+            if running_embedded {
                 active_names.insert(vm.config.name.as_str());
             }
         }
 
-        // Tear down sessions for VMs that are no longer running.
+        // Tear down sessions for VMs that are no longer running embedded.
         let to_remove: Vec<String> = self
             .sessions
             .keys()
@@ -152,22 +165,24 @@ impl ViewportManager {
             .cloned()
             .collect();
         for name in to_remove {
+            if self.grabbed_vm.as_deref() == Some(name.as_str()) {
+                self.release_grab();
+                outcome.release_grab = true;
+            }
             if let Some(vp) = self.sessions.remove(&name) {
                 vp.session.disconnect();
                 if let Some(id) = vp.image_id {
                     self.pending_removals.push(id);
                 }
             }
-            if self.grabbed_vm.as_deref() == Some(name.as_str()) {
-                self.release_grab();
-            }
+            outcome.dirty = true;
         }
 
         let Some(tx) = events else {
-            return;
+            return outcome;
         };
 
-        // Attach to newly running non-headless VMs.
+        // Attach to newly running embedded-display VMs.
         for name in active_names {
             if self.sessions.contains_key(name) {
                 continue;
@@ -200,73 +215,93 @@ impl ViewportManager {
                             last_sent_resize: None,
                         },
                     );
+                    outcome.dirty = true;
                 }
                 Err(err) => {
                     tracing::debug!(vm = name, %err, "could not attach D-Bus display session");
                 }
             }
         }
+
+        outcome
     }
 
     /// Process a [`DisplayEvent`] arriving from a background D-Bus display thread.
-    /// Returns `true` if the UI should redraw.
-    pub fn on_display_event(&mut self, vm: &str, event: DisplayEvent) -> bool {
+    pub fn on_display_event(&mut self, vm: &str, event: DisplayEvent) -> ViewportSyncOutcome {
         let Some(vp) = self.sessions.get_mut(vm) else {
-            return false;
+            return ViewportSyncOutcome::default();
         };
         match event {
             DisplayEvent::Connected => {
                 vp.connected = true;
-                true
+                ViewportSyncOutcome {
+                    dirty: true,
+                    release_grab: false,
+                }
             }
             DisplayEvent::ScanoutDmaBuf(buf) => {
-                let res = (buf.width, buf.height);
                 if let Some(dmabuf) = convert_dmabuf(buf) {
+                    let res = dmabuf.visible_dimensions();
                     vp.connected = true;
                     vp.is_dmabuf = true;
                     vp.resolution = Some(res);
                     vp.pending = PendingFrame::DmaBuf(dmabuf);
-                    true
+                    ViewportSyncOutcome {
+                        dirty: true,
+                        release_grab: false,
+                    }
                 } else {
-                    false
+                    ViewportSyncOutcome::default()
                 }
             }
             DisplayEvent::DamageDmaBuf { .. } => {
-                // Only bump revision if a full scanout isn't already queued.
                 if matches!(vp.pending, PendingFrame::None) {
                     vp.pending = PendingFrame::DamageDmaBuf;
                 }
-                true
+                ViewportSyncOutcome {
+                    dirty: true,
+                    release_grab: false,
+                }
             }
-            DisplayEvent::ScanoutRgba {
-                width,
-                height,
-                rgba,
-            } => {
-                if let Some(img) = ImageData::from_rgba(width, height, rgba) {
+            DisplayEvent::RgbaReady => {
+                let Some(frame) = vp.session.take_latest_rgba() else {
+                    return ViewportSyncOutcome::default();
+                };
+                if let Some(img) = ImageData::from_rgba(frame.width, frame.height, frame.rgba) {
                     vp.connected = true;
                     vp.is_dmabuf = false;
-                    vp.resolution = Some((width, height));
+                    vp.resolution = Some((frame.width, frame.height));
                     vp.pending = PendingFrame::Rgba(img);
-                    true
+                    ViewportSyncOutcome {
+                        dirty: true,
+                        release_grab: false,
+                    }
                 } else {
-                    false
+                    ViewportSyncOutcome::default()
                 }
             }
             DisplayEvent::Disabled => {
                 vp.pending = PendingFrame::Disabled;
-                true
+                ViewportSyncOutcome {
+                    dirty: true,
+                    release_grab: false,
+                }
             }
             DisplayEvent::Disconnected { .. } => {
+                let mut release_grab = false;
+                if self.grabbed_vm.as_deref() == Some(vm) {
+                    self.release_grab();
+                    release_grab = true;
+                }
                 if let Some(removed) = self.sessions.remove(vm)
                     && let Some(id) = removed.image_id
                 {
                     self.pending_removals.push(id);
                 }
-                if self.grabbed_vm.as_deref() == Some(vm) {
-                    self.release_grab();
+                ViewportSyncOutcome {
+                    dirty: true,
+                    release_grab,
                 }
-                true
             }
         }
     }
@@ -327,16 +362,25 @@ impl ViewportManager {
     }
 
     /// Start grabbing input for `vm`.
+    ///
+    /// Note: `pointer_locked` stays `false` until the compositor confirms the
+    /// lock via `RawInputEvent::PointerLockChanged { locked: true }`, so
+    /// absolute pointer input remains usable if pointer constraints are absent.
     pub fn start_grab(&mut self, vm: String, lock_pointer: bool) {
+        if self.grabbed_vm.as_deref() != Some(vm.as_str()) {
+            self.release_grab();
+        }
         self.grabbed_vm = Some(vm);
-        self.pointer_locked = lock_pointer;
-        self.held_keys.clear();
+        self.pointer_lock_requested = lock_pointer;
+        if !lock_pointer {
+            self.pointer_locked = false;
+        }
         self.rel_acc_x = 0.0;
         self.rel_acc_y = 0.0;
     }
 
-    /// Release any active input grab and send synthetic key-up events for any
-    /// keys still held so modifiers never stick inside the guest.
+    /// Release any active input grab and synthesize key-up and button-up events
+    /// for all held inputs so nothing sticks inside the guest.
     pub fn release_grab(&mut self) {
         if let Some(vm) = self.grabbed_vm.take()
             && let Some(vp) = self.sessions.get(&vm)
@@ -344,8 +388,13 @@ impl ViewportManager {
             for &code in &self.held_keys {
                 vp.session.send(DisplayCommand::KeyRelease(code));
             }
+            for &btn in &self.held_buttons {
+                vp.session.send(DisplayCommand::MouseRelease(btn));
+            }
         }
         self.held_keys.clear();
+        self.held_buttons.clear();
+        self.pointer_lock_requested = false;
         self.pointer_locked = false;
         self.rel_acc_x = 0.0;
         self.rel_acc_y = 0.0;
@@ -368,8 +417,14 @@ impl ViewportManager {
         }
     }
 
-    /// Send a mouse button press/release to `vm`.
-    pub fn send_mouse_button(&self, vm: &str, button: u32, pressed: bool) {
+    /// Send a mouse button press/release to `vm` and track held buttons for
+    /// clean teardown.
+    pub fn send_mouse_button(&mut self, vm: &str, button: u32, pressed: bool) {
+        if pressed {
+            self.held_buttons.insert(button);
+        } else {
+            self.held_buttons.remove(&button);
+        }
         let Some(vp) = self.sessions.get(vm) else {
             return;
         };
@@ -383,19 +438,22 @@ impl ViewportManager {
 
     /// Process a [`RawInputEvent`] from `triton-engine`.
     ///
-    /// Returns `true` if the user pressed the release-grab chord (`Right Ctrl + Alt`),
-    /// signalling the caller to issue `AppCommand::SetInputGrab(None)`.
+    /// Returns `true` if the engine grab should be revoked (`AppCommand::SetInputGrab(None)`).
     pub fn handle_raw_input(&mut self, event: RawInputEvent, active_vm: Option<&str>) -> bool {
         match event {
+            RawInputEvent::InputGrabLost => {
+                self.release_grab();
+                true
+            }
             RawInputEvent::KeyPress { raw_code, .. } => {
                 let Some(vm) = self.grabbed_vm.clone() else {
                     return false;
                 };
                 self.held_keys.insert(raw_code);
+                // Exact advertised escape chord: Right Ctrl + Alt (Left or Right).
                 let release_chord = self.held_keys.contains(&KEY_RIGHTCTRL)
                     && (self.held_keys.contains(&KEY_LEFTALT)
-                        || self.held_keys.contains(&KEY_RIGHTALT)
-                        || self.held_keys.contains(&KEY_LEFTCTRL));
+                        || self.held_keys.contains(&KEY_RIGHTALT));
                 if release_chord {
                     self.release_grab();
                     return true;
@@ -424,6 +482,29 @@ impl ViewportManager {
                 }
                 false
             }
+            RawInputEvent::PointerButton {
+                x,
+                y,
+                button,
+                pressed,
+            } => {
+                let Some(vm) = self.grabbed_vm.clone() else {
+                    return false;
+                };
+                if self.pointer_locked {
+                    self.send_mouse_button(&vm, button, pressed);
+                } else if let Some(rect) = self.last_viewport_rect
+                    && rect.contains(x, y)
+                {
+                    // Route non-left buttons (right, middle, side, extra) with
+                    // proper press/release semantics when hovering the viewport.
+                    if button != triton_engine::PointerButton::BTN_LEFT {
+                        self.send_abs_pointer(&vm, (x, y), rect);
+                        self.send_mouse_button(&vm, button, pressed);
+                    }
+                }
+                false
+            }
             RawInputEvent::RelativeMotion {
                 dx_unaccel,
                 dy_unaccel,
@@ -449,13 +530,19 @@ impl ViewportManager {
                 false
             }
             RawInputEvent::AxisValue120 {
+                x,
+                y,
                 horizontal_120,
                 vertical_120,
-                ..
             } => {
                 let target = self.grabbed_vm.as_deref().or(active_vm);
-                if let Some(vm) = target
+                let in_viewport = self.pointer_locked
+                    || self
+                        .last_viewport_rect
+                        .is_none_or(|rect| rect.contains(x, y));
+                if in_viewport
                     && self.grabbed_vm.is_some()
+                    && let Some(vm) = target
                     && let Some(vp) = self.sessions.get(vm)
                 {
                     vp.session.send(DisplayCommand::Scroll120 {
@@ -467,6 +554,9 @@ impl ViewportManager {
             }
             RawInputEvent::PointerLockChanged { locked } => {
                 self.pointer_locked = locked;
+                if !locked {
+                    self.pointer_lock_requested = false;
+                }
                 false
             }
         }
@@ -483,14 +573,18 @@ fn convert_dmabuf(buf: DisplayDmaBuf) -> Option<DmaBufData> {
             stride: p.stride,
         })
         .collect();
-    DmaBufData::new(
+    let mut data = DmaBufData::new(
         buf.width,
         buf.height,
         buf.fourcc,
         buf.modifier,
         buf.y0_top,
         planes,
-    )
+    )?;
+    if let Some([x, y, w, h]) = buf.crop {
+        data = data.with_crop(x, y, w, h);
+    }
+    Some(data)
 }
 
 /// Map a window-space pointer position `pos` inside an `ImageFit::Contain`
@@ -526,8 +620,6 @@ mod tests {
 
     #[test]
     fn map_viewport_to_guest_respects_contain_letterbox() {
-        // 16:9 guest (1920x1080) inside a square 1000x1000 box at (100, 50):
-        // contained height = 1000 / (16/9) = 562.5, centered vertically at y = 50 + 218.75 = 268.75
         let rect = Rect::new(100.0, 50.0, 1000.0, 1000.0);
         let top_left = map_viewport_to_guest((100.0, 268.75), rect, (1920, 1080)).unwrap();
         assert_eq!(top_left, (0, 0));

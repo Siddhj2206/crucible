@@ -1,0 +1,21 @@
+[package]
+name = "crucible"
+version = "0.1.0"
+description = "Fast, lightweight, Wayland-native Linux VM manager and agent-first CLI."
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true, features = ["std"] }
+clap.workspace = true
+crucible-core.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+triton-design.workspace = true
+triton-engine.workspace = true
+triton-kit.workspace = true

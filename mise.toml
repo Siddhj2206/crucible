@@ -1,0 +1,47 @@
+# cargo runs through mr-boxington (mbx), which caches compiled crates across builds.
+wrappers = { cargo = { command = "mbx", env = { MBX_CARGO_SHIM_MODE = "1" } } }
+
+[tools]
+mr-boxington = "latest"
+rust = { version = "latest", components = "rustfmt,clippy", mr_boxington = true }
+
+[env]
+# Crucible links only libxkbcommon via triton-engine (Wayland and EGL are
+# dlopened) and needs no -devel packages: `mise run setup` puts link-only names
+# for the host's runtime library (and a pkg-config entry) in dev/lib.
+LIBRARY_PATH = "{{config_root}}/dev/lib"
+PKG_CONFIG_PATH = "{{config_root}}/dev/lib/pkgconfig"
+RUST_LOG = "{{env.RUST_LOG | default(value='crucible=debug,crucible_core=debug,triton_engine=info,info')}}"
+
+# ── setup ────────────────────────────────────────────────────────────────────
+
+[tasks.setup]
+description = "Ready a checkout on any distro: link names for host libraries, a C toolchain check, the commit-msg hook"
+run = "sh dev/setup.sh"
+
+# ── build & checks ───────────────────────────────────────────────────────────
+
+[tasks.build]
+description = "Build all crates (debug)"
+run = "cargo build"
+
+[tasks.check]
+description = "fmt check, clippy (warnings are errors), tests (incl. example + doc tests)"
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo test --workspace --all-targets",
+  # `--all-targets` skips --doc: gate doc tests explicitly.
+  "cargo test --workspace --doc",
+]
+
+[tasks.fmt]
+description = "Format the workspace"
+run = "cargo fmt --all"
+
+[tasks.test]
+description = "Run all tests (same test steps as `check`, without fmt/clippy)"
+run = [
+  "cargo test --workspace --all-targets",
+  "cargo test --workspace --doc",
+]

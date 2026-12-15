@@ -1,0 +1,13 @@
+#!/bin/sh
+# Commit subjects are `area: what changed`, the area in lowercase
+# (`core: ...`, `cli: ...`, `gui: ...`, `docs: ...`). `mise run setup` installs
+# this hook; CI runs it on the pushed commit.
+subject=$(sed -n '/^[^#]/{p;q;}' "$1")
+case "$subject" in
+Merge\ *) exit 0 ;;
+esac
+if ! printf '%s\n' "$subject" | grep -qE '^[a-z0-9][a-z0-9 ,/_-]*: [^ ]'; then
+    echo "commit-msg: subject must be \`area: what changed\`, area in lowercase; got:" >&2
+    echo "  $subject" >&2
+    exit 1
+fi

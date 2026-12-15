@@ -1,0 +1,13 @@
+[package]
+name = "crucible-core"
+version = "0.1.0"
+description = "Direct QEMU VM engine for Crucible: vm.toml, capability probing, process supervision, overlays, QMP, and serial console."
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

@@ -17,7 +17,7 @@ use triton_kit::{
     text_input, toast_card, window_sidebar,
 };
 
-use super::state::{CreateDialogState, CrucibleApp, Msg, ToastNotice, vm_nav_key};
+use super::state::{CreateDialogState, CrucibleApp, Msg, PendingConfirm, ToastNotice, vm_nav_key};
 use super::watcher::VmSnapshot;
 
 /// Sidebar width in logical px (matching Triton desktop utility windows).
@@ -58,9 +58,9 @@ pub fn build_view(app: &CrucibleApp, ctx: &mut ViewContext<'_>) -> Element<Msg> 
         root = root.child(build_create_dialog(dialog, theme, ctx));
     }
 
-    // Modal: Delete VM destructive confirmation.
-    if let Some(vm_name) = &app.confirm_delete {
-        root = root.child(build_delete_confirm(vm_name, theme, ctx));
+    // Modal: Destructive confirmation (Delete VM or Discard Ephemeral session).
+    if let Some(pending) = &app.pending_confirm {
+        root = root.child(build_pending_confirm(pending, theme, ctx));
     }
 
     // Drag-and-drop overlay when dragging .iso / .img files over the window.
@@ -272,14 +272,18 @@ fn build_empty_welcome(theme: &Theme, ctx: &mut ViewContext<'_>) -> Element<Msg>
         .items_center()
         .justify_center()
         .p(Edges::all(SPACE[5]))
-        .gap(SPACE[3])
-        .child(empty_state(
-            Some(Icon::DesktopWindows),
-            "No virtual machines yet",
-            Some("Drop an .iso, .img, or .qcow2 file onto this window, or choose a quick flow below."),
-            theme,
-        ))
-        .child(actions)
+        .child(
+            col()
+                .items_center()
+                .gap(SPACE[4])
+                .child(empty_state(
+                    Some(Icon::DesktopWindows),
+                    "No virtual machines yet",
+                    Some("Drop an .iso, .img, or .qcow2 file onto this window, or choose a quick flow below."),
+                    theme,
+                ))
+                .child(actions),
+        )
 }
 
 fn build_vm_detail_column(
@@ -344,7 +348,7 @@ fn build_vm_detail_column(
     let folders_section = build_shared_folders_section(vm, theme, ctx);
 
     // Networking section (#11)
-    let network_section = build_networking_section(app, vm, theme, ctx);
+    let network_section = build_networking_section(app, vm, is_running, theme, ctx);
 
     // Danger Zone (Delete VM)
     let delete_vm_name = vm_name.clone();
@@ -434,7 +438,9 @@ fn build_lifecycle_toolbar(
         let vm_pause = vm.config.name.clone();
         let vm_stop = vm.config.name.clone();
         let vm_reset = vm.config.name.clone();
+        let vm_fresh = vm.config.name.clone();
         let vm_safe_reboot = vm.config.name.clone();
+        let is_ephemeral = vm.status.ephemeral;
 
         bar = bar
             .child(button(
@@ -468,17 +474,41 @@ fn build_lifecycle_toolbar(
                     .tone(ButtonTone::Destructive)
                     .on_click(move || Msg::ResetVm {
                         vm: vm_reset.clone(),
+                        recreate_ephemeral: false,
                         safe_2d: false,
                     }),
             ))
+            .child_opt(is_ephemeral.then(|| {
+                button(
+                    theme,
+                    ctx.widgets(),
+                    Button::new(NodeKey::named("vm-restart-fresh"), "Restart Fresh")
+                        .lead_icon(Icon::Sync)
+                        .tone(ButtonTone::Destructive)
+                        .on_click(move || Msg::RequestDiscardEphemeral {
+                            vm: vm_fresh.clone(),
+                            safe_2d: false,
+                        }),
+                )
+            }))
             .child(button(
                 theme,
                 ctx.widgets(),
                 Button::new(NodeKey::named("vm-safe-2d-reboot"), "Safe 2D Reboot")
-                    .tone(ButtonTone::Text)
-                    .on_click(move || Msg::ResetVm {
-                        vm: vm_safe_reboot.clone(),
-                        safe_2d: true,
+                    .tone(ButtonTone::Destructive)
+                    .on_click(move || {
+                        if is_ephemeral {
+                            Msg::RequestDiscardEphemeral {
+                                vm: vm_safe_reboot.clone(),
+                                safe_2d: true,
+                            }
+                        } else {
+                            Msg::ResetVm {
+                                vm: vm_safe_reboot.clone(),
+                                recreate_ephemeral: false,
+                                safe_2d: true,
+                            }
+                        }
                     }),
             ));
     }
@@ -544,14 +574,20 @@ fn build_hardware_section(
     if let Some(disk_path) = &vm.config.disk {
         let disk_label = short_path(disk_path);
         if vm.config.mode == CreationMode::BootDiskImage {
-            let eph_on = app.ephemeral_enabled(vm);
+            let eph_on = if is_running {
+                vm.status.ephemeral
+            } else {
+                app.ephemeral_enabled(vm)
+            };
             let vm_eph = vm.config.name.clone();
             let sub = if vm.stale_overlay {
-                format!("{disk_label}  •  Backing image rebuilt — overlay refreshes on boot")
+                format!(
+                    "{disk_label}  •  Backing image rebuilt — boot ephemeral or recreate overlay"
+                )
             } else if eph_on {
-                format!("{disk_label}  •  Temporary qcow2 overlay (discarded on restart)")
+                format!("{disk_label}  •  Disposable qcow2 overlay (discarded on restart)")
             } else {
-                format!("{disk_label}  •  Writing directly to disk image")
+                format!("{disk_label}  •  Persistent qcow2 overlay (backing image stays read-only)")
             };
             rows.push(list_row(
                 ListRow {
@@ -689,6 +725,7 @@ fn build_shared_folders_section(
             }
         );
 
+        let share_active = qga_ready && vm.active_shares.contains(&folder.tag);
         let row_key = NodeKey::named("share-row").child(folder.tag.as_str());
         rows.push(list_row(
             ListRow {
@@ -729,7 +766,7 @@ fn build_shared_folders_section(
                                 readonly: ro_copy,
                             }),
                     ))
-                    .child_opt(qga_ready.then(|| {
+                    .child_opt(share_active.then(|| {
                         button(
                             theme,
                             ctx.widgets(),
@@ -800,12 +837,20 @@ fn build_shared_folders_section(
 fn build_networking_section(
     app: &CrucibleApp,
     vm: &VmSnapshot,
+    is_running: bool,
     theme: &Theme,
     ctx: &mut ViewContext<'_>,
 ) -> Element<Msg> {
     let mut rows = Vec::new();
     let online = vm.config.network.online;
     let vm_net = vm.config.name.clone();
+
+    let net_sub = match (online, is_running) {
+        (true, true) => "Online (passt) — changes apply on next VM boot.",
+        (true, false) => "Online — rootless user-mode networking enabled.",
+        (false, true) => "Configured offline — applies on next VM boot.",
+        (false, false) => "Offline — virtual NIC disabled.",
+    };
 
     rows.push(list_row(
         ListRow {
@@ -816,16 +861,7 @@ fn build_networking_section(
         },
         theme,
         vec![
-            list_row_text(
-                "Networking (passt)",
-                Some(if online {
-                    "Online — rootless user-mode networking enabled."
-                } else {
-                    "Offline — virtual NIC disabled."
-                }),
-                false,
-                theme,
-            ),
+            list_row_text("Networking (passt)", Some(net_sub), false, theme),
             switch(
                 Switch {
                     key: NodeKey::named("switch-net-online"),
@@ -1397,22 +1433,52 @@ fn build_create_dialog(
 
 // ── Delete Confirmation & Overlays ───────────────────────────────────────────
 
-fn build_delete_confirm(vm: &str, theme: &Theme, ctx: &mut ViewContext<'_>) -> Element<Msg> {
-    let vm_confirm = vm.to_owned();
+fn build_pending_confirm(
+    pending: &PendingConfirm,
+    theme: &Theme,
+    ctx: &mut ViewContext<'_>,
+) -> Element<Msg> {
+    let (key, icon_glyph, title, body, confirm_label) = match pending {
+        PendingConfirm::DeleteVm(vm) => (
+            NodeKey::named("delete-vm-confirm"),
+            Icon::Delete,
+            format!("Delete '{vm}'?"),
+            "This stops the VM if running and permanently deletes its configuration and disk images."
+                .to_owned(),
+            "Delete VM".to_owned(),
+        ),
+        PendingConfirm::DiscardEphemeral { vm, safe_2d } => (
+            NodeKey::named("discard-ephemeral-confirm"),
+            Icon::RestartAlt,
+            if *safe_2d {
+                format!("Reboot '{vm}' in Safe 2D?")
+            } else {
+                format!("Restart '{vm}' fresh?")
+            },
+            "This VM is running with a disposable ephemeral overlay. Restarting will stop the guest and discard all uncommitted session state."
+                .to_owned(),
+            if *safe_2d {
+                "Discard & Reboot 2D".to_owned()
+            } else {
+                "Discard & Restart".to_owned()
+            },
+        ),
+    };
+
     confirm_dialog(
         theme,
         ctx.widgets(),
         ConfirmDialog {
-            key: NodeKey::named("delete-vm-confirm"),
-            icon: Some(Icon::Delete),
-            title: format!("Delete '{vm}'?"),
-            body: "This stops the VM if running and permanently deletes its configuration and disk images.".into(),
+            key,
+            icon: Some(icon_glyph),
+            title,
+            body,
             cancel_label: "Cancel".into(),
-            confirm_label: "Delete VM".into(),
+            confirm_label,
             destructive: true,
-            on_cancel: (|| Msg::CancelDeleteVm).into(),
-            on_dismiss: Some((|| Msg::CancelDeleteVm).into()),
-            on_confirm: (move || Msg::ConfirmDeleteVm(vm_confirm.clone())).into(),
+            on_cancel: (|| Msg::CancelConfirm).into(),
+            on_dismiss: Some((|| Msg::CancelConfirm).into()),
+            on_confirm: (|| Msg::ConfirmPending).into(),
         },
     )
 }

@@ -1,13 +1,17 @@
-//! Event-driven filesystem watchers, live serial streaming, and background VM
-//! action workers (0% idle CPU, zero `std::thread::sleep` polling).
+//! Event-driven filesystem watchers, coalesced background VM scanning, live
+//! serial streaming, and background VM action workers (0% idle CPU, zero
+//! `std::thread::sleep` polling).
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::Shutdown;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use crucible_core::{
@@ -15,20 +19,25 @@ use crucible_core::{
     VmStatus, attach_iso, create_sparse_qcow2, eject_iso, exec_in_guest, is_vm_running,
     query_vm_status, read_serial_log, stop_running_vm, verify_ephemeral_overlay,
 };
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use triton_engine::{EventSender, PortalError};
 use triton_kit::{ConsoleLine, Theme};
 
 use super::theme::{load_theme_from_path, triton_palette_path};
+
+/// Maximum bytes buffered for a single newline-free serial line before flushing.
+const MAX_PENDING_LINE_BYTES: usize = 4096;
 
 /// Snapshot of one configured VM combining persistent `vm.toml` and live state.
 #[derive(Debug, Clone)]
 pub struct VmSnapshot {
     pub config: VmConfig,
     pub status: VmStatus,
-    /// `true` when a `BootDiskImage` VM's ephemeral overlay is older than its
-    /// rebuilt backing image.
+    /// `true` when a `BootDiskImage` VM's active or persistent overlay is older
+    /// than its rebuilt backing image.
     pub stale_overlay: bool,
+    /// Shared folder tags that have an active `virtiofsd` socket for this running VM.
+    pub active_shares: HashSet<String>,
 }
 
 /// Purpose for an asynchronous XDG Desktop Portal `FileChooser` request.
@@ -56,7 +65,11 @@ pub enum GuiEvent {
         reset: bool,
     },
     /// Live `serial.sock` connection status changed for `vm`.
-    SerialStateChanged { vm: String, connected: bool },
+    SerialStateChanged {
+        vm: String,
+        generation: u64,
+        connected: bool,
+    },
     /// XDG Desktop Portal file/folder chooser completed.
     FileDialogResult {
         purpose: FileDialogPurpose,
@@ -73,6 +86,8 @@ pub enum GuiEvent {
 }
 
 /// Read all configured VMs from `layout` and query their live status.
+/// Always run this off the GUI thread (e.g. via [`ScanWorker`]) because
+/// `query_vm_status` talks to running VMs over QMP/QGA sockets.
 pub fn scan_vms(layout: &StorageLayout) -> Vec<VmSnapshot> {
     let names = match layout.list_vm_names() {
         Ok(names) => names,
@@ -104,38 +119,170 @@ pub fn scan_vms(layout: &StorageLayout) -> Vec<VmSnapshot> {
             headless: false,
             graphics_backend: None,
         });
+
         let stale_overlay = if config.mode == CreationMode::BootDiskImage {
             config.disk.as_deref().is_some_and(|backing| {
-                matches!(
+                let persistent_stale = matches!(
                     verify_ephemeral_overlay(
                         backing,
                         &vm_paths.overlay_file(),
                         &vm_paths.overlay_meta_file(),
                     ),
                     Err(Error::StaleOverlay { .. })
-                )
+                );
+                let runtime_stale = matches!(
+                    verify_ephemeral_overlay(
+                        backing,
+                        &rt_paths.ephemeral_overlay_file(),
+                        &rt_paths.ephemeral_meta_file(),
+                    ),
+                    Err(Error::StaleOverlay { .. })
+                );
+                persistent_stale || runtime_stale
             })
         } else {
             false
         };
+
+        let is_running = status.state == "running" || status.state == "paused";
+        let active_shares = if is_running {
+            config
+                .shared_folders
+                .iter()
+                .filter(|f| {
+                    fs::metadata(rt_paths.virtiofs_socket(&f.tag))
+                        .map(|m| m.file_type().is_socket())
+                        .unwrap_or(false)
+                })
+                .map(|f| f.tag.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
         out.push(VmSnapshot {
             config,
             status,
             stale_overlay,
+            active_shares,
         });
     }
     out
 }
 
+/// Coalescing single-thread background scanner for [`scan_vms`] so the Wayland
+/// GUI thread never blocks on QMP/QGA I/O and rapid `inotify` bursts collapse
+/// into one scan.
+#[derive(Clone)]
+pub struct ScanWorker {
+    state: Arc<(Mutex<ScanState>, Condvar)>,
+}
+
+struct ScanState {
+    pending: bool,
+    closed: bool,
+}
+
+impl ScanWorker {
+    /// Spawn the background scan thread wired to `sender`.
+    pub fn start(layout: StorageLayout, sender: EventSender<GuiEvent>) -> Self {
+        let state = Arc::new((
+            Mutex::new(ScanState {
+                pending: false,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let _ = thread::Builder::new()
+            .name("crucible-vm-scanner".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_state;
+                loop {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    while !guard.pending && !guard.closed {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.closed {
+                        return;
+                    }
+                    guard.pending = false;
+                    drop(guard);
+
+                    let vms = scan_vms(&layout);
+                    if sender.send(GuiEvent::VmsReloaded(vms)).is_err() {
+                        return;
+                    }
+                }
+            });
+        Self { state }
+    }
+
+    /// Schedule a background VM scan (coalesced if one is already queued).
+    pub fn request(&self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = true;
+            cvar.notify_one();
+        }
+    }
+
+    /// Signal the background scanner to exit cleanly.
+    pub fn shutdown(&self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.closed = true;
+            cvar.notify_one();
+        }
+    }
+}
+
+/// Return `true` if a `notify` event kind represents an actual mutation rather
+/// than a read/open access (preventing self-triggering scan loops).
+fn is_mutation_event(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    )
+}
+
+/// Return `true` if a mutated path inside Crucible's data/state dirs should
+/// trigger a VM inventory/status rescan (ignoring `serial.log` writes).
+pub(crate) fn should_trigger_vm_reload(event: &Event, vms_dir: &Path, state_dir: &Path) -> bool {
+    if !is_mutation_event(&event.kind) {
+        return false;
+    }
+    event.paths.iter().any(|path| {
+        if !(path.starts_with(vms_dir) || path.starts_with(state_dir)) {
+            return false;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return true;
+        };
+        // Ignore high-frequency log/lock writes that don't change VM inventory/status.
+        !(name == "serial.log" || name.ends_with(".lock") || name.starts_with(".tmp"))
+    })
+}
+
 /// Keeps Linux `inotify` watches alive for Crucible's XDG data/state dirs and
-/// Triton's `palette.json` directory. Dropping this handle stops the watcher.
+/// Triton's `palette.json` (including late creation of `$XDG_STATE_HOME/triton/`).
 pub struct LiveWatcher {
     _watcher: RecommendedWatcher,
 }
 
 impl LiveWatcher {
     /// Start watching `layout` (VMs + runtime state) and Triton's `palette.json`.
-    pub fn start(layout: StorageLayout, sender: EventSender<GuiEvent>) -> Option<Self> {
+    pub fn start(
+        layout: StorageLayout,
+        scanner: ScanWorker,
+        sender: EventSender<GuiEvent>,
+    ) -> Option<Self> {
         let vms_dir = layout.vms_dir();
         let state_dir = layout.state_dir.clone();
         let _ = fs::create_dir_all(&vms_dir);
@@ -145,8 +292,10 @@ impl LiveWatcher {
         let palette_dir = palette_path
             .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf));
+        let palette_parent = palette_dir
+            .as_ref()
+            .and_then(|d| d.parent().map(Path::to_path_buf));
 
-        let cb_layout = layout.clone();
         let cb_vms_dir = vms_dir.clone();
         let cb_state_dir = state_dir.clone();
         let cb_palette_path = palette_path.clone();
@@ -157,26 +306,21 @@ impl LiveWatcher {
             let Ok(event) = res else {
                 return;
             };
-            let mut reload_vms = false;
-            let mut reload_theme = false;
-
-            for path in &event.paths {
-                if path.starts_with(&cb_vms_dir) || path.starts_with(&cb_state_dir) {
-                    reload_vms = true;
-                }
-                if cb_palette_path
-                    .as_ref()
-                    .is_some_and(|p| path == p || cb_palette_dir.as_deref() == Some(path.as_path()))
-                {
-                    reload_theme = true;
-                }
+            if !is_mutation_event(&event.kind) {
+                return;
             }
 
-            if reload_vms {
-                let vms = scan_vms(&cb_layout);
-                let _ = cb_sender.send(GuiEvent::VmsReloaded(vms));
+            if should_trigger_vm_reload(&event, &cb_vms_dir, &cb_state_dir) {
+                scanner.request();
             }
-            if reload_theme
+
+            let palette_touched = event.paths.iter().any(|path| {
+                cb_palette_path.as_ref().is_some_and(|p| path == p)
+                    || cb_palette_dir
+                        .as_ref()
+                        .is_some_and(|d| path == d || path.starts_with(d))
+            });
+            if palette_touched
                 && let Some(ref p) = cb_palette_path
                 && let Some(theme) = load_theme_from_path(p)
             {
@@ -191,32 +335,56 @@ impl LiveWatcher {
         if let Err(err) = watcher.watch(&state_dir, RecursiveMode::Recursive) {
             tracing::warn!(%err, path = %state_dir.display(), "failed to watch state dir");
         }
-        if let Some(dir) = palette_dir
-            && dir.is_dir()
-            && let Err(err) = watcher.watch(&dir, RecursiveMode::NonRecursive)
-        {
-            tracing::warn!(%err, path = %dir.display(), "failed to watch Triton palette dir");
+        if let Some(dir) = palette_dir {
+            if dir.is_dir() {
+                if let Err(err) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                    tracing::warn!(%err, path = %dir.display(), "failed to watch Triton palette dir");
+                }
+            } else if let Some(parent) = palette_parent
+                && parent.is_dir()
+            {
+                // Watch parent recursively so late Triton startup creating
+                // `$XDG_STATE_HOME/triton/palette.json` is detected immediately.
+                let _ = watcher.watch(&parent, RecursiveMode::Recursive);
+            }
         }
 
         Some(Self { _watcher: watcher })
     }
 }
 
-/// Manages a single live `serial.sock` streaming thread for the selected VM.
+/// Manages a single live `serial.sock` streaming thread for the selected VM
+/// with generation-stamped cancellation and automatic reconnect support.
 #[derive(Default)]
 pub struct SerialStreamHandle {
     active_vm: Option<String>,
-    socket: Arc<Mutex<Option<UnixStream>>>,
+    generation: Arc<AtomicU64>,
+    cancelled: Option<Arc<AtomicBool>>,
+    socket: Arc<Mutex<Option<(u64, UnixStream)>>>,
 }
 
 impl SerialStreamHandle {
-    /// Stop any active serial stream immediately by shutting down its socket.
+    /// Stop any active serial stream immediately by cancelling and shutting down its socket.
     pub fn stop(&mut self) {
         self.active_vm = None;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(flag) = self.cancelled.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
         if let Ok(mut guard) = self.socket.lock()
-            && let Some(stream) = guard.take()
+            && let Some((_, stream)) = guard.take()
         {
             let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Clear active ownership when the current generation terminates (EOF or
+    /// connect failure) so a subsequent VM start/restart reconnects cleanly.
+    pub fn mark_disconnected(&mut self, vm: &str, generation: u64) {
+        if self.active_vm.as_deref() == Some(vm)
+            && self.generation.load(Ordering::SeqCst) == generation
+        {
+            self.active_vm = None;
         }
     }
 
@@ -231,14 +399,22 @@ impl SerialStreamHandle {
             return;
         };
         let vm_name = vm.to_owned();
+        let stream_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancelled = Arc::new(AtomicBool::new(false));
         self.active_vm = Some(vm_name.clone());
+        self.cancelled = Some(Arc::clone(&cancelled));
+
         let socket_slot = Arc::clone(&self.socket);
+        let gen_counter = Arc::clone(&self.generation);
 
         let _ = thread::Builder::new()
             .name(format!("crucible-serial-{vm}"))
             .spawn(move || {
                 // 1. Load existing serial.log tail immediately.
                 let initial = read_serial_log(&rt_paths, Some(400)).unwrap_or_default();
+                if cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
                 let initial_lines = split_console_lines(&initial);
                 let _ = sender.send(GuiEvent::SerialBatch {
                     vm: vm_name.clone(),
@@ -251,36 +427,47 @@ impl SerialStreamHandle {
                 let Ok(mut stream) = UnixStream::connect(&sock_path) else {
                     let _ = sender.send(GuiEvent::SerialStateChanged {
                         vm: vm_name,
+                        generation: stream_gen,
                         connected: false,
                     });
                     return;
                 };
 
+                if cancelled.load(Ordering::SeqCst)
+                    || gen_counter.load(Ordering::SeqCst) != stream_gen
+                {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return;
+                }
+
                 if let Ok(clone) = stream.try_clone()
                     && let Ok(mut guard) = socket_slot.lock()
                 {
-                    *guard = Some(clone);
+                    if gen_counter.load(Ordering::SeqCst) == stream_gen {
+                        *guard = Some((stream_gen, clone));
+                    } else {
+                        let _ = clone.shutdown(Shutdown::Both);
+                        return;
+                    }
                 }
                 let _ = sender.send(GuiEvent::SerialStateChanged {
                     vm: vm_name.clone(),
+                    generation: stream_gen,
                     connected: true,
                 });
 
                 let mut buf = [0u8; 4096];
                 let mut pending = String::new();
                 loop {
+                    if cancelled.load(Ordering::SeqCst) {
+                        break;
+                    }
                     match stream.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let chunk = String::from_utf8_lossy(&buf[..n]);
-                            pending.push_str(&chunk);
-                            let mut ready = Vec::new();
-                            while let Some(pos) = pending.find('\n') {
-                                let line = pending[..pos].trim_end_matches('\r').to_owned();
-                                pending.drain(..=pos);
-                                ready.push(classify_console_line(line));
-                            }
-                            if !ready.is_empty() {
+                            let ready = flush_bounded_serial_lines(&mut pending, &chunk);
+                            if !ready.is_empty() && !cancelled.load(Ordering::SeqCst) {
                                 let _ = sender.send(GuiEvent::SerialBatch {
                                     vm: vm_name.clone(),
                                     lines: ready,
@@ -291,15 +478,22 @@ impl SerialStreamHandle {
                     }
                 }
 
-                if !pending.is_empty() {
+                if !pending.is_empty() && !cancelled.load(Ordering::SeqCst) {
                     let _ = sender.send(GuiEvent::SerialBatch {
                         vm: vm_name.clone(),
                         lines: vec![classify_console_line(pending)],
                         reset: false,
                     });
                 }
+
+                if let Ok(mut guard) = socket_slot.lock()
+                    && guard.as_ref().is_some_and(|(g, _)| *g == stream_gen)
+                {
+                    *guard = None;
+                }
                 let _ = sender.send(GuiEvent::SerialStateChanged {
                     vm: vm_name,
+                    generation: stream_gen,
                     connected: false,
                 });
             });
@@ -310,6 +504,32 @@ impl Drop for SerialStreamHandle {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Append `chunk` to `pending`, emitting complete lines and bounding `pending`
+/// to [`MAX_PENDING_LINE_BYTES`] so continuous newline-free output never grows
+/// unboundedly in memory.
+pub(crate) fn flush_bounded_serial_lines(pending: &mut String, chunk: &str) -> Vec<ConsoleLine> {
+    pending.push_str(chunk);
+    let mut ready = Vec::new();
+    while let Some(pos) = pending.find('\n') {
+        let line = pending[..pos].trim_end_matches('\r').to_owned();
+        pending.drain(..=pos);
+        ready.push(classify_console_line(line));
+    }
+    while pending.len() > MAX_PENDING_LINE_BYTES {
+        let mut split_at = MAX_PENDING_LINE_BYTES;
+        while split_at > 0 && !pending.is_char_boundary(split_at) {
+            split_at -= 1;
+        }
+        if split_at == 0 {
+            break;
+        }
+        let part = pending[..split_at].to_owned();
+        pending.drain(..split_at);
+        ready.push(classify_console_line(part));
+    }
+    ready
 }
 
 fn split_console_lines(raw: &str) -> Vec<ConsoleLine> {
@@ -485,8 +705,8 @@ pub fn spawn_stop_vm(
     });
 }
 
-/// Force reset a running VM via QMP `system_reset`, or for ephemeral disk-image
-/// VMs, stop and relaunch cleanly so the ephemeral overlay is discarded & recreated.
+/// Force reset a running VM via QMP `system_reset`, or stop & relaunch cleanly
+/// when `recreate_ephemeral` or `safe_2d` is requested.
 pub fn spawn_reset_vm(
     vm: String,
     recreate_ephemeral: bool,
@@ -553,7 +773,8 @@ pub fn spawn_reset_vm(
     });
 }
 
-/// Insert or eject an ISO image (updating `vm.toml` and hot-swapping via QMP if running).
+/// Insert or eject an ISO image. When the VM is running, hot-swaps via QMP
+/// first (propagating connection/command errors) before persisting `vm.toml`.
 pub fn spawn_set_iso(
     vm: String,
     iso: Option<PathBuf>,
@@ -571,17 +792,19 @@ pub fn spawn_set_iso(
             } else {
                 eject_iso(&mut cfg);
             }
-            cfg.save(&vm_paths.config_file())?;
 
-            if is_vm_running(&rt_paths)
-                && let Ok(mut qmp) = QmpClient::connect(&rt_paths.qmp_socket())
-            {
+            // If running, perform the live QMP media change first so a failed
+            // QMP connection never silently leaves vm.toml out of sync.
+            if is_vm_running(&rt_paths) {
+                let mut qmp = QmpClient::connect(&rt_paths.qmp_socket())?;
                 if let Some(ref path) = iso {
                     qmp.insert_media("cd0", path)?;
                 } else {
                     qmp.eject_media("cd0")?;
                 }
             }
+
+            cfg.save(&vm_paths.config_file())?;
             Ok(())
         })();
 
@@ -673,6 +896,68 @@ pub struct CreateVmParams {
     pub boot_now: bool,
 }
 
+/// Atomically create a persistent VM directory, disk (if InstallFromIso), and
+/// `vm.toml`, refusing to overwrite any existing VM directory or orphaned disk.
+pub(crate) fn create_persistent_vm(
+    params: &CreateVmParams,
+    layout: &StorageLayout,
+) -> crucible_core::Result<()> {
+    let vm_paths = layout.vm_paths(&params.name)?;
+    fs::create_dir_all(layout.vms_dir()).map_err(|e| Error::io(layout.vms_dir(), e))?;
+
+    // Atomically reserve the VM directory so concurrent creation or an orphaned
+    // disk directory can never be overwritten.
+    match fs::create_dir(vm_paths.dir()) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(Error::VmAlreadyExists(params.name.clone()));
+        }
+        Err(err) => return Err(Error::io(vm_paths.dir(), err)),
+    }
+
+    let setup_res = (|| -> crucible_core::Result<()> {
+        let mut cfg = VmConfig::new(params.name.clone(), params.mode);
+        cfg.vcpus = params.vcpus;
+        cfg.memory_mib = params.memory_mib;
+
+        match params.mode {
+            CreationMode::InstallFromIso => {
+                cfg.iso = Some(params.media_path.clone());
+                let disk_path = vm_paths.disk_file();
+                if disk_path.exists() {
+                    return Err(Error::VmAlreadyExists(params.name.clone()));
+                }
+                cfg.disk = Some(disk_path.clone());
+                cfg.validate_for_creation()?;
+                let caps = HostCapabilities::probe();
+                let qemu_img = caps
+                    .qemu_img
+                    .as_ref()
+                    .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
+                create_sparse_qcow2(&qemu_img.path, &disk_path, params.disk_gib)?;
+            }
+            CreationMode::BootDiskImage => {
+                cfg.disk = Some(params.media_path.clone());
+                cfg.validate_for_creation()?;
+            }
+            CreationMode::LiveIso => {
+                return Err(Error::Validation(
+                    "LiveIso VMs do not create persistent storage".into(),
+                ));
+            }
+        }
+
+        cfg.save(&vm_paths.config_file())?;
+        Ok(())
+    })();
+
+    if setup_res.is_err() {
+        // Only remove the directory we atomically created in this call.
+        let _ = fs::remove_dir_all(vm_paths.dir());
+    }
+    setup_res
+}
+
 /// Create a VM (Install from ISO, Live/Throwaway ISO, or Boot Disk Image) and
 /// optionally boot it immediately.
 pub fn spawn_create_vm(
@@ -727,37 +1012,7 @@ pub fn spawn_create_vm(
         }
 
         let res = (|| -> crucible_core::Result<()> {
-            let vm_paths = layout.vm_paths(&params.name)?;
-            if vm_paths.config_file().exists() {
-                return Err(Error::VmAlreadyExists(params.name.clone()));
-            }
-            let mut cfg = VmConfig::new(params.name.clone(), params.mode);
-            cfg.vcpus = params.vcpus;
-            cfg.memory_mib = params.memory_mib;
-
-            match params.mode {
-                CreationMode::InstallFromIso => {
-                    cfg.iso = Some(params.media_path.clone());
-                    let disk_path = vm_paths.disk_file();
-                    cfg.disk = Some(disk_path.clone());
-                    cfg.validate_for_creation()?;
-                    let caps = HostCapabilities::probe();
-                    let qemu_img = caps
-                        .qemu_img
-                        .as_ref()
-                        .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
-                    layout.ensure_vm_dir(&params.name)?;
-                    create_sparse_qcow2(&qemu_img.path, &disk_path, params.disk_gib)?;
-                }
-                CreationMode::BootDiskImage => {
-                    cfg.disk = Some(params.media_path.clone());
-                    cfg.validate_for_creation()?;
-                    layout.ensure_vm_dir(&params.name)?;
-                }
-                CreationMode::LiveIso => unreachable!(),
-            }
-
-            cfg.save(&vm_paths.config_file())?;
+            create_persistent_vm(&params, &layout)?;
 
             if params.boot_now {
                 let exe =
@@ -906,4 +1161,80 @@ fn extract_cli_error(stdout: &[u8], stderr: &[u8]) -> String {
         return out_str.trim().to_owned();
     }
     "unknown error".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{AccessKind, CreateKind, DataChange, ModifyKind};
+
+    #[test]
+    fn watcher_ignores_access_events_and_serial_log_writes() {
+        let vms = Path::new("/tmp/crucible/data/vms");
+        let state = Path::new("/tmp/crucible/state");
+
+        let open_ev = Event {
+            kind: EventKind::Access(AccessKind::Open(notify::event::AccessMode::Read)),
+            paths: vec![vms.join("mercury/vm.toml")],
+            attrs: Default::default(),
+        };
+        assert!(!should_trigger_vm_reload(&open_ev, vms, state));
+
+        let serial_ev = Event {
+            kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            paths: vec![state.join("mercury/serial.log")],
+            attrs: Default::default(),
+        };
+        assert!(!should_trigger_vm_reload(&serial_ev, vms, state));
+
+        let vm_toml_ev = Event {
+            kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            paths: vec![vms.join("mercury/vm.toml")],
+            attrs: Default::default(),
+        };
+        assert!(should_trigger_vm_reload(&vm_toml_ev, vms, state));
+
+        let sock_ev = Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![state.join("mercury/serial.sock")],
+            attrs: Default::default(),
+        };
+        assert!(should_trigger_vm_reload(&sock_ev, vms, state));
+    }
+
+    #[test]
+    fn bounded_serial_buffer_flushes_newline_free_output() {
+        let mut pending = String::new();
+        let big = "a".repeat(MAX_PENDING_LINE_BYTES * 2 + 123);
+        let lines = flush_bounded_serial_lines(&mut pending, &big);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text.len(), MAX_PENDING_LINE_BYTES);
+        assert_eq!(lines[1].text.len(), MAX_PENDING_LINE_BYTES);
+        assert_eq!(pending.len(), 123);
+    }
+
+    #[test]
+    fn create_persistent_vm_refuses_to_overwrite_existing_dir_or_orphan_disk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let layout = StorageLayout::with_roots(tmp.path().join("data"), tmp.path().join("state"));
+        let vm_paths = layout.ensure_vm_dir("orphan").expect("vm dir");
+        fs::write(vm_paths.disk_file(), b"important-data").expect("write orphan disk");
+
+        let params = CreateVmParams {
+            name: "orphan".into(),
+            mode: CreationMode::InstallFromIso,
+            media_path: PathBuf::from("/tmp/fake.iso"),
+            vcpus: 4,
+            memory_mib: 4096,
+            disk_gib: 20,
+            ephemeral_overlay: false,
+            boot_now: false,
+        };
+        let err = create_persistent_vm(&params, &layout).expect_err("must reject existing dir");
+        assert!(matches!(err, Error::VmAlreadyExists(_)));
+        assert_eq!(
+            fs::read(vm_paths.disk_file()).expect("orphan disk intact"),
+            b"important-data"
+        );
+    }
 }

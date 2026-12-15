@@ -1,6 +1,7 @@
 //! Crucible desktop application state, message handling, and `DesktopApp` impl.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,8 @@ use triton_kit::{ConsoleLine, ConsoleView, TextInputAction, TextInputState, Them
 use super::theme::load_triton_theme;
 use super::view;
 use super::watcher::{
-    CreateVmParams, FileDialogPurpose, GuiEvent, SerialStreamHandle, VmSnapshot, scan_vms,
-    spawn_copy_clipboard, spawn_create_vm, spawn_delete_vm, spawn_launch_vm,
+    CreateVmParams, FileDialogPurpose, GuiEvent, ScanWorker, SerialStreamHandle, VmSnapshot,
+    scan_vms, spawn_copy_clipboard, spawn_create_vm, spawn_delete_vm, spawn_launch_vm,
     spawn_mount_shared_folder, spawn_pause_resume, spawn_reset_vm, spawn_set_iso, spawn_stop_vm,
 };
 
@@ -36,6 +37,14 @@ pub enum GuiTimer {
     ToastDismiss,
 }
 
+/// Pending destructive confirmation modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingConfirm {
+    /// Permanently delete a VM and its disk images.
+    DeleteVm(String),
+    /// Stop and discard a running ephemeral session (either fresh restart or Safe 2D reboot).
+    DiscardEphemeral { vm: String, safe_2d: bool },
+}
 /// Active toast notification banner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastNotice {
@@ -101,6 +110,11 @@ pub enum Msg {
     ShutdownVm(String),
     ResetVm {
         vm: String,
+        recreate_ephemeral: bool,
+        safe_2d: bool,
+    },
+    RequestDiscardEphemeral {
+        vm: String,
         safe_2d: bool,
     },
     PickInsertIso(String),
@@ -111,8 +125,8 @@ pub enum Msg {
     },
     ToggleEphemeralPref(String),
     RequestDeleteVm(String),
-    CancelDeleteVm,
-    ConfirmDeleteVm(String),
+    CancelConfirm,
+    ConfirmPending,
 
     // 3 instant VM creation flows (#10)
     OpenCreateDialog(CreationMode),
@@ -181,7 +195,7 @@ pub struct CrucibleApp {
 
     // Overlays & modals
     pub create_dialog: Option<CreateDialogState>,
-    pub confirm_delete: Option<String>,
+    pub pending_confirm: Option<PendingConfirm>,
     pub drop_hover: bool,
     pub toast: Option<ToastNotice>,
 
@@ -194,15 +208,21 @@ pub struct CrucibleApp {
     pub serial_lines: Vec<ConsoleLine>,
     pub serial_connected: bool,
 
-    // Background event channel & serial stream handle
+    // Background event channel, scanner & serial stream handle
     events: Option<EventSender<GuiEvent>>,
+    scanner: Option<ScanWorker>,
     serial_stream: SerialStreamHandle,
 }
 
 impl CrucibleApp {
     /// Create a live [`CrucibleApp`] backed by the user's XDG storage layout,
-    /// live Triton theme (`palette.json`), and `calloop` event sender.
-    pub fn new(layout: StorageLayout, events: Option<EventSender<GuiEvent>>) -> Self {
+    /// live Triton theme (`palette.json`), background scanner, and `calloop`
+    /// event sender.
+    pub fn new(
+        layout: StorageLayout,
+        events: Option<EventSender<GuiEvent>>,
+        scanner: Option<ScanWorker>,
+    ) -> Self {
         let theme = load_triton_theme();
         let host_caps = HostCapabilities::probe();
         let vms = scan_vms(&layout);
@@ -216,7 +236,7 @@ impl CrucibleApp {
             selected_vm,
             ephemeral_prefs: HashMap::new(),
             create_dialog: None,
-            confirm_delete: None,
+            pending_confirm: None,
             drop_hover: false,
             toast: None,
             port_input: TextInputState::default(),
@@ -225,6 +245,7 @@ impl CrucibleApp {
             serial_lines: Vec::new(),
             serial_connected: false,
             events,
+            scanner,
             serial_stream: SerialStreamHandle::default(),
         }
     }
@@ -290,7 +311,14 @@ impl CrucibleApp {
                     }
                 }
             }
-            GuiEvent::SerialStateChanged { vm, connected } => {
+            GuiEvent::SerialStateChanged {
+                vm,
+                generation,
+                connected,
+            } => {
+                if !connected {
+                    self.serial_stream.mark_disconnected(&vm, generation);
+                }
                 if self.selected_vm.as_deref() == Some(vm.as_str()) {
                     self.serial_connected = connected;
                 }
@@ -317,14 +345,16 @@ impl CrucibleApp {
                 refresh_vms,
                 select_vm,
             } => {
-                if refresh_vms {
-                    let vms = scan_vms(&self.layout);
-                    self.apply_vm_list(vms);
-                }
-                if let Some(name) = select_vm
-                    && self.vms.iter().any(|v| v.config.name == name)
-                {
+                if let Some(name) = select_vm {
                     self.selected_vm = Some(name);
+                }
+                if refresh_vms {
+                    if let Some(ref scanner) = self.scanner {
+                        scanner.request();
+                    } else {
+                        let vms = scan_vms(&self.layout);
+                        self.apply_vm_list(vms);
+                    }
                 }
                 self.sync_serial_stream();
                 cmds.extend(self.show_toast(title, detail, is_error));
@@ -411,8 +441,13 @@ impl CrucibleApp {
         mutate(&mut cfg)?;
         cfg.save(&vm_paths.config_file())
             .map_err(|e| e.to_string())?;
-        let vms = scan_vms(&self.layout);
-        self.apply_vm_list(vms);
+        // Update in-memory snapshot immediately without blocking the GUI thread on QMP/QGA.
+        if let Some(entry) = self.vms.iter_mut().find(|v| v.config.name == vm) {
+            entry.config = cfg.clone();
+        }
+        if let Some(ref scanner) = self.scanner {
+            scanner.request();
+        }
         Ok(cfg)
     }
 
@@ -543,15 +578,17 @@ impl DesktopApp for CrucibleApp {
                     spawn_stop_vm(vm, false, self.layout.clone(), tx);
                 }
             }
-            Msg::ResetVm { vm, safe_2d } => {
-                let recreate_ephemeral = self
-                    .vms
-                    .iter()
-                    .find(|v| v.config.name == vm)
-                    .is_some_and(|v| self.ephemeral_enabled(v));
+            Msg::ResetVm {
+                vm,
+                recreate_ephemeral,
+                safe_2d,
+            } => {
                 if let Some(tx) = self.events.clone() {
                     spawn_reset_vm(vm, recreate_ephemeral, safe_2d, self.layout.clone(), tx);
                 }
+            }
+            Msg::RequestDiscardEphemeral { vm, safe_2d } => {
+                self.pending_confirm = Some(PendingConfirm::DiscardEphemeral { vm, safe_2d });
             }
             Msg::PickInsertIso(vm) => {
                 let req = FileDialogRequest::open_file("Select ISO image")
@@ -581,15 +618,23 @@ impl DesktopApp for CrucibleApp {
                 self.ephemeral_prefs.insert(vm, !current);
             }
             Msg::RequestDeleteVm(vm) => {
-                self.confirm_delete = Some(vm);
+                self.pending_confirm = Some(PendingConfirm::DeleteVm(vm));
             }
-            Msg::CancelDeleteVm => {
-                self.confirm_delete = None;
+            Msg::CancelConfirm => {
+                self.pending_confirm = None;
             }
-            Msg::ConfirmDeleteVm(vm) => {
-                self.confirm_delete = None;
-                if let Some(tx) = self.events.clone() {
-                    spawn_delete_vm(vm, self.layout.clone(), tx);
+            Msg::ConfirmPending => {
+                if let Some(action) = self.pending_confirm.take()
+                    && let Some(tx) = self.events.clone()
+                {
+                    match action {
+                        PendingConfirm::DeleteVm(vm) => {
+                            spawn_delete_vm(vm, self.layout.clone(), tx);
+                        }
+                        PendingConfirm::DiscardEphemeral { vm, safe_2d } => {
+                            spawn_reset_vm(vm, true, safe_2d, self.layout.clone(), tx);
+                        }
+                    }
                 }
             }
 
@@ -727,31 +772,33 @@ impl DesktopApp for CrucibleApp {
                 }
             }
             Msg::ToggleAutoSsh(vm) => {
-                if let Err(err) =
-                    self.mutate_vm_config(&vm, |cfg| {
-                        if let Some(pos) = cfg
-                            .network
-                            .port_forwards
-                            .iter()
-                            .position(|p| p.protocol == PortProtocol::Tcp && p.guest_port == 22)
-                        {
-                            cfg.network.port_forwards.remove(pos);
-                        } else {
-                            let mut host_port = 2222u16;
-                            while cfg.network.port_forwards.iter().any(|p| {
-                                p.protocol == PortProtocol::Tcp && p.host_port == host_port
-                            }) {
-                                host_port = host_port.saturating_add(1);
-                            }
-                            cfg.network.port_forwards.push(PortForward {
-                                host_port,
-                                guest_port: 22,
-                                protocol: PortProtocol::Tcp,
-                            });
-                        }
-                        Ok(())
-                    })
-                {
+                let used_ports: HashSet<u16> = self
+                    .vms
+                    .iter()
+                    .flat_map(|v| v.config.network.port_forwards.iter())
+                    .filter(|p| p.protocol == PortProtocol::Tcp)
+                    .map(|p| p.host_port)
+                    .collect();
+                if let Err(err) = self.mutate_vm_config(&vm, |cfg| {
+                    if let Some(pos) = cfg
+                        .network
+                        .port_forwards
+                        .iter()
+                        .position(|p| p.protocol == PortProtocol::Tcp && p.guest_port == 22)
+                    {
+                        cfg.network.port_forwards.remove(pos);
+                    } else {
+                        let host_port = find_free_ssh_host_port(&used_ports).ok_or_else(|| {
+                            "no free host TCP port available in 2222..=2322".to_owned()
+                        })?;
+                        cfg.network.port_forwards.push(PortForward {
+                            host_port,
+                            guest_port: 22,
+                            protocol: PortProtocol::Tcp,
+                        });
+                    }
+                    Ok(())
+                }) {
                     cmds.extend(self.show_toast(
                         "Failed to update SSH forward".into(),
                         Some(err),
@@ -1035,6 +1082,13 @@ pub fn parse_port_spec(raw: &str) -> Result<PortForward, String> {
         guest_port,
         protocol,
     })
+}
+
+/// Find an available localhost TCP port for SSH forwarding across all
+/// configured VMs and active host listeners (`2222..=2322`).
+fn find_free_ssh_host_port(used_by_vms: &HashSet<u16>) -> Option<u16> {
+    (2222u16..=2322u16)
+        .find(|port| !used_by_vms.contains(port) && TcpListener::bind(("127.0.0.1", *port)).is_ok())
 }
 
 /// Helper to construct a stable [`NodeKey`] for a VM row.

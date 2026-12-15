@@ -132,7 +132,7 @@ pub fn parse_triton_palette(json: &str) -> Option<Theme> {
 
 fn parse_hex6(hex: &str) -> Option<Color> {
     let raw = hex.strip_prefix('#')?;
-    if raw.len() != 6 {
+    if raw.len() != 6 || !raw.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
@@ -199,6 +199,8 @@ mod tests {
     fn rejects_invalid_variant_or_hex() {
         assert!(parse_triton_palette(&sample_palette_json("sepia", "#99ccff")).is_none());
         assert!(parse_triton_palette(&sample_palette_json("dark", "99ccff")).is_none());
+        // 6 UTF-8 bytes ("ééé" = 3 × 2 bytes) must not panic on slicing.
+        assert!(parse_triton_palette(&sample_palette_json("dark", "#ééé")).is_none());
         assert!(parse_triton_palette("{}").is_none());
     }
 }

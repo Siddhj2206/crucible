@@ -1457,12 +1457,12 @@ dependencies = [
 [[package]]
 name = "triton-design"
 version = "0.1.0"
-source = "git+https://github.com/projectsolstice/triton.git?branch=feat%2Fdmabuf-viewport-input#857fc72ca341af07f095d2fb1a5a415e2da1be71"
+source = "git+https://github.com/projectsolstice/triton.git?branch=feat%2Fdmabuf-viewport-input#1a50d0b46e75d4d619de9645e84396db16fcc10d"
 
 [[package]]
 name = "triton-engine"
 version = "0.1.0"
-source = "git+https://github.com/projectsolstice/triton.git?branch=feat%2Fdmabuf-viewport-input#857fc72ca341af07f095d2fb1a5a415e2da1be71"
+source = "git+https://github.com/projectsolstice/triton.git?branch=feat%2Fdmabuf-viewport-input#1a50d0b46e75d4d619de9645e84396db16fcc10d"
 dependencies = [
  "cosmic-text",
  "etagere",
@@ -1487,7 +1487,7 @@ dependencies = [
 [[package]]
 name = "triton-kit"
 version = "0.1.0"
-source = "git+https://github.com/projectsolstice/triton.git?branch=feat%2Fdmabuf-viewport-input#857fc72ca341af07f095d2fb1a5a415e2da1be71"
+source = "git+https://github.com/projectsolstice/triton.git?branch=feat%2Fdmabuf-viewport-input#1a50d0b46e75d4d619de9645e84396db16fcc10d"
 dependencies = [
  "serde_json",
  "triton-design",

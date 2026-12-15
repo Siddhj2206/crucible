@@ -89,7 +89,14 @@ impl StorageLayout {
             }
         };
 
-        let state_base = match lookup("XDG_STATE_HOME").filter(|p| p.is_absolute()) {
+        // Prefer an explicit `XDG_STATE_HOME` override; otherwise use
+        // `$XDG_RUNTIME_DIR` (e.g. `/run/user/$UID`, `user_tmp_t` under
+        // SELinux so `passt_t` can bind `passt.sock`) and fall back to
+        // `~/.local/state` when `$XDG_RUNTIME_DIR` is unavailable.
+        let state_base = match lookup("XDG_STATE_HOME")
+            .filter(|p| p.is_absolute())
+            .or_else(|| lookup("XDG_RUNTIME_DIR").filter(|p| p.is_absolute()))
+        {
             Some(dir) => dir,
             None => {
                 let home = lookup("HOME")
@@ -327,6 +334,23 @@ mod tests {
             layout.state_dir,
             PathBuf::from("/run/user/1000/state/crucible")
         );
+    }
+
+    #[test]
+    fn xdg_runtime_dir_used_when_state_home_unset() {
+        let env: HashMap<&str, PathBuf> = [
+            ("HOME", PathBuf::from("/home/tester")),
+            ("XDG_RUNTIME_DIR", PathBuf::from("/run/user/1000")),
+        ]
+        .into_iter()
+        .collect();
+        let layout = StorageLayout::from_lookup(|k| env.get(k).cloned()).unwrap();
+
+        assert_eq!(
+            layout.data_dir,
+            PathBuf::from("/home/tester/.local/share/crucible")
+        );
+        assert_eq!(layout.state_dir, PathBuf::from("/run/user/1000/crucible"));
     }
 
     #[test]

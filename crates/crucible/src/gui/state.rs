@@ -11,7 +11,7 @@ use crucible_core::{
     validate_vm_name,
 };
 use triton_engine::{
-    AppCommand, DesktopApp, DesktopWindow, DragEvent, DragPhase, Element, EventSender,
+    AppCommand, BuiltFrame, DesktopApp, DesktopWindow, DragEvent, DragPhase, Element, EventSender,
     FileDialogRequest, FileDropEvent, FileFilter, ImageStore, InputEvent, InputGrab, NodeKey,
     PointerButton, PortalError, RawInputEvent, ViewContext, WindowSpec, spawn_file_dialog,
 };
@@ -318,12 +318,17 @@ impl CrucibleApp {
                 self.sync_serial_stream();
             }
             GuiEvent::Display { vm, event } => {
+                let disconnected =
+                    matches!(event, crucible_core::DisplayEvent::Disconnected { .. });
                 let vp_out = self.viewports.on_display_event(&vm, event);
                 if !vp_out.dirty {
                     cmds.clear();
                 }
                 if vp_out.release_grab {
                     cmds.push(AppCommand::SetInputGrab(None));
+                }
+                if disconnected && let Some(ref scanner) = self.scanner {
+                    scanner.request();
                 }
             }
             GuiEvent::ThemeChanged(theme) => {
@@ -940,11 +945,6 @@ impl DesktopApp for CrucibleApp {
                 self.viewports.last_viewport_rect = Some(event.rect);
                 match event.phase {
                     DragPhase::Start => {
-                        self.viewports.request_resize(
-                            &vm,
-                            event.rect.w.round().max(0.0) as u32,
-                            event.rect.h.round().max(0.0) as u32,
-                        );
                         if self.viewports.grabbed_vm.as_deref() != Some(vm.as_str()) {
                             self.viewports.start_grab(vm.clone(), false);
                             cmds.push(AppCommand::SetInputGrab(Some((
@@ -1033,6 +1033,14 @@ impl DesktopApp for CrucibleApp {
             }
         }
         cmds
+    }
+
+    fn on_layout(&mut self, frame: &BuiltFrame<Self::Message>, scale: f32, _now: Instant) {
+        if let Some(vm_name) = self.selected_vm.clone()
+            && let Some(rect) = frame.rect_of(view::viewport_surface_key(&vm_name))
+        {
+            self.viewports.update_viewport_layout(&vm_name, rect, scale);
+        }
     }
 }
 

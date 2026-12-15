@@ -27,12 +27,14 @@ enum PendingFrame {
     DmaBuf(DmaBufData),
     DamageDmaBuf,
     Rgba(ImageData),
-    Disabled,
 }
 
 /// Live display state for one running embedded-display VM.
 pub struct VmViewport {
     session: DbusDisplaySession,
+    /// QEMU process ID this display session is attached to (used to detect
+    /// CLI restarts and re-attach seamlessly without restarting the GUI).
+    pid: Option<u32>,
     pub connected: bool,
     pub is_dmabuf: bool,
     pub resolution: Option<(u32, u32)>,
@@ -78,6 +80,9 @@ pub struct ViewportManager {
     pub pointer_locked: bool,
     /// Last known guest-facing viewport rect (for absolute pointer mapping & scroll hit test).
     pub last_viewport_rect: Option<Rect>,
+    /// Desired physical-pixel resolution per VM from the latest layout pass,
+    /// applied automatically as soon as the D-Bus display connects or resizes.
+    desired_resizes: HashMap<String, (u32, u32)>,
 
     // Held keys & mouse buttons for clean synthetic release on grab loss/teardown.
     held_keys: HashSet<u32>,
@@ -147,22 +152,25 @@ impl ViewportManager {
         events: Option<&EventSender<GuiEvent>>,
     ) -> ViewportSyncOutcome {
         let mut outcome = ViewportSyncOutcome::default();
-        let mut active_names: HashSet<&str> = HashSet::new();
+        let mut active_pids: HashMap<&str, Option<u32>> = HashMap::new();
         for vm in vms {
             let running_embedded = (vm.status.state == "running" || vm.status.state == "paused")
                 && !vm.status.headless
                 && vm.status.embedded_display;
             if running_embedded {
-                active_names.insert(vm.config.name.as_str());
+                active_pids.insert(vm.config.name.as_str(), vm.status.pid);
             }
         }
 
-        // Tear down sessions for VMs that are no longer running embedded.
+        // Tear down sessions for VMs that stopped OR restarted with a new QEMU PID.
         let to_remove: Vec<String> = self
             .sessions
-            .keys()
-            .filter(|name| !active_names.contains(name.as_str()))
-            .cloned()
+            .iter()
+            .filter(|(name, vp)| match active_pids.get(name.as_str()) {
+                None => true,
+                Some(&new_pid) => new_pid.is_some() && vp.pid.is_some() && new_pid != vp.pid,
+            })
+            .map(|(name, _)| name.clone())
             .collect();
         for name in to_remove {
             if self.grabbed_vm.as_deref() == Some(name.as_str()) {
@@ -182,9 +190,12 @@ impl ViewportManager {
             return outcome;
         };
 
-        // Attach to newly running embedded-display VMs.
-        for name in active_names {
-            if self.sessions.contains_key(name) {
+        // Attach to newly running (or newly restarted) embedded-display VMs.
+        for (name, pid) in active_pids {
+            if let Some(existing) = self.sessions.get_mut(name) {
+                if existing.pid.is_none() {
+                    existing.pid = pid;
+                }
                 continue;
             }
             let Ok(rt) = layout.runtime_paths(name) else {
@@ -203,10 +214,12 @@ impl ViewportManager {
                 });
             }) {
                 Ok(session) => {
+                    tracing::debug!(vm = name, ?pid, "attached D-Bus display session");
                     self.sessions.insert(
                         name.to_owned(),
                         VmViewport {
                             session,
+                            pid,
                             connected: false,
                             is_dmabuf: false,
                             resolution: None,
@@ -234,6 +247,15 @@ impl ViewportManager {
         match event {
             DisplayEvent::Connected => {
                 vp.connected = true;
+                if let Some(&(w, h)) = self.desired_resizes.get(vm)
+                    && vp.last_sent_resize != Some((w, h))
+                {
+                    vp.last_sent_resize = Some((w, h));
+                    vp.session.send(DisplayCommand::Resize {
+                        width: w,
+                        height: h,
+                    });
+                }
                 ViewportSyncOutcome {
                     dirty: true,
                     release_grab: false,
@@ -281,11 +303,14 @@ impl ViewportManager {
                 }
             }
             DisplayEvent::Disabled => {
-                vp.pending = PendingFrame::Disabled;
-                ViewportSyncOutcome {
-                    dirty: true,
-                    release_grab: false,
-                }
+                // Keep the last valid GPU texture and resolution visible across
+                // transient guest modesets / output switches so resolution
+                // changes never flash a blank screen or loading placeholder.
+                tracing::debug!(
+                    vm,
+                    "guest display disabled/modesetting; retaining last frame"
+                );
+                ViewportSyncOutcome::default()
             }
             DisplayEvent::Disconnected { .. } => {
                 let mut release_grab = false;
@@ -336,14 +361,28 @@ impl ViewportManager {
                         vp.image_id = Some(images.insert(data));
                     }
                 },
-                PendingFrame::Disabled => {
-                    if let Some(id) = vp.image_id.take() {
-                        images.remove(id);
-                    }
-                    vp.resolution = None;
-                }
             }
         }
+    }
+
+    /// Update the resolved viewport rectangle and HiDPI scale from `on_layout`
+    /// and automatically request a matching physical-pixel guest resolution.
+    pub fn update_viewport_layout(&mut self, vm: &str, rect: Rect, scale: f32) {
+        self.last_viewport_rect = Some(rect);
+        let eff_scale = if scale.is_finite() && scale > 0.25 {
+            scale
+        } else {
+            1.0
+        };
+        // Even-align physical pixels so GPU/video scanouts avoid odd-dimension
+        // stride quirks, and clamp to sane display bounds.
+        let phys_w = (((rect.w * eff_scale).round().max(0.0) as u32) & !1).min(7680);
+        let phys_h = (((rect.h * eff_scale).round().max(0.0) as u32) & !1).min(4320);
+        if phys_w < 320 || phys_h < 200 {
+            return;
+        }
+        self.desired_resizes.insert(vm.to_owned(), (phys_w, phys_h));
+        self.request_resize(vm, phys_w, phys_h);
     }
 
     /// Request the guest display to resize to `(width, height)` if changed.

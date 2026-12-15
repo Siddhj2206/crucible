@@ -147,7 +147,7 @@ pub fn build_qemu_command(
 
     // Graphics device & display backend.
     let vga_device = match graphics_backend {
-        GraphicsBackend::Venus => "virtio-vga-gl,blob=true,venus=true",
+        GraphicsBackend::Venus => "virtio-vga-gl,blob=true,venus=true,hostmem=4G",
         GraphicsBackend::Virgl => "virtio-vga-gl",
         GraphicsBackend::Safe2d => "virtio-vga",
     };
@@ -213,10 +213,10 @@ pub fn build_qemu_command(
         args.extend(["-device".into(), "scsi-cd,id=cd0,bus=scsi0.0".into()]);
     }
 
-    // Audio (PipeWire virtio-snd) when graphical.
+    // Audio (PipeWire virtio-sound) when graphical.
     if !options.headless {
         args.extend(["-audiodev".into(), "pipewire,id=snd0".into()]);
-        args.extend(["-device".into(), "virtio-snd-pci,audiodev=snd0".into()]);
+        args.extend(["-device".into(), "virtio-sound-pci,audiodev=snd0".into()]);
     }
 
     // Memory ballooning so idle VMs return unused RAM.
@@ -400,7 +400,7 @@ mod tests {
         assert!(!spec.args.iter().any(|a| a.contains("accel=kvm")));
         assert!(
             spec.args
-                .contains(&"virtio-vga-gl,blob=true,venus=true".into())
+                .contains(&"virtio-vga-gl,blob=true,venus=true,hostmem=4G".into())
         );
         assert!(spec.args.contains(&"gtk,gl=on".into()));
         assert!(spec.args.contains(&"virtio-keyboard-pci".into()));

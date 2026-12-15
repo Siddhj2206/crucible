@@ -541,6 +541,7 @@ pub fn spawn_with_pdeathsig(program: &Path, args: &[String], stderr: Stdio) -> R
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
+    apply_nix_host_gl_env(&mut cmd, program);
 
     #[allow(
         unsafe_code,
@@ -567,6 +568,42 @@ pub fn spawn_with_pdeathsig(program: &Path, args: &[String], stderr: Stdio) -> R
         program: program.display().to_string(),
         message: e.to_string(),
     })
+}
+
+/// On non-NixOS Linux hosts (e.g. Fedora/Silverblue) running a Nix-installed
+/// QEMU binary, Nix's Mesa looks for `/run/opengl-driver/lib/gbm` which does
+/// not exist outside NixOS, causing `egl: gbm_create_device failed`. Point it
+/// at the host's `/usr/lib64/{gbm,dri}` only when that exact mismatch applies.
+fn apply_nix_host_gl_env(cmd: &mut Command, program: &Path) {
+    let is_qemu = program
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("qemu-system-"));
+    if !is_qemu || std::env::var_os("GBM_BACKENDS_PATH").is_some() {
+        return;
+    }
+    let is_nix_binary = fs::canonicalize(program)
+        .map(|p| p.starts_with("/nix/store"))
+        .unwrap_or(false);
+    if !is_nix_binary
+        || Path::new("/run/opengl-driver/lib/gbm").exists()
+        || !Path::new("/usr/lib64/gbm").exists()
+    {
+        return;
+    }
+    cmd.env("GBM_BACKENDS_PATH", "/usr/lib64/gbm");
+    if std::env::var_os("LIBGL_DRIVERS_PATH").is_none() && Path::new("/usr/lib64/dri").exists() {
+        cmd.env("LIBGL_DRIVERS_PATH", "/usr/lib64/dri");
+    }
+    let ld_path = match std::env::var_os("LD_LIBRARY_PATH") {
+        Some(existing) if !existing.is_empty() => {
+            let mut combined = existing;
+            combined.push(":/usr/lib64");
+            combined
+        }
+        _ => std::ffi::OsString::from("/usr/lib64"),
+    };
+    cmd.env("LD_LIBRARY_PATH", ld_path);
 }
 
 /// Configure `cmd` to start in a new POSIX session (`setsid`) so a detached

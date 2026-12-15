@@ -350,6 +350,15 @@ impl QemuDisplayListener {
         modifier: u64,
         y0_top: bool,
     ) {
+        tracing::debug!(
+            width,
+            height,
+            stride,
+            fourcc = format_args!("0x{fourcc:08x}"),
+            modifier = format_args!("0x{modifier:016x}"),
+            y0_top,
+            "D-Bus ScanoutDMABUF received"
+        );
         let fd: OwnedFd = dmabuf.into();
         (self.on_event)(DisplayEvent::ScanoutDmaBuf(DisplayDmaBuf {
             width,
@@ -377,6 +386,7 @@ impl QemuDisplayListener {
     }
 
     fn disable(&self) {
+        tracing::debug!("D-Bus display Disable received (guest modeset or blank)");
         (self.on_event)(DisplayEvent::Disabled);
     }
 
@@ -465,6 +475,20 @@ impl QemuScanoutDmabuf2Listener {
         } else {
             None
         };
+
+        tracing::debug!(
+            x,
+            y,
+            width,
+            height,
+            backing_width = bw,
+            backing_height = bh,
+            planes = planes.len(),
+            fourcc = format_args!("0x{fourcc:08x}"),
+            modifier = format_args!("0x{modifier:016x}"),
+            y0_top,
+            "D-Bus ScanoutDMABUF2 received"
+        );
 
         (self.on_event)(DisplayEvent::ScanoutDmaBuf(DisplayDmaBuf {
             width: bw,
@@ -695,9 +719,13 @@ async fn run_dbus_loop(
             }
             DisplayCommand::Resize { width, height } => {
                 if width > 0 && height > 0 {
-                    let _ = console_proxy
+                    tracing::debug!(width, height, "D-Bus Console.SetUIInfo resize request");
+                    if let Err(err) = console_proxy
                         .call_noreply("SetUIInfo", &(0u16, 0u16, 0i32, 0i32, width, height))
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(width, height, %err, "D-Bus SetUIInfo failed");
+                    }
                 }
             }
         }

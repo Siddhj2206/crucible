@@ -19,14 +19,15 @@ pub use config::{
     CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, GraphicsMode, MIN_MEMORY_MIB, NetworkConfig,
     PortForward, PortProtocol, SharedFolder, VmConfig,
 };
-pub use console::{follow_serial, is_serial_ready, read_serial_log};
+pub use console::{follow_serial, follow_serial_chunks, is_serial_ready, read_serial_log};
 pub use disk::{
     BackingFingerprint, attach_iso, create_sparse_qcow2, eject_iso, prepare_ovmf_vars,
     recreate_ephemeral_overlay, verify_ephemeral_overlay,
 };
 pub use error::{Error, Result};
 pub use guest::{
-    GuestExecOutput, QgaClient, VmStatus, exec_in_guest, exec_via_ssh, query_vm_status,
+    GuestExecOutput, GuestExecStatus, QgaClient, VmStatus, build_ssh_remote_command, exec_in_guest,
+    exec_via_ssh, query_vm_status, validate_ssh_user,
 };
 pub use paths::{MAX_VM_NAME_LEN, RuntimePaths, StorageLayout, VmPaths, validate_vm_name};
 pub use probe::{
@@ -34,12 +35,12 @@ pub use probe::{
 };
 pub use qemu::{
     DiskFormat, LaunchOptions, QemuCommandSpec, build_passt_args, build_qemu_command,
-    build_virtiofsd_args,
+    build_virtiofsd_args, escape_qemu_opt,
 };
 pub use qmp::{QmpClient, QmpRunStatus, ScreenshotInfo, parse_ppm_p6};
 pub use supervisor::{
-    RuntimeState, VmSupervisor, cleanup_runtime_files, cleanup_stale_runtime, is_pid_alive,
-    is_vm_running, stop_running_vm,
+    ProcessIdentity, RuntimeState, VmLifecycleLock, VmSupervisor, cleanup_runtime_files,
+    cleanup_stale_runtime, is_pid_alive, is_vm_running, stop_running_vm,
 };
 
 /// Default XDG application identifier used for `~/.local/share/crucible` and

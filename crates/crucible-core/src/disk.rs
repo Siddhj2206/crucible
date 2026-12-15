@@ -2,7 +2,7 @@
 //! and config-level ISO attach/eject helpers.
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
@@ -14,13 +14,7 @@ use crate::config::VmConfig;
 use crate::error::{Error, Result};
 use crate::qemu::DiskFormat;
 
-/// Threshold below which the entire backing image is hashed; above this,
-/// we hash the file size plus the first and last 64 KiB blocks so multi-GiB
-/// disk images are fingerprinted in <1 ms.
-const FULL_HASH_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
-const SAMPLE_CHUNK_BYTES: usize = 64 * 1024;
-
-/// Fingerprint of a backing image stored alongside an ephemeral `qcow2` overlay.
+/// Fingerprint of a backing image stored alongside a `qcow2` overlay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackingFingerprint {
     /// Canonicalized or absolute path to the backing image.
@@ -33,12 +27,12 @@ pub struct BackingFingerprint {
     pub mtime_secs: u64,
     /// Modification time (sub-second nanoseconds).
     pub mtime_nanos: u32,
-    /// Hex-encoded SHA-256 content fingerprint.
+    /// Hex-encoded full-file SHA-256 content digest.
     pub content_hash: String,
 }
 
 impl BackingFingerprint {
-    /// Compute the fingerprint of `backing_path` on disk.
+    /// Compute the full streaming SHA-256 fingerprint of `backing_path` on disk.
     pub fn compute(backing_path: &Path) -> Result<Self> {
         let canonical =
             fs::canonicalize(backing_path).unwrap_or_else(|_| backing_path.to_path_buf());
@@ -51,7 +45,7 @@ impl BackingFingerprint {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
 
-        let content_hash = fingerprint_file(&canonical, size_bytes)?;
+        let content_hash = hash_file_streaming(&canonical)?;
         let format = DiskFormat::from_path(&canonical).as_qemu_str().to_owned();
 
         Ok(Self {
@@ -112,8 +106,8 @@ pub fn create_sparse_qcow2(qemu_img: &Path, disk_path: &Path, size_gib: u64) -> 
     )
 }
 
-/// Create (or discard and recreate) an ephemeral `qcow2` overlay backed by
-/// `backing_path`, and persist its [`BackingFingerprint`] to `meta_path`.
+/// Create (or discard and recreate) a `qcow2` overlay backed by `backing_path`,
+/// and persist its [`BackingFingerprint`] to `meta_path`.
 pub fn recreate_ephemeral_overlay(
     qemu_img: &Path,
     backing_path: &Path,
@@ -147,28 +141,44 @@ pub fn recreate_ephemeral_overlay(
     Ok(fingerprint)
 }
 
-/// Verify that an existing overlay's backing image has not been modified or
-/// rebuilt since the overlay was created.
+/// Verify that an existing overlay still matches `expected_backing` (both
+/// canonical path and full content/mtime fingerprint).
 ///
 /// Returns `Ok(true)` if the overlay is valid and fresh, `Ok(false)` if the
 /// overlay or metadata does not exist yet, and `Err(Error::StaleOverlay)` if
-/// the backing file changed.
-pub fn verify_ephemeral_overlay(overlay_path: &Path, meta_path: &Path) -> Result<bool> {
+/// the backing image path or content changed.
+pub fn verify_ephemeral_overlay(
+    expected_backing: &Path,
+    overlay_path: &Path,
+    meta_path: &Path,
+) -> Result<bool> {
     if !overlay_path.exists() {
         return Ok(false);
     }
     let Some(saved) = BackingFingerprint::load(meta_path)? else {
         return Ok(false);
     };
-    let current = BackingFingerprint::compute(&saved.path)?;
+    let canonical_expected =
+        fs::canonicalize(expected_backing).unwrap_or_else(|_| expected_backing.to_path_buf());
+    if saved.path != canonical_expected {
+        return Err(Error::StaleOverlay {
+            path: canonical_expected,
+        });
+    }
+    let current = BackingFingerprint::compute(&canonical_expected)?;
     if current != saved {
-        return Err(Error::StaleOverlay { path: saved.path });
+        return Err(Error::StaleOverlay {
+            path: canonical_expected,
+        });
     }
     Ok(true)
 }
 
 /// Ensure a writable per-VM UEFI NVRAM file exists by copying the OVMF vars
 /// template if `dest` is missing (or unconditionally when `overwrite` is true).
+///
+/// Explicitly makes the copied file owner-writable (`0o644`) because template
+/// files in `/nix/store` or `/usr/share` are read-only (`0o444`).
 pub fn prepare_ovmf_vars(template: &Path, dest: &Path, overwrite: bool) -> Result<()> {
     if dest.exists() && !overwrite {
         return Ok(());
@@ -177,6 +187,15 @@ pub fn prepare_ovmf_vars(template: &Path, dest: &Path, overwrite: bool) -> Resul
         fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     }
     fs::copy(template, dest).map_err(|e| Error::io(dest, e))?;
+    let mut perms = fs::metadata(dest)
+        .map_err(|e| Error::io(dest, e))?
+        .permissions();
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "copied OVMF template from /nix/store or /usr/share must be writable by QEMU"
+    )]
+    perms.set_readonly(false);
+    fs::set_permissions(dest, perms).map_err(|e| Error::io(dest, e))?;
     Ok(())
 }
 
@@ -217,30 +236,16 @@ fn run_qemu_img(qemu_img: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn fingerprint_file(path: &Path, size_bytes: u64) -> Result<String> {
+fn hash_file_streaming(path: &Path) -> Result<String> {
     let mut file = File::open(path).map_err(|e| Error::io(path, e))?;
     let mut hasher = Sha256::new();
-    hasher.update(size_bytes.to_le_bytes());
-
-    if size_bytes <= FULL_HASH_THRESHOLD_BYTES {
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = file.read(&mut buf).map_err(|e| Error::io(path, e))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| Error::io(path, e))?;
+        if n == 0 {
+            break;
         }
-    } else {
-        let mut head = vec![0u8; SAMPLE_CHUNK_BYTES];
-        let n = file.read(&mut head).map_err(|e| Error::io(path, e))?;
-        hasher.update(&head[..n]);
-
-        file.seek(SeekFrom::End(-(SAMPLE_CHUNK_BYTES as i64)))
-            .map_err(|e| Error::io(path, e))?;
-        let mut tail = vec![0u8; SAMPLE_CHUNK_BYTES];
-        let n = file.read(&mut tail).map_err(|e| Error::io(path, e))?;
-        hasher.update(&tail[..n]);
+        hasher.update(&buf[..n]);
     }
 
     let digest = hasher.finalize();
@@ -259,10 +264,9 @@ mod tests {
     use crate::probe::HostCapabilities;
 
     #[test]
-    fn sparse_qcow2_and_ephemeral_overlay_detect_backing_changes() {
+    fn sparse_qcow2_and_ephemeral_overlay_detect_backing_changes_and_path_swaps() {
         let caps = HostCapabilities::probe();
         let Some(qemu_img) = caps.qemu_img else {
-            // Skip integration assertions only if qemu-img isn't installed in CI.
             return;
         };
 
@@ -270,31 +274,34 @@ mod tests {
         let sparse_disk = tmp.path().join("install.qcow2");
         create_sparse_qcow2(&qemu_img.path, &sparse_disk, 4).unwrap();
         assert!(sparse_disk.is_file());
-        // Sparse 4 GiB qcow2 should take well under 1 MiB on disk.
         assert!(fs::metadata(&sparse_disk).unwrap().len() < 1024 * 1024);
 
-        // Create a raw backing image and an ephemeral overlay on top of it.
-        let backing = tmp.path().join("mercury.img");
-        fs::write(&backing, vec![0xABu8; 64 * 1024]).unwrap();
+        let backing_a = tmp.path().join("mercury-a.img");
+        let backing_b = tmp.path().join("mercury-b.img");
+        fs::write(&backing_a, vec![0xABu8; 64 * 1024]).unwrap();
+        fs::write(&backing_b, vec![0xABu8; 64 * 1024]).unwrap();
 
         let overlay = tmp.path().join("overlay.qcow2");
         let meta = tmp.path().join("ephemeral.json");
 
-        assert!(!verify_ephemeral_overlay(&overlay, &meta).unwrap());
+        assert!(!verify_ephemeral_overlay(&backing_a, &overlay, &meta).unwrap());
 
-        let fp1 = recreate_ephemeral_overlay(&qemu_img.path, &backing, &overlay, &meta).unwrap();
+        let fp1 = recreate_ephemeral_overlay(&qemu_img.path, &backing_a, &overlay, &meta).unwrap();
         assert!(overlay.is_file());
-        assert!(verify_ephemeral_overlay(&overlay, &meta).unwrap());
+        assert!(verify_ephemeral_overlay(&backing_a, &overlay, &meta).unwrap());
 
-        // Simulate rebuilding the backing image (same size, different content).
-        fs::write(&backing, vec![0xCDu8; 64 * 1024]).unwrap();
-        let err = verify_ephemeral_overlay(&overlay, &meta).unwrap_err();
+        // Switching vm.toml to a different backing file path must be detected as stale.
+        let err = verify_ephemeral_overlay(&backing_b, &overlay, &meta).unwrap_err();
         assert!(matches!(err, Error::StaleOverlay { .. }));
 
-        // Recreating the overlay succeeds and updates the fingerprint.
-        let fp2 = recreate_ephemeral_overlay(&qemu_img.path, &backing, &overlay, &meta).unwrap();
+        // Rebuilding backing_a in-place (same size, different content) is detected as stale.
+        fs::write(&backing_a, vec![0xCDu8; 64 * 1024]).unwrap();
+        let err = verify_ephemeral_overlay(&backing_a, &overlay, &meta).unwrap_err();
+        assert!(matches!(err, Error::StaleOverlay { .. }));
+
+        let fp2 = recreate_ephemeral_overlay(&qemu_img.path, &backing_a, &overlay, &meta).unwrap();
         assert_ne!(fp1.content_hash, fp2.content_hash);
-        assert!(verify_ephemeral_overlay(&overlay, &meta).unwrap());
+        assert!(verify_ephemeral_overlay(&backing_a, &overlay, &meta).unwrap());
     }
 
     #[test]

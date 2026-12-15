@@ -195,9 +195,14 @@ impl VmPaths {
         self.dir.join("disk.qcow2")
     }
 
-    /// Path to the VM's ephemeral `qcow2` overlay disk.
+    /// Path to the VM's persistent `qcow2` overlay disk (for `boot-disk-image`).
     pub fn overlay_file(&self) -> PathBuf {
         self.dir.join("overlay.qcow2")
+    }
+
+    /// Metadata file for the persistent `boot-disk-image` overlay.
+    pub fn overlay_meta_file(&self) -> PathBuf {
+        self.dir.join("overlay.meta.json")
     }
 
     /// Path to the per-VM writable UEFI NVRAM variables file.
@@ -248,9 +253,24 @@ impl RuntimePaths {
         self.dir.join("qemu.pid")
     }
 
-    /// Metadata file for ephemeral backing-file tracking.
+    /// Disposable `qcow2` overlay for `--ephemeral` or direct-image runs.
+    pub fn ephemeral_overlay_file(&self) -> PathBuf {
+        self.dir.join("ephemeral-overlay.qcow2")
+    }
+
+    /// Metadata file for disposable ephemeral backing-file tracking.
     pub fn ephemeral_meta_file(&self) -> PathBuf {
         self.dir.join("ephemeral.json")
+    }
+
+    /// Exclusive per-VM lifecycle lock file (`vm.lock`).
+    pub fn lock_file(&self) -> PathBuf {
+        self.dir.join("vm.lock")
+    }
+
+    /// Per-VM SSH `known_hosts` file for `passt` SSH fallback.
+    pub fn known_hosts_file(&self) -> PathBuf {
+        self.dir.join("known_hosts")
     }
 
     /// Runtime process state manifest (`state.json`) tracking helper PIDs.

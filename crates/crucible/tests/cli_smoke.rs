@@ -1,3 +1,4 @@
+use std::fs;
 use std::process::Command;
 
 use serde_json::Value;
@@ -11,6 +12,8 @@ fn cli_end_to_end_lifecycle_and_exit_codes() {
     let tmp = tempfile::tempdir().unwrap();
     let data_home = tmp.path().join("data");
     let state_home = tmp.path().join("state");
+    let iso_file = tmp.path().join("live.iso");
+    fs::write(&iso_file, b"fake-iso").unwrap();
 
     let run = |args: &[&str]| {
         Command::new(crucible_bin())
@@ -34,17 +37,52 @@ fn cli_end_to_end_lifecycle_and_exit_codes() {
     let list: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(list.as_array().unwrap().len(), 0);
 
-    // 3. status of a missing VM returns exit code 3 (NOT_FOUND) with JSON error.
-    let out = run(&["status", "does-not-exist", "--json"]);
-    assert_eq!(out.status.code(), Some(3));
-    let err: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(err["code"], 3);
+    // 3. Unknown VM returns exit code 3 (NOT_FOUND) consistently across all commands.
+    for cmd_args in [
+        &["status", "does-not-exist", "--json"][..],
+        &["console", "does-not-exist", "--json"][..],
+        &["stop", "does-not-exist", "--json"][..],
+        &["screenshot", "does-not-exist", "--json"][..],
+        &["rm", "does-not-exist", "--json"][..],
+        &["exec", "does-not-exist", "--json", "--", "true"][..],
+    ] {
+        let out = run(cmd_args);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "expected exit 3 for {cmd_args:?}, got {:?}",
+            out.status.code()
+        );
+        let err: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(err["code"], 3);
+    }
 
-    // 4. create a live-iso VM (no qemu-img needed) with port forward and share.
+    // 4. Invalid creation flags (live without --iso, or --live with --disk) return exit 2.
+    let out = run(&["create", "bad-live", "--live", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = run(&[
+        "create",
+        "bad-combo",
+        "--live",
+        "--disk",
+        iso_file.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+
+    // 5. Clap parse errors with --json return exit 2 and valid JSON.
+    let out = run(&["--json", "unknown-subcmd"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err["code"], 2);
+
+    // 6. Create a valid live-iso VM with port forward and shared folder.
     let out = run(&[
         "create",
         "smoke-vm",
         "--live",
+        "--iso",
+        iso_file.to_str().unwrap(),
         "--vcpus",
         "2",
         "--memory-mib",
@@ -61,7 +99,7 @@ fn cli_end_to_end_lifecycle_and_exit_codes() {
     assert_eq!(created["mode"], "live-iso");
     assert_eq!(created["vcpus"], 2);
 
-    // 5. list --json shows the created VM as stopped.
+    // 7. list --json shows the created VM as stopped.
     let out = run(&["list", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let list: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -69,7 +107,7 @@ fn cli_end_to_end_lifecycle_and_exit_codes() {
     assert_eq!(list[0]["name"], "smoke-vm");
     assert_eq!(list[0]["state"], "stopped");
 
-    // 6. status --json reports honest stopped state.
+    // 8. status --json reports honest stopped state.
     let out = run(&["status", "smoke-vm", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let st: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -77,15 +115,15 @@ fn cli_end_to_end_lifecycle_and_exit_codes() {
     assert_eq!(st["guest_agent"], false);
     assert_eq!(st["serial_ready"], false);
 
-    // 7. stop on a stopped VM returns exit code 4 (STATE).
+    // 9. stop on a known stopped VM returns exit code 4 (STATE).
     let out = run(&["stop", "smoke-vm", "--json"]);
     assert_eq!(out.status.code(), Some(4));
 
-    // 8. rm --json removes the VM cleanly.
+    // 10. rm --json removes the VM cleanly.
     let out = run(&["rm", "smoke-vm", "--json"]);
     assert_eq!(out.status.code(), Some(0));
 
-    // 9. list --json is empty again.
+    // 11. list --json is empty again.
     let out = run(&["list", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let list: Value = serde_json::from_slice(&out.stdout).unwrap();

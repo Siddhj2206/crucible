@@ -2,9 +2,11 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 use crate::error::{Error, Result};
 use crate::paths::validate_vm_name;
@@ -169,6 +171,35 @@ impl VmConfig {
             )));
         }
 
+        match self.mode {
+            CreationMode::LiveIso => {
+                if self.iso.is_none() {
+                    return Err(Error::Validation(
+                        "live-iso VM requires an 'iso' path".into(),
+                    ));
+                }
+                if self.disk.is_some() {
+                    return Err(Error::Validation(
+                        "live-iso VM must not configure a persistent 'disk'".into(),
+                    ));
+                }
+            }
+            CreationMode::BootDiskImage => {
+                if self.disk.is_none() {
+                    return Err(Error::Validation(
+                        "boot-disk-image VM requires a 'disk' path".into(),
+                    ));
+                }
+            }
+            CreationMode::InstallFromIso => {
+                if self.disk.is_none() {
+                    return Err(Error::Validation(
+                        "install-from-iso VM requires a 'disk' path".into(),
+                    ));
+                }
+            }
+        }
+
         let mut seen_tags = HashSet::new();
         for folder in &self.shared_folders {
             validate_virtiofs_tag(&folder.tag)?;
@@ -231,15 +262,31 @@ impl VmConfig {
         Ok(cfg)
     }
 
-    /// Validate and atomically write this configuration to `path`.
+    /// Additional validation enforced when initially creating a VM (before
+    /// installation media can be ejected).
+    pub fn validate_for_creation(&self) -> Result<()> {
+        self.validate()?;
+        if self.mode == CreationMode::InstallFromIso && self.iso.is_none() {
+            return Err(Error::Validation(
+                "install-from-iso VM requires an '--iso' installation image at creation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate and atomically write this configuration to `path` using a
+    /// unique temporary file in the destination directory (symlink-safe).
     pub fn save(&self, path: &Path) -> Result<()> {
         let content = self.to_toml_string()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-        }
-        let tmp_path = path.with_extension("toml.tmp");
-        fs::write(&tmp_path, content).map_err(|e| Error::io(&tmp_path, e))?;
-        fs::rename(&tmp_path, path).map_err(|e| Error::io(path, e))?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+        let mut tmp = NamedTempFile::new_in(parent).map_err(|e| Error::io(parent, e))?;
+        tmp.write_all(content.as_bytes())
+            .map_err(|e| Error::io(tmp.path(), e))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| Error::io(tmp.path(), e))?;
+        tmp.persist(path).map_err(|e| Error::io(path, e.error))?;
         Ok(())
     }
 }
@@ -279,7 +326,8 @@ mod tests {
 
     #[test]
     fn minimal_vm_toml_uses_sensible_defaults() {
-        let parsed = VmConfig::from_toml_str(r#"name = "mercury""#).unwrap();
+        let parsed =
+            VmConfig::from_toml_str("name = \"mercury\"\ndisk = \"/tmp/disk.qcow2\"").unwrap();
         assert_eq!(parsed.name, "mercury");
         assert_eq!(parsed.mode, CreationMode::InstallFromIso);
         assert_eq!(parsed.vcpus, DEFAULT_VCPUS);
@@ -326,15 +374,30 @@ mod tests {
 
     #[test]
     fn validation_catches_invalid_fields() {
-        let mut bad_cpu = VmConfig::new("demo", CreationMode::LiveIso);
+        let mut live_no_iso = VmConfig::new("demo", CreationMode::LiveIso);
+        assert!(live_no_iso.validate().is_err());
+        live_no_iso.iso = Some(PathBuf::from("/tmp/live.iso"));
+        assert!(live_no_iso.validate().is_ok());
+
+        let mut live_with_disk = live_no_iso.clone();
+        live_with_disk.disk = Some(PathBuf::from("/tmp/disk.qcow2"));
+        assert!(live_with_disk.validate().is_err());
+
+        let mut install_no_iso = VmConfig::new("inst", CreationMode::InstallFromIso);
+        install_no_iso.disk = Some(PathBuf::from("/tmp/inst.qcow2"));
+        // Valid after ISO is ejected, but invalid at creation time.
+        assert!(install_no_iso.validate().is_ok());
+        assert!(install_no_iso.validate_for_creation().is_err());
+
+        let mut bad_cpu = live_no_iso.clone();
         bad_cpu.vcpus = 0;
         assert!(bad_cpu.validate().is_err());
 
-        let mut bad_mem = VmConfig::new("demo", CreationMode::LiveIso);
+        let mut bad_mem = live_no_iso.clone();
         bad_mem.memory_mib = 128;
         assert!(bad_mem.validate().is_err());
 
-        let mut dup_tag = VmConfig::new("demo", CreationMode::LiveIso);
+        let mut dup_tag = live_no_iso.clone();
         dup_tag.shared_folders = vec![
             SharedFolder {
                 host_path: PathBuf::from("/tmp/a"),
@@ -349,7 +412,7 @@ mod tests {
         ];
         assert!(dup_tag.validate().is_err());
 
-        let mut bad_port = VmConfig::new("demo", CreationMode::LiveIso);
+        let mut bad_port = live_no_iso.clone();
         bad_port.network.port_forwards.push(PortForward {
             host_port: 0,
             guest_port: 22,
@@ -357,7 +420,7 @@ mod tests {
         });
         assert!(bad_port.validate().is_err());
 
-        let mut dup_port = VmConfig::new("demo", CreationMode::LiveIso);
+        let mut dup_port = live_no_iso;
         dup_port.network.port_forwards = vec![
             PortForward {
                 host_port: 8080,

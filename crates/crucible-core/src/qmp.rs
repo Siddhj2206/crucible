@@ -1,9 +1,11 @@
 //! QEMU Machine Protocol (QMP) client over Unix domain sockets.
 
+use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,7 @@ use serde_json::{Value, json};
 use crate::error::{Error, Result};
 
 const DEFAULT_QMP_TIMEOUT: Duration = Duration::from_secs(5);
+static NEXT_BLOCKDEV_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Status returned by QMP `query-status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,17 +162,42 @@ impl QmpClient {
         Ok(())
     }
 
+    /// Query the current display framebuffer dimensions `(width, height)` via
+    /// a temporary `screendump` into a private RAII temp directory.
+    pub fn query_display_size(&mut self) -> Result<(u32, u32)> {
+        let tmp_dir = tempfile::tempdir().map_err(|e| Error::io(PathBuf::from("/tmp"), e))?;
+        let ppm_path = tmp_dir.path().join("probe.ppm");
+        let _ = self.execute(
+            "screendump",
+            Some(json!({ "filename": ppm_path.display().to_string() })),
+        )?;
+        let ppm_bytes = fs::read(&ppm_path).map_err(|e| Error::io(&ppm_path, e))?;
+        let (width, height, _) = parse_ppm_p6(&ppm_bytes)?;
+        Ok((width, height))
+    }
+
     /// Capture the VM framebuffer via QMP `screendump` and write it as a PNG
     /// file with exact pixel dimensions.
     pub fn screendump_png(&mut self, output_png: &Path) -> Result<ScreenshotInfo> {
-        if let Some(parent) = output_png.parent()
+        let abs_output = if output_png.is_absolute() {
+            output_png.to_path_buf()
+        } else {
+            env::current_dir()
+                .map_err(|e| Error::io(output_png, e))?
+                .join(output_png)
+        };
+
+        if let Some(parent) = abs_output.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
 
-        let ppm_path = output_png.with_extension("ppm.tmp");
-        let _ = fs::remove_file(&ppm_path);
+        // Write intermediate PPM into a unique private temp directory so QEMU
+        // resolves the exact same absolute path regardless of its cwd and RAII
+        // always cleans up the file.
+        let tmp_dir = tempfile::tempdir().map_err(|e| Error::io(&abs_output, e))?;
+        let ppm_path = tmp_dir.path().join("screendump.ppm");
 
         let _ = self.execute(
             "screendump",
@@ -177,31 +205,40 @@ impl QmpClient {
         )?;
 
         let ppm_bytes = fs::read(&ppm_path).map_err(|e| Error::io(&ppm_path, e))?;
-        let _ = fs::remove_file(&ppm_path);
-
         let (width, height, rgb) = parse_ppm_p6(&ppm_bytes)?;
-        write_rgb_png(output_png, width, height, &rgb)?;
+        write_rgb_png(&abs_output, width, height, &rgb)?;
 
         Ok(ScreenshotInfo {
-            path: output_png.to_path_buf(),
+            path: abs_output,
             width,
             height,
         })
     }
 
-    /// Eject media from a CD-ROM device (`cd0` by default).
+    /// Eject media from a CD-ROM device (`cd0` by default) and delete any
+    /// detached blockdev node so repeated insertions never collide.
     pub fn eject_media(&mut self, device_id: &str) -> Result<()> {
+        let prior_node = self.query_inserted_node_name(device_id);
         let _ = self.execute(
             "blockdev-open-tray",
             Some(json!({ "id": device_id, "force": true })),
         )?;
         let _ = self.execute("blockdev-remove-medium", Some(json!({ "id": device_id })))?;
+        if let Some(node) = prior_node {
+            let _ = self.execute("blockdev-del", Some(json!({ "node-name": node })));
+        }
         Ok(())
     }
 
-    /// Insert an ISO file into a CD-ROM device (`cd0` by default).
+    /// Insert an ISO file into a CD-ROM device (`cd0` by default), replacing
+    /// any currently inserted medium cleanly.
     pub fn insert_media(&mut self, device_id: &str, iso_path: &Path) -> Result<()> {
-        let node_name = format!("{device_id}-iso");
+        // Eject any existing medium first (ignore error if tray is already empty).
+        let _ = self.eject_media(device_id);
+
+        let seq = NEXT_BLOCKDEV_ID.fetch_add(1, Ordering::Relaxed);
+        let node_name = format!("{device_id}-iso-{seq}");
+
         let _ = self.execute(
             "blockdev-add",
             Some(json!({
@@ -214,16 +251,43 @@ impl QmpClient {
                 }
             })),
         )?;
-        let _ = self.execute(
-            "blockdev-open-tray",
-            Some(json!({ "id": device_id, "force": true })),
-        )?;
-        let _ = self.execute(
-            "blockdev-insert-medium",
-            Some(json!({ "id": device_id, "node-name": node_name })),
-        )?;
-        let _ = self.execute("blockdev-close-tray", Some(json!({ "id": device_id })))?;
-        Ok(())
+
+        let insert_res = (|| -> Result<()> {
+            let _ = self.execute(
+                "blockdev-open-tray",
+                Some(json!({ "id": device_id, "force": true })),
+            )?;
+            let _ = self.execute(
+                "blockdev-insert-medium",
+                Some(json!({ "id": device_id, "node-name": node_name })),
+            )?;
+            let _ = self.execute("blockdev-close-tray", Some(json!({ "id": device_id })))?;
+            Ok(())
+        })();
+
+        if insert_res.is_err() {
+            let _ = self.execute("blockdev-del", Some(json!({ "node-name": node_name })));
+        }
+        insert_res
+    }
+
+    fn query_inserted_node_name(&mut self, device_id: &str) -> Option<String> {
+        let blocks = self.execute("query-block", None).ok()?;
+        let arr = blocks.as_array()?;
+        for entry in arr {
+            let qdev = entry.get("qdev").and_then(Value::as_str);
+            let matches_dev =
+                qdev.is_some_and(|q| q == device_id || q.ends_with(&format!("/{device_id}")));
+            if matches_dev
+                && let Some(node) = entry
+                    .get("inserted")
+                    .and_then(|ins| ins.get("node-name"))
+                    .and_then(Value::as_str)
+            {
+                return Some(node.to_owned());
+            }
+        }
+        None
     }
 
     fn read_json_line(&mut self) -> Result<Value> {
@@ -284,7 +348,6 @@ pub fn parse_ppm_p6(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         });
     }
 
-    // Exactly one whitespace byte separates maxval from raw RGB pixels.
     if pos >= data.len() || !data[pos].is_ascii_whitespace() {
         return Err(Error::Protocol {
             protocol: "ppm",
@@ -407,11 +470,12 @@ mod tests {
             .unwrap();
             line.clear();
 
-            // 3. screendump
+            // 3. screendump (verify QEMU receives an absolute path in a temp dir)
             reader.read_line(&mut line).unwrap();
             let req: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(req["execute"], "screendump");
             let ppm_file = req["arguments"]["filename"].as_str().unwrap();
+            assert!(Path::new(ppm_file).is_absolute());
             let mut ppm = b"P6\n2 2\n255\n".to_vec();
             ppm.extend_from_slice(&[
                 255, 0, 0, 0, 255, 0, // row 0
@@ -438,7 +502,6 @@ mod tests {
         assert_eq!(shot.height, 2);
         assert!(png_path.is_file());
 
-        // Verify valid PNG magic header.
         let png_bytes = fs::read(&png_path).unwrap();
         assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
 

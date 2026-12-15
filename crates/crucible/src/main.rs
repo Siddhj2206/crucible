@@ -1,16 +1,36 @@
 mod cli;
 
+use std::env;
+use std::io;
 use std::process::ExitCode;
 
 use clap::Parser;
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
+        .with_writer(io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let parsed = cli::Cli::parse();
-    cli::dispatch(parsed)
+    match cli::Cli::try_parse() {
+        Ok(parsed) => cli::dispatch(parsed),
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                return ExitCode::from(cli::exit_code::OK);
+            }
+            let wants_json = env::args().any(|a| a == "--json");
+            if wants_json {
+                cli::emit_json_error(&err.to_string(), cli::exit_code::INVALID)
+            } else {
+                let _ = err.print();
+                ExitCode::from(cli::exit_code::INVALID)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

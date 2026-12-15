@@ -97,6 +97,9 @@ pub struct GraphicsCapabilities {
     pub venus: bool,
     /// QEMU supports `virtio-vga-gl` (Virgl 3D).
     pub virgl: bool,
+    /// Whether an accessible DRM render node (`/dev/dri/renderD*`) was found.
+    #[serde(default)]
+    pub render_node_accessible: bool,
     /// Available QEMU `-display` backends (e.g. `gtk`, `sdl`, `egl-headless`, `none`).
     pub display_backends: Vec<String>,
     /// Best graphics backend supported by this host (`venus` -> `virgl` -> `2d`).
@@ -107,6 +110,15 @@ impl GraphicsCapabilities {
     /// Compute capabilities from raw QEMU `-device virtio-vga-gl,help` and
     /// `-display help` outputs.
     pub fn from_qemu_probe(virtio_vga_gl_help: Option<&str>, display_help: Option<&str>) -> Self {
+        Self::from_qemu_probe_with_render_node(virtio_vga_gl_help, display_help, true)
+    }
+
+    /// Compute capabilities with explicit DRM render-node availability.
+    pub fn from_qemu_probe_with_render_node(
+        virtio_vga_gl_help: Option<&str>,
+        display_help: Option<&str>,
+        render_node_accessible: bool,
+    ) -> Self {
         let virgl = virtio_vga_gl_help.is_some();
         let venus =
             virtio_vga_gl_help.is_some_and(|out| out.contains("venus=") && out.contains("blob="));
@@ -116,9 +128,9 @@ impl GraphicsCapabilities {
             .iter()
             .any(|b| matches!(b.as_str(), "gtk" | "sdl" | "egl-headless" | "dbus"));
 
-        let recommended = if venus && virgl && has_gl_display {
+        let recommended = if render_node_accessible && venus && virgl && has_gl_display {
             GraphicsBackend::Venus
-        } else if virgl && has_gl_display {
+        } else if render_node_accessible && virgl && has_gl_display {
             GraphicsBackend::Virgl
         } else {
             GraphicsBackend::Safe2d
@@ -127,6 +139,7 @@ impl GraphicsCapabilities {
         Self {
             venus,
             virgl,
+            render_node_accessible,
             display_backends,
             recommended,
         }
@@ -280,8 +293,13 @@ fn probe_binary_version(path: PathBuf) -> BinaryInfo {
 }
 
 fn probe_graphics(qemu_path: Option<&Path>) -> GraphicsCapabilities {
+    let render_node_accessible = has_accessible_render_node();
     let Some(qemu) = qemu_path else {
-        return GraphicsCapabilities::from_qemu_probe(None, None);
+        return GraphicsCapabilities::from_qemu_probe_with_render_node(
+            None,
+            None,
+            render_node_accessible,
+        );
     };
 
     let gl_help = Command::new(qemu)
@@ -302,7 +320,28 @@ fn probe_graphics(qemu_path: Option<&Path>) -> GraphicsCapabilities {
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
 
-    GraphicsCapabilities::from_qemu_probe(gl_help.as_deref(), display_help.as_deref())
+    GraphicsCapabilities::from_qemu_probe_with_render_node(
+        gl_help.as_deref(),
+        display_help.as_deref(),
+        render_node_accessible,
+    )
+}
+
+fn has_accessible_render_node() -> bool {
+    let Ok(entries) = fs::read_dir("/dev/dri") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("renderD"))
+            && OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(entry.path())
+                .is_ok()
+    })
 }
 
 fn parse_display_backends(output: &str) -> Vec<String> {

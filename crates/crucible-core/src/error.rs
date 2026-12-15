@@ -56,6 +56,48 @@ pub enum Error {
     /// Could not resolve XDG base directories because `HOME` is unset.
     #[error("cannot resolve XDG directories: HOME environment variable is not set")]
     MissingHomeDir,
+
+    /// A required host binary or virtualization capability is missing.
+    #[error("missing host capability: {0}")]
+    MissingCapability(String),
+
+    /// An external command (`qemu-img`, `qemu-system-x86_64`, `virtiofsd`, `passt`) failed.
+    #[error("command '{program}' failed: {message}")]
+    CommandFailed {
+        /// Program name or path.
+        program: String,
+        /// Exit status and stderr summary.
+        message: String,
+    },
+
+    /// A VM is already running or not running when expected.
+    #[error("VM '{name}' state error: {message}")]
+    VmState {
+        /// VM name.
+        name: String,
+        /// Description of the unexpected state.
+        message: String,
+    },
+
+    /// Backing image changed beneath an existing ephemeral overlay.
+    #[error("backing image '{}' changed since overlay was created; recreate overlay before boot", path.display())]
+    StaleOverlay {
+        /// Path to the changed backing image.
+        path: PathBuf,
+    },
+
+    /// QMP or QEMU Guest Agent protocol error.
+    #[error("protocol error ({protocol}): {message}")]
+    Protocol {
+        /// Protocol name (`qmp`, `qga`, `ppm`, `ssh`).
+        protocol: &'static str,
+        /// Error detail.
+        message: String,
+    },
+
+    /// Timed out waiting for a socket, process, or guest response.
+    #[error("timed out waiting for {0}")]
+    Timeout(String),
 }
 
 impl Error {

@@ -252,6 +252,21 @@ impl RuntimePaths {
     pub fn ephemeral_meta_file(&self) -> PathBuf {
         self.dir.join("ephemeral.json")
     }
+
+    /// Runtime process state manifest (`state.json`) tracking helper PIDs.
+    pub fn state_file(&self) -> PathBuf {
+        self.dir.join("state.json")
+    }
+
+    /// Persistent serial console ring/log file (`serial.log`) for `--tail`.
+    pub fn serial_log_file(&self) -> PathBuf {
+        self.dir.join("serial.log")
+    }
+
+    /// Runtime OVMF NVRAM copy for throwaway/live-ISO boots.
+    pub fn runtime_ovmf_vars_file(&self) -> PathBuf {
+        self.dir.join("ovmf_vars.fd")
+    }
 }
 
 #[cfg(test)]

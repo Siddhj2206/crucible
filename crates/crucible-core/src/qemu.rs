@@ -1,0 +1,499 @@
+//! Deterministic command-line builders for `qemu-system-x86_64`, `passt`, and `virtiofsd`.
+
+use std::path::{Path, PathBuf};
+
+use crate::config::{GraphicsMode, PortProtocol, SharedFolder, VmConfig};
+use crate::error::{Error, Result};
+use crate::paths::RuntimePaths;
+use crate::probe::{GraphicsBackend, HostCapabilities};
+
+/// Disk image format passed to QEMU `-drive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskFormat {
+    /// QEMU Copy-on-Write v2 (`qcow2`).
+    Qcow2,
+    /// Raw disk image (`.img`, `.raw`).
+    Raw,
+}
+
+impl DiskFormat {
+    /// Infer format from a file extension (defaults to `Raw` for `.img`/`.raw`, `Qcow2` for `.qcow2`).
+    pub fn from_path(path: &Path) -> Self {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("qcow2" | "qcow") => Self::Qcow2,
+            _ => Self::Raw,
+        }
+    }
+
+    /// QEMU format string (`"qcow2"` or `"raw"`).
+    pub const fn as_qemu_str(self) -> &'static str {
+        match self {
+            Self::Qcow2 => "qcow2",
+            Self::Raw => "raw",
+        }
+    }
+}
+
+/// Launch-time overrides for a VM invocation.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions {
+    /// Run without a GUI window (`-display none`, `virtio-vga`, no PipeWire audio).
+    pub headless: bool,
+    /// Force safe 2D graphics (`virtio-vga`), overriding `vm.toml`.
+    pub safe_2d: bool,
+    /// Effective primary disk path (e.g. persistent `disk.qcow2` or `overlay.qcow2`).
+    pub effective_disk: Option<PathBuf>,
+    /// Format of `effective_disk` (inferred from extension if `None`).
+    pub disk_format: Option<DiskFormat>,
+    /// Path to the writable per-VM UEFI NVRAM vars file.
+    pub ovmf_vars: PathBuf,
+}
+
+/// Assembled QEMU invocation ready for execution or inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuCommandSpec {
+    /// Path to `qemu-system-x86_64`.
+    pub program: PathBuf,
+    /// Deterministic argument list.
+    pub args: Vec<String>,
+    /// Resolved graphics backend used for this launch.
+    pub graphics_backend: GraphicsBackend,
+}
+
+/// Escape commas in QEMU comma-delimited key-value option values (`","` -> `",,"`).
+pub fn escape_qemu_opt(value: &str) -> String {
+    value.replace(',', ",,")
+}
+
+fn escape_qemu_path(path: &Path) -> String {
+    escape_qemu_opt(&path.display().to_string())
+}
+
+/// Build the `qemu-system-x86_64` command specification from `vm.toml`,
+/// [`HostCapabilities`], [`RuntimePaths`], and [`LaunchOptions`].
+pub fn build_qemu_command(
+    config: &VmConfig,
+    caps: &HostCapabilities,
+    runtime: &RuntimePaths,
+    options: &LaunchOptions,
+) -> Result<QemuCommandSpec> {
+    config.validate()?;
+
+    let qemu = caps
+        .qemu
+        .as_ref()
+        .ok_or_else(|| Error::MissingCapability("qemu-system-x86_64 not found".into()))?;
+
+    if !caps.kvm.accessible {
+        return Err(Error::MissingCapability(
+            "/dev/kvm is not accessible".into(),
+        ));
+    }
+
+    let ovmf = caps
+        .ovmf
+        .as_ref()
+        .ok_or_else(|| Error::MissingCapability("OVMF/EDK2 UEFI firmware not found".into()))?;
+
+    // `-display none` has no OpenGL context, so headless launches always use
+    // `virtio-vga` (Safe2d) rather than `virtio-vga-gl`.
+    let requested_gfx = if options.headless || options.safe_2d {
+        GraphicsMode::Safe2d
+    } else {
+        config.graphics
+    };
+    let graphics_backend = caps.resolve_graphics(requested_gfx);
+
+    let mut args = Vec::new();
+
+    // Disable legacy defaults (no floppy, no PS/2, no Cirrus VGA, no default NIC).
+    args.push("-nodefaults".into());
+
+    // Identity, KVM acceleration, modern q35 + memfd shared memory.
+    // Note: QEMU forbids specifying both `-accel kvm` and `-machine accel=kvm`.
+    args.extend(["-name".into(), config.name.clone()]);
+    args.extend(["-accel".into(), "kvm".into()]);
+    args.extend(["-cpu".into(), "host".into()]);
+    args.extend(["-machine".into(), "q35,memory-backend=mem".into()]);
+    args.extend(["-smp".into(), config.vcpus.to_string()]);
+    args.extend(["-m".into(), format!("{}M", config.memory_mib)]);
+    args.extend([
+        "-object".into(),
+        format!(
+            "memory-backend-memfd,id=mem,size={}M,share=on",
+            config.memory_mib
+        ),
+    ]);
+
+    // UEFI firmware (OVMF code read-only + writable per-VM NVRAM).
+    args.extend([
+        "-drive".into(),
+        format!(
+            "if=pflash,format=raw,readonly=on,file={}",
+            escape_qemu_path(&ovmf.code)
+        ),
+    ]);
+    args.extend([
+        "-drive".into(),
+        format!(
+            "if=pflash,format=raw,file={}",
+            escape_qemu_path(&options.ovmf_vars)
+        ),
+    ]);
+
+    // Graphics device & display backend.
+    let vga_device = match graphics_backend {
+        GraphicsBackend::Venus => "virtio-vga-gl,blob=true,venus=true",
+        GraphicsBackend::Virgl => "virtio-vga-gl",
+        GraphicsBackend::Safe2d => "virtio-vga",
+    };
+    args.extend(["-device".into(), vga_device.into()]);
+
+    if options.headless {
+        args.extend(["-display".into(), "none".into()]);
+    } else {
+        let display = caps.graphics.preferred_window_display().unwrap_or("gtk");
+        let gl_flag = if graphics_backend == GraphicsBackend::Safe2d {
+            "off"
+        } else {
+            "on"
+        };
+        args.extend(["-display".into(), format!("{display},gl={gl_flag}")]);
+        // Modern virtio input devices (replacing legacy PS/2).
+        args.extend(["-device".into(), "virtio-keyboard-pci".into()]);
+        args.extend(["-device".into(), "virtio-tablet-pci".into()]);
+    }
+
+    // Primary virtio-blk storage (aio=io_uring, cache.direct=on).
+    if let Some(disk_path) = options.effective_disk.as_ref().or(config.disk.as_ref()) {
+        let fmt = options
+            .disk_format
+            .unwrap_or_else(|| DiskFormat::from_path(disk_path));
+        args.extend([
+            "-drive".into(),
+            format!(
+                "id=disk0,if=none,format={},file={},aio=io_uring,cache.direct=on",
+                fmt.as_qemu_str(),
+                escape_qemu_path(disk_path)
+            ),
+        ]);
+        args.extend([
+            "-device".into(),
+            "virtio-blk-pci,drive=disk0,bootindex=1".into(),
+        ]);
+    }
+
+    // Virtio-SCSI CD-ROM (present even without an ISO so live QMP insert works).
+    args.extend(["-device".into(), "virtio-scsi-pci,id=scsi0".into()]);
+    if let Some(iso_path) = &config.iso {
+        args.extend([
+            "-drive".into(),
+            format!(
+                "id=cd0-media,if=none,media=cdrom,readonly=on,file={}",
+                escape_qemu_path(iso_path)
+            ),
+        ]);
+        args.extend([
+            "-device".into(),
+            "scsi-cd,id=cd0,bus=scsi0.0,drive=cd0-media,bootindex=2".into(),
+        ]);
+    } else {
+        args.extend(["-device".into(), "scsi-cd,id=cd0,bus=scsi0.0".into()]);
+    }
+
+    // Audio (PipeWire virtio-snd) when graphical.
+    if !options.headless {
+        args.extend(["-audiodev".into(), "pipewire,id=snd0".into()]);
+        args.extend(["-device".into(), "virtio-snd-pci,audiodev=snd0".into()]);
+    }
+
+    // Memory ballooning so idle VMs return unused RAM.
+    args.extend(["-device".into(), "virtio-balloon-pci".into()]);
+
+    // Shared folders (vhost-user-fs-pci backed by virtiofsd).
+    for (idx, folder) in config.shared_folders.iter().enumerate() {
+        let sock = runtime.virtiofs_socket(&folder.tag);
+        args.extend([
+            "-chardev".into(),
+            format!("socket,id=vfs{idx},path={}", escape_qemu_path(&sock)),
+        ]);
+        args.extend([
+            "-device".into(),
+            format!(
+                "vhost-user-fs-pci,chardev=vfs{idx},tag={}",
+                escape_qemu_opt(&folder.tag)
+            ),
+        ]);
+    }
+
+    // Networking via passt or offline (with -nodefaults, omitting netdev leaves it offline).
+    if config.network.online {
+        let passt_sock = runtime.passt_socket();
+        args.extend([
+            "-netdev".into(),
+            format!(
+                "stream,id=net0,server=off,addr.type=unix,addr.path={}",
+                escape_qemu_path(&passt_sock)
+            ),
+        ]);
+        args.extend(["-device".into(), "virtio-net-pci,netdev=net0".into()]);
+    }
+
+    // QMP control socket.
+    args.extend([
+        "-qmp".into(),
+        format!(
+            "unix:{},server=on,wait=off",
+            escape_qemu_path(&runtime.qmp_socket())
+        ),
+    ]);
+
+    // Serial console socket + log file so `--tail` always has full boot output.
+    args.extend([
+        "-chardev".into(),
+        format!(
+            "socket,id=serial0,path={},server=on,wait=off,logfile={},logappend=on",
+            escape_qemu_path(&runtime.serial_socket()),
+            escape_qemu_path(&runtime.serial_log_file())
+        ),
+    ]);
+    args.extend(["-serial".into(), "chardev:serial0".into()]);
+
+    // QEMU Guest Agent virtio-serial channel.
+    args.extend(["-device".into(), "virtio-serial-pci".into()]);
+    args.extend([
+        "-chardev".into(),
+        format!(
+            "socket,id=qga0,path={},server=on,wait=off",
+            escape_qemu_path(&runtime.qga_socket())
+        ),
+    ]);
+    args.extend([
+        "-device".into(),
+        "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0".into(),
+    ]);
+
+    // User escape hatch.
+    args.extend(config.extra_qemu_args.iter().cloned());
+
+    Ok(QemuCommandSpec {
+        program: qemu.path.clone(),
+        args,
+        graphics_backend,
+    })
+}
+
+/// Build arguments for `passt` rootless user-mode networking.
+pub fn build_passt_args(config: &VmConfig, runtime: &RuntimePaths) -> Vec<String> {
+    let mut args = vec![
+        "--foreground".into(),
+        "--quiet".into(),
+        "--socket".into(),
+        runtime.passt_socket().display().to_string(),
+    ];
+
+    for pf in &config.network.port_forwards {
+        let flag = match pf.protocol {
+            PortProtocol::Tcp => "-t",
+            PortProtocol::Udp => "-u",
+        };
+        args.push(flag.into());
+        args.push(format!("{}:{}", pf.host_port, pf.guest_port));
+    }
+
+    args
+}
+
+/// Build arguments for a `virtiofsd` shared-folder helper process.
+pub fn build_virtiofsd_args(folder: &SharedFolder, runtime: &RuntimePaths) -> Vec<String> {
+    let mut args = vec![
+        "--socket-path".into(),
+        runtime.virtiofs_socket(&folder.tag).display().to_string(),
+        "--shared-dir".into(),
+        folder.host_path.display().to_string(),
+        "--sandbox".into(),
+        "none".into(),
+    ];
+    if folder.readonly {
+        args.push("--readonly".into());
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CreationMode, PortForward};
+    use crate::paths::StorageLayout;
+    use crate::probe::{BinaryInfo, GraphicsCapabilities, KvmStatus, OvmfFirmware};
+
+    fn fake_caps(venus: bool, virgl: bool) -> HostCapabilities {
+        let gl_help = if venus {
+            Some("blob=<bool>\nvenus=<bool>\n")
+        } else if virgl {
+            Some("blob=<bool>\n")
+        } else {
+            None
+        };
+        let display_help = Some("Available display backend types:\nnone\ngtk\nsdl\n");
+
+        HostCapabilities {
+            kvm: KvmStatus {
+                path: PathBuf::from("/dev/kvm"),
+                exists: true,
+                accessible: true,
+            },
+            qemu: Some(BinaryInfo {
+                path: PathBuf::from("/usr/bin/qemu-system-x86_64"),
+                version: Some("QEMU 11.1.2".into()),
+            }),
+            qemu_img: Some(BinaryInfo {
+                path: PathBuf::from("/usr/bin/qemu-img"),
+                version: None,
+            }),
+            virtiofsd: Some(BinaryInfo {
+                path: PathBuf::from("/usr/libexec/virtiofsd"),
+                version: None,
+            }),
+            passt: Some(BinaryInfo {
+                path: PathBuf::from("/usr/bin/passt"),
+                version: None,
+            }),
+            ovmf: Some(OvmfFirmware {
+                code: PathBuf::from("/usr/share/edk2/ovmf/OVMF_CODE.fd"),
+                vars_template: PathBuf::from("/usr/share/edk2/ovmf/OVMF_VARS.fd"),
+                secure_boot: false,
+            }),
+            graphics: GraphicsCapabilities::from_qemu_probe(gl_help, display_help),
+        }
+    }
+
+    #[test]
+    fn qemu_args_cover_venus_virgl_2d_and_headless() {
+        let layout = StorageLayout::with_roots("/data", "/state");
+        let rt = layout.runtime_paths("mercury").unwrap();
+        let mut cfg = VmConfig::new("mercury", CreationMode::BootDiskImage);
+        cfg.disk = Some(PathBuf::from("/data/vms/mercury/disk.qcow2"));
+
+        let opts = LaunchOptions {
+            ovmf_vars: PathBuf::from("/data/vms/mercury/ovmf_vars.fd"),
+            ..Default::default()
+        };
+
+        // Venus auto: uses `-accel kvm` + `-machine q35,memory-backend=mem` (no duplicate accel)
+        let spec = build_qemu_command(&cfg, &fake_caps(true, true), &rt, &opts).unwrap();
+        assert_eq!(spec.graphics_backend, GraphicsBackend::Venus);
+        assert!(spec.args.contains(&"-nodefaults".into()));
+        assert!(spec.args.contains(&"q35,memory-backend=mem".into()));
+        assert!(!spec.args.iter().any(|a| a.contains("accel=kvm")));
+        assert!(
+            spec.args
+                .contains(&"virtio-vga-gl,blob=true,venus=true".into())
+        );
+        assert!(spec.args.contains(&"gtk,gl=on".into()));
+        assert!(spec.args.contains(&"virtio-keyboard-pci".into()));
+        assert!(spec.args.contains(&"virtio-tablet-pci".into()));
+        assert!(
+            spec.args
+                .contains(&"memory-backend-memfd,id=mem,size=4096M,share=on".into())
+        );
+        assert!(spec.args.iter().any(|a| a.contains("aio=io_uring")));
+        assert!(spec.args.contains(&"virtio-balloon-pci".into()));
+        assert!(spec.args.contains(&"pipewire,id=snd0".into()));
+
+        // Virgl fallback
+        let spec = build_qemu_command(&cfg, &fake_caps(false, true), &rt, &opts).unwrap();
+        assert_eq!(spec.graphics_backend, GraphicsBackend::Virgl);
+        assert!(spec.args.contains(&"virtio-vga-gl".into()));
+        assert!(spec.args.contains(&"gtk,gl=on".into()));
+
+        // Safe 2D override
+        let safe_opts = LaunchOptions {
+            safe_2d: true,
+            ..opts.clone()
+        };
+        let spec = build_qemu_command(&cfg, &fake_caps(true, true), &rt, &safe_opts).unwrap();
+        assert_eq!(spec.graphics_backend, GraphicsBackend::Safe2d);
+        assert!(spec.args.contains(&"virtio-vga".into()));
+        assert!(spec.args.contains(&"gtk,gl=off".into()));
+
+        // Headless forces Safe2d (`virtio-vga`) alongside `-display none` and skips audio
+        let headless_opts = LaunchOptions {
+            headless: true,
+            ..opts
+        };
+        let spec = build_qemu_command(&cfg, &fake_caps(true, true), &rt, &headless_opts).unwrap();
+        assert_eq!(spec.graphics_backend, GraphicsBackend::Safe2d);
+        assert!(spec.args.contains(&"virtio-vga".into()));
+        assert!(!spec.args.iter().any(|a| a.contains("virtio-vga-gl")));
+        assert!(spec.args.contains(&"none".into()));
+        assert!(!spec.args.iter().any(|a| a.contains("pipewire")));
+    }
+
+    #[test]
+    fn qemu_args_escape_commas_and_cover_offline_shared_folders_iso_and_extra_args() {
+        let layout = StorageLayout::with_roots("/data", "/state");
+        let rt = layout.runtime_paths("testvm").unwrap();
+        let mut cfg = VmConfig::new("testvm", CreationMode::LiveIso);
+        cfg.iso = Some(PathBuf::from("/isos/fedora,42.iso"));
+        cfg.network.online = false;
+        cfg.shared_folders.push(SharedFolder {
+            host_path: PathBuf::from("/home/user/src"),
+            tag: "src".into(),
+            readonly: true,
+        });
+        cfg.extra_qemu_args = vec!["-d".into(), "guest_errors".into()];
+
+        let opts = LaunchOptions {
+            ovmf_vars: PathBuf::from("/state/testvm/ovmf_vars.fd"),
+            ..Default::default()
+        };
+
+        let spec = build_qemu_command(&cfg, &fake_caps(true, true), &rt, &opts).unwrap();
+        assert!(!spec.args.iter().any(|a| a.contains("passt.sock")));
+        assert!(!spec.args.iter().any(|a| a.contains("virtio-net-pci")));
+        assert!(
+            spec.args
+                .iter()
+                .any(|a| a.contains("vhost-user-fs-pci,chardev=vfs0,tag=src"))
+        );
+        assert!(
+            spec.args
+                .iter()
+                .any(|a| a.contains("file=/isos/fedora,,42.iso"))
+        );
+        assert_eq!(
+            &spec.args[spec.args.len() - 2..],
+            &["-d".to_owned(), "guest_errors".to_owned()]
+        );
+
+        let vfs_args = build_virtiofsd_args(&cfg.shared_folders[0], &rt);
+        assert!(vfs_args.contains(&"--readonly".into()));
+        assert!(vfs_args.contains(&"/state/testvm/virtiofs-src.sock".into()));
+    }
+
+    #[test]
+    fn passt_args_include_socket_and_port_forwards() {
+        let layout = StorageLayout::with_roots("/data", "/state");
+        let rt = layout.runtime_paths("netvm").unwrap();
+        let mut cfg = VmConfig::new("netvm", CreationMode::BootDiskImage);
+        cfg.disk = Some(PathBuf::from("/tmp/disk.img"));
+        cfg.network.port_forwards = vec![
+            PortForward {
+                host_port: 2222,
+                guest_port: 22,
+                protocol: PortProtocol::Tcp,
+            },
+            PortForward {
+                host_port: 5353,
+                guest_port: 53,
+                protocol: PortProtocol::Udp,
+            },
+        ];
+
+        let args = build_passt_args(&cfg, &rt);
+        assert!(args.contains(&"/state/netvm/passt.sock".into()));
+        assert!(args.windows(2).any(|w| w == ["-t", "2222:22"]));
+        assert!(args.windows(2).any(|w| w == ["-u", "5353:53"]));
+    }
+}

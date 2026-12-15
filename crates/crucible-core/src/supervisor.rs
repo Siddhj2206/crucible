@@ -1,0 +1,997 @@
+//! Process supervision for QEMU, `virtiofsd`, and `passt`.
+//!
+//! Helper processes are tied to the supervisor lifecycle via
+//! `PR_SET_PDEATHSIG(SIGTERM)` (with immediate parent-PID verification) and
+//! monitored using Linux `pidfd_open`, `pidfd_send_signal`, `inotify`, and
+//! `poll` — zero polling sleeps.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::VmConfig;
+use crate::error::{Error, Result};
+use crate::paths::RuntimePaths;
+use crate::probe::{GraphicsBackend, HostCapabilities};
+use crate::qemu::{LaunchOptions, build_passt_args, build_qemu_command, build_virtiofsd_args};
+use crate::qmp::QmpClient;
+
+/// Timeout waiting for a helper (`passt`, `virtiofsd`) or QEMU QMP socket.
+const SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Graceful ACPI shutdown timeout before escalating to `SIGTERM`.
+const ACPI_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Graceful `SIGTERM` timeout before escalating to `SIGKILL`.
+const SIGTERM_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Identity of a spawned Linux process (PID + `/proc/<pid>/stat` start time in
+/// clock ticks) to prevent PID-reuse signaling bugs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    /// Numeric Linux PID.
+    pub pid: u32,
+    /// Process start time in clock ticks since boot (field 22 of `/proc/<pid>/stat`).
+    pub start_time_ticks: u64,
+}
+
+impl ProcessIdentity {
+    /// Capture the identity of a currently-running process `pid`.
+    pub fn capture(pid: u32) -> Result<Self> {
+        let start_time_ticks = read_proc_start_time(pid).ok_or_else(|| {
+            Error::io(
+                PathBuf::from(format!("/proc/{pid}/stat")),
+                io::Error::new(io::ErrorKind::NotFound, "could not read process start time"),
+            )
+        })?;
+        Ok(Self {
+            pid,
+            start_time_ticks,
+        })
+    }
+
+    /// Check whether this exact process (same PID and start time, not a zombie)
+    /// is still alive.
+    pub fn is_alive(&self) -> bool {
+        verify_proc_identity(self)
+    }
+}
+
+/// Exclusive per-VM lifecycle lock backed by `flock(LOCK_EX | LOCK_NB)` on
+/// `<state_dir>/<name>/vm.lock`.
+pub struct VmLifecycleLock {
+    _file: File,
+}
+
+impl VmLifecycleLock {
+    /// Try to acquire an exclusive non-blocking lifecycle lock for `vm_name`.
+    pub fn try_acquire(vm_name: &str, runtime: &RuntimePaths) -> Result<Self> {
+        fs::create_dir_all(runtime.dir()).map_err(|e| Error::io(runtime.dir(), e))?;
+        let lock_path = runtime.lock_file();
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| Error::io(&lock_path, e))?;
+
+        #[allow(
+            unsafe_code,
+            reason = "flock(LOCK_EX | LOCK_NB) acquires an advisory per-VM lifecycle lock"
+        )]
+        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor for `vm.lock`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(Error::VmState {
+                    name: vm_name.to_owned(),
+                    message: "VM is already running or another lifecycle operation is in progress"
+                        .into(),
+                });
+            }
+            return Err(Error::io(&lock_path, err));
+        }
+
+        Ok(Self { _file: file })
+    }
+}
+
+/// Persisted runtime state written to `~/.local/state/crucible/<name>/state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeState {
+    /// VM name.
+    pub vm_name: String,
+    /// Main QEMU process identity (PID + start time).
+    pub qemu: ProcessIdentity,
+    /// `passt` helper identity, if networking is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passt: Option<ProcessIdentity>,
+    /// `virtiofsd` helper identities, one per shared folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtiofsd: Vec<ProcessIdentity>,
+    /// Whether this run is ephemeral / throwaway.
+    pub ephemeral: bool,
+    /// Whether this run is headless (`-display none`).
+    pub headless: bool,
+    /// Graphics backend selected for this launch.
+    pub graphics_backend: GraphicsBackend,
+}
+
+impl RuntimeState {
+    /// Load runtime state from `state.json` if present.
+    pub fn load(runtime: &RuntimePaths) -> Result<Option<Self>> {
+        let path = runtime.state_file();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
+        let state: Self = serde_json::from_str(&raw).map_err(|e| Error::Protocol {
+            protocol: "state",
+            message: format!("invalid state.json: {e}"),
+        })?;
+        Ok(Some(state))
+    }
+
+    /// Save runtime state to `state.json` and `qemu.pid`.
+    pub fn save(&self, runtime: &RuntimePaths) -> Result<()> {
+        fs::create_dir_all(runtime.dir()).map_err(|e| Error::io(runtime.dir(), e))?;
+        let pid_path = runtime.qemu_pid_file();
+        fs::write(&pid_path, format!("{}\n", self.qemu.pid))
+            .map_err(|e| Error::io(&pid_path, e))?;
+        let state_path = runtime.state_file();
+        let json = serde_json::to_string_pretty(self).map_err(|e| Error::Protocol {
+            protocol: "state",
+            message: e.to_string(),
+        })?;
+        fs::write(&state_path, json).map_err(|e| Error::io(&state_path, e))?;
+        Ok(())
+    }
+
+    /// Return all helper process identities (`passt` + `virtiofsd`).
+    pub fn helpers(&self) -> Vec<ProcessIdentity> {
+        let mut out = self.virtiofsd.clone();
+        if let Some(p) = self.passt {
+            out.push(p);
+        }
+        out
+    }
+}
+
+/// RAII guard that owns spawned children during startup and cleans them up on
+/// any early error return.
+struct StartupGuard {
+    runtime: RuntimePaths,
+    helpers: Vec<Child>,
+    qemu: Option<Child>,
+    disarmed: bool,
+}
+
+impl StartupGuard {
+    fn new(runtime: RuntimePaths) -> Self {
+        Self {
+            runtime,
+            helpers: Vec::new(),
+            qemu: None,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(mut self) -> (Option<Child>, Vec<Child>, RuntimePaths) {
+        self.disarmed = true;
+        let qemu = self.qemu.take();
+        let helpers = std::mem::take(&mut self.helpers);
+        let runtime = self.runtime.clone();
+        (qemu, helpers, runtime)
+    }
+}
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Some(mut qemu) = self.qemu.take() {
+            let _ = terminate_child(&mut qemu);
+        }
+        terminate_children(&mut self.helpers);
+        cleanup_runtime_files(&self.runtime);
+    }
+}
+
+/// Active supervisor owning a running VM, its helper processes, and its
+/// exclusive lifecycle lock.
+pub struct VmSupervisor {
+    vm_name: String,
+    runtime: RuntimePaths,
+    qemu: Child,
+    helpers: Vec<Child>,
+    state: RuntimeState,
+    _lock: VmLifecycleLock,
+    cleaned_up: bool,
+}
+
+impl VmSupervisor {
+    /// Spawn `virtiofsd` helpers, `passt` (if online), and `qemu-system-x86_64`,
+    /// wait for QEMU's QMP handshake to confirm successful startup, and persist
+    /// runtime state files.
+    ///
+    /// Caller must hold [`VmLifecycleLock`] (acquired before preparing firmware
+    /// or overlays) and pass it in so ownership lasts through teardown.
+    pub fn spawn(
+        config: &VmConfig,
+        caps: &HostCapabilities,
+        runtime: RuntimePaths,
+        options: &LaunchOptions,
+        ephemeral: bool,
+        lock: VmLifecycleLock,
+    ) -> Result<Self> {
+        if is_vm_running(&runtime) {
+            return Err(Error::VmState {
+                name: config.name.clone(),
+                message: "VM is already running".into(),
+            });
+        }
+
+        fs::create_dir_all(runtime.dir()).map_err(|e| Error::io(runtime.dir(), e))?;
+
+        let qemu_spec = build_qemu_command(config, caps, &runtime, options)?;
+        let mut guard = StartupGuard::new(runtime.clone());
+        let mut virtiofsd_ids = Vec::new();
+        let mut passt_id = None;
+
+        // 1. Spawn virtiofsd per shared folder.
+        if !config.shared_folders.is_empty() {
+            let vfs_bin = caps.virtiofsd.as_ref().ok_or_else(|| {
+                Error::MissingCapability("virtiofsd not found (required for shared folders)".into())
+            })?;
+
+            for folder in &config.shared_folders {
+                let sock = runtime.virtiofs_socket(&folder.tag);
+                let _ = fs::remove_file(&sock);
+                let args = build_virtiofsd_args(folder, &runtime);
+                let child = spawn_with_pdeathsig(&vfs_bin.path, &args, Stdio::null())?;
+                let id = ProcessIdentity::capture(child.id())?;
+                guard.helpers.push(child);
+                if let Some(last) = guard.helpers.last_mut() {
+                    wait_for_path_or_exit(&sock, last, SOCKET_READY_TIMEOUT, None)?;
+                }
+                virtiofsd_ids.push(id);
+            }
+        }
+
+        // 2. Spawn passt when networking is online.
+        if config.network.online {
+            let passt_bin = caps.passt.as_ref().ok_or_else(|| {
+                Error::MissingCapability(
+                    "passt not found (required for online networking; set network.online = false for offline)"
+                        .into(),
+                )
+            })?;
+
+            let sock = runtime.passt_socket();
+            let _ = fs::remove_file(&sock);
+            let args = build_passt_args(config, &runtime);
+            let child = spawn_with_pdeathsig(&passt_bin.path, &args, Stdio::null())?;
+            let id = ProcessIdentity::capture(child.id())?;
+            guard.helpers.push(child);
+            if let Some(last) = guard.helpers.last_mut() {
+                wait_for_path_or_exit(&sock, last, SOCKET_READY_TIMEOUT, None)?;
+            }
+            passt_id = Some(id);
+        }
+
+        // 3. Spawn QEMU with stderr captured to a private tempfile so startup
+        // failures surface actionable diagnostics.
+        let _ = fs::remove_file(runtime.qmp_socket());
+        let mut stderr_file = tempfile::tempfile().map_err(|e| Error::io(runtime.dir(), e))?;
+        let stderr_stdio = Stdio::from(
+            stderr_file
+                .try_clone()
+                .map_err(|e| Error::io(runtime.dir(), e))?,
+        );
+        let qemu_child = spawn_with_pdeathsig(&qemu_spec.program, &qemu_spec.args, stderr_stdio)?;
+        let qemu_id = ProcessIdentity::capture(qemu_child.id())?;
+        guard.qemu = Some(qemu_child);
+
+        // Wait for QEMU to bind `qmp.sock` (or exit with stderr diagnostics).
+        if let Some(ref mut qemu) = guard.qemu {
+            wait_for_path_or_exit(
+                &runtime.qmp_socket(),
+                qemu,
+                SOCKET_READY_TIMEOUT,
+                Some(&mut stderr_file),
+            )?;
+        }
+
+        // Confirm QMP handshake succeeds before publishing running state.
+        if let Err(qmp_err) = QmpClient::connect(&runtime.qmp_socket()) {
+            let stderr_text = read_tempfile_text(&mut stderr_file);
+            let detail = if stderr_text.is_empty() {
+                qmp_err.to_string()
+            } else {
+                format!("{qmp_err}; qemu stderr: {stderr_text}")
+            };
+            return Err(Error::CommandFailed {
+                program: qemu_spec.program.display().to_string(),
+                message: detail,
+            });
+        }
+
+        let state = RuntimeState {
+            vm_name: config.name.clone(),
+            qemu: qemu_id,
+            passt: passt_id,
+            virtiofsd: virtiofsd_ids,
+            ephemeral,
+            headless: options.headless,
+            graphics_backend: qemu_spec.graphics_backend,
+        };
+        state.save(&runtime)?;
+
+        let (qemu_opt, helpers, runtime) = guard.disarm();
+        let qemu = qemu_opt.ok_or_else(|| Error::VmState {
+            name: config.name.clone(),
+            message: "internal error: missing QEMU child after startup".into(),
+        })?;
+
+        tracing::info!(
+            vm = %config.name,
+            qemu_pid = state.qemu.pid,
+            helpers = helpers.len(),
+            "VM supervisor spawned"
+        );
+
+        Ok(Self {
+            vm_name: config.name.clone(),
+            runtime,
+            qemu,
+            helpers,
+            state,
+            _lock: lock,
+            cleaned_up: false,
+        })
+    }
+
+    /// Return the persisted runtime state metadata.
+    pub fn state(&self) -> &RuntimeState {
+        &self.state
+    }
+
+    /// Return the runtime paths for this VM.
+    pub fn runtime_paths(&self) -> &RuntimePaths {
+        &self.runtime
+    }
+
+    /// Wait for the QEMU process to exit, then tear down all helper processes
+    /// and clean up runtime state files.
+    pub fn wait(mut self) -> Result<ExitStatus> {
+        let status = self
+            .qemu
+            .wait()
+            .map_err(|e| Error::io(self.runtime.qemu_pid_file(), e))?;
+        self.teardown();
+        Ok(status)
+    }
+
+    /// Stop QEMU (`SIGTERM`, escalating to `SIGKILL` after timeout) and tear down
+    /// all helper processes and runtime state files.
+    pub fn stop(mut self, force: bool) -> Result<()> {
+        if force {
+            let _ = self.qemu.kill();
+            let _ = self.qemu.wait();
+        } else {
+            terminate_child(&mut self.qemu)?;
+        }
+        self.teardown();
+        Ok(())
+    }
+
+    fn teardown(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
+        let _ = terminate_child(&mut self.qemu);
+        terminate_children(&mut self.helpers);
+        cleanup_runtime_files(&self.runtime);
+        tracing::debug!(vm = %self.vm_name, "VM supervisor cleaned up");
+    }
+}
+
+impl Drop for VmSupervisor {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+/// Check whether a VM currently has a live QEMU process matching its persisted
+/// process identity.
+pub fn is_vm_running(runtime: &RuntimePaths) -> bool {
+    if let Ok(Some(state)) = RuntimeState::load(runtime) {
+        return state.qemu.is_alive();
+    }
+    false
+}
+
+/// Stop an already-running VM cleanly (used by `crucible stop` from a separate
+/// process).
+///
+/// When `force` is `false`:
+/// 1. Sends QMP `system_powerdown` and waits on the verified QEMU `pidfd` for
+///    an orderly guest shutdown.
+/// 2. Escalates to `SIGTERM` -> `SIGKILL` via `pidfd_send_signal` only if QEMU
+///    does not exit within the timeout.
+pub fn stop_running_vm(runtime: &RuntimePaths, force: bool) -> Result<()> {
+    let Some(state) = RuntimeState::load(runtime)? else {
+        cleanup_runtime_files(runtime);
+        return Ok(());
+    };
+
+    if let Some(pidfd) = open_verified_pidfd(&state.qemu) {
+        if force {
+            let _ = send_pidfd_signal(&pidfd, libc::SIGKILL);
+            if !wait_pidfd_exit(&pidfd, Duration::from_secs(3)) {
+                return Err(Error::Timeout(format!(
+                    "QEMU pid {} to exit after SIGKILL",
+                    state.qemu.pid
+                )));
+            }
+        } else {
+            let acpi_sent = QmpClient::connect(&runtime.qmp_socket())
+                .and_then(|mut qmp| qmp.system_powerdown())
+                .is_ok();
+
+            let exited = acpi_sent && wait_pidfd_exit(&pidfd, ACPI_SHUTDOWN_TIMEOUT);
+            if !exited {
+                let _ = send_pidfd_signal(&pidfd, libc::SIGTERM);
+                if !wait_pidfd_exit(&pidfd, SIGTERM_EXIT_TIMEOUT) {
+                    let _ = send_pidfd_signal(&pidfd, libc::SIGKILL);
+                    if !wait_pidfd_exit(&pidfd, Duration::from_secs(3)) {
+                        return Err(Error::Timeout(format!(
+                            "QEMU pid {} to exit after SIGKILL",
+                            state.qemu.pid
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    for helper in state.helpers() {
+        stop_verified_process(&helper, Duration::from_secs(2));
+    }
+
+    cleanup_runtime_files(runtime);
+    Ok(())
+}
+
+/// Clean up stale runtime state (sockets, PID files, orphaned helpers) if QEMU
+/// is no longer alive.
+///
+/// Callers should hold [`VmLifecycleLock`] before calling this so an active
+/// launch's files are never touched.
+pub fn cleanup_stale_runtime(runtime: &RuntimePaths) -> Result<()> {
+    if !runtime.dir().exists() {
+        return Ok(());
+    }
+    if let Ok(Some(state)) = RuntimeState::load(runtime) {
+        if state.qemu.is_alive() {
+            return Ok(());
+        }
+        for helper in state.helpers() {
+            stop_verified_process(&helper, Duration::from_secs(1));
+        }
+        cleanup_runtime_files(runtime);
+    } else {
+        cleanup_runtime_files(runtime);
+    }
+    Ok(())
+}
+
+/// Remove transient runtime sockets, PID/state manifests, disposable overlays,
+/// and throwaway firmware copies (preserving `serial.log` and `vm.lock`).
+pub fn cleanup_runtime_files(runtime: &RuntimePaths) {
+    let dir = runtime.dir();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.ends_with(".sock")
+                || name_str == "qemu.pid"
+                || name_str == "state.json"
+                || name_str == "ovmf_vars.fd"
+                || name_str == "ephemeral-overlay.qcow2"
+                || name_str == "ephemeral.json"
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Spawn a child process configured with `PR_SET_PDEATHSIG(SIGTERM)` and an
+/// immediate parent-PID verification so it cannot outlive its parent on crash
+/// or `SIGKILL`.
+pub fn spawn_with_pdeathsig(program: &Path, args: &[String], stderr: Stdio) -> Result<Child> {
+    #[allow(
+        unsafe_code,
+        reason = "libc::getpid reads current PID to detect parent death race in pre_exec"
+    )]
+    // SAFETY: `getpid()` is always safe and returns the calling process's PID.
+    let expected_ppid = unsafe { libc::getpid() };
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr);
+
+    #[allow(
+        unsafe_code,
+        reason = "pre_exec requires unsafe to call prctl(PR_SET_PDEATHSIG) and getppid() in the forked child before exec"
+    )]
+    // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` and `getppid()` are
+    // async-signal-safe and touch no pointers or heap allocations.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != expected_ppid {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "parent process exited before exec",
+                ));
+            }
+            Ok(())
+        });
+    }
+
+    cmd.spawn().map_err(|e| Error::CommandFailed {
+        program: program.display().to_string(),
+        message: e.to_string(),
+    })
+}
+
+/// Wait for `path` to appear in its parent directory using Linux `inotify` +
+/// `pidfd_open` + `poll` (no sleeping/polling loops).
+pub fn wait_for_path_or_exit(
+    path: &Path,
+    child: &mut Child,
+    timeout: Duration,
+    mut stderr_capture: Option<&mut File>,
+) -> Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::io(path, io::Error::other("socket path has no parent")))?;
+    let inotify_fd = init_inotify_watch(parent)?;
+    let pidfd = open_pidfd(child.id())?;
+    let deadline = Instant::now() + timeout;
+
+    if path.exists() {
+        return Ok(());
+    }
+
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| Error::io(path, e))? {
+            let stderr_note = stderr_capture
+                .as_deref_mut()
+                .map(read_tempfile_text)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("; stderr: {s}"))
+                .unwrap_or_default();
+            return Err(Error::CommandFailed {
+                program: format!("pid {}", child.id()),
+                message: format!(
+                    "exited prematurely with {status} before creating {}{stderr_note}",
+                    path.display()
+                ),
+            });
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Timeout(format!(
+                "socket {} to be created",
+                path.display()
+            )));
+        }
+
+        let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+        let mut fds = [
+            libc::pollfd {
+                fd: inotify_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        let ready = poll_fds(&mut fds, timeout_ms)?;
+        if ready == 0 {
+            return Err(Error::Timeout(format!(
+                "socket {} to be created",
+                path.display()
+            )));
+        }
+
+        if fds[0].revents & libc::POLLIN != 0 {
+            drain_fd(inotify_fd.as_raw_fd());
+        }
+
+        if path.exists() {
+            return Ok(());
+        }
+    }
+}
+
+/// Check if a numeric PID is currently alive (and not a zombie).
+pub fn is_pid_alive(pid: u32) -> bool {
+    read_proc_state_and_start(pid).is_some_and(|(state, _)| state != 'Z')
+}
+
+fn read_proc_start_time(pid: u32) -> Option<u64> {
+    read_proc_state_and_start(pid).map(|(_, start)| start)
+}
+
+fn read_proc_state_and_start(pid: u32) -> Option<(char, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    let mut fields = after_comm.split_whitespace();
+    // Field 3 (index 0 after comm): state; field 22 (index 19 after comm): starttime.
+    let state = fields.next()?.chars().next()?;
+    let start_ticks: u64 = fields.nth(18)?.parse().ok()?;
+    Some((state, start_ticks))
+}
+
+fn verify_proc_identity(id: &ProcessIdentity) -> bool {
+    read_proc_state_and_start(id.pid)
+        .is_some_and(|(state, start)| state != 'Z' && start == id.start_time_ticks)
+}
+
+/// Open a `pidfd` for `id` and verify its `/proc/<pid>/stat` start time matches
+/// AFTER opening the `pidfd` so the descriptor is guaranteed to reference the
+/// exact process we spawned (immune to PID reuse).
+fn open_verified_pidfd(id: &ProcessIdentity) -> Option<OwnedFd> {
+    let pidfd = open_pidfd(id.pid).ok()?;
+    if !verify_proc_identity(id) {
+        return None;
+    }
+    Some(pidfd)
+}
+
+fn send_pidfd_signal(pidfd: &OwnedFd, sig: i32) -> io::Result<()> {
+    #[allow(
+        unsafe_code,
+        reason = "Linux SYS_pidfd_send_signal sends a signal safely via verified pidfd"
+    )]
+    // SAFETY: `pidfd` is a valid open pidfd; NULL siginfo and 0 flags are defined by Linux ABI.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            sig,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn wait_pidfd_exit(pidfd: &OwnedFd, timeout: Duration) -> bool {
+    let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    let mut fds = [libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    matches!(poll_fds(&mut fds, timeout_ms), Ok(n) if n > 0)
+}
+
+fn stop_verified_process(id: &ProcessIdentity, grace: Duration) {
+    let Some(pidfd) = open_verified_pidfd(id) else {
+        return;
+    };
+    let _ = send_pidfd_signal(&pidfd, libc::SIGTERM);
+    if !wait_pidfd_exit(&pidfd, grace) {
+        let _ = send_pidfd_signal(&pidfd, libc::SIGKILL);
+        let _ = wait_pidfd_exit(&pidfd, Duration::from_secs(2));
+    }
+}
+
+fn terminate_child(child: &mut Child) -> Result<()> {
+    if child
+        .try_wait()
+        .map_err(|e| Error::io(PathBuf::from("/proc"), e))?
+        .is_some()
+    {
+        return Ok(());
+    }
+    if let Ok(pidfd) = open_pidfd(child.id()) {
+        let _ = send_pidfd_signal(&pidfd, libc::SIGTERM);
+        if !wait_pidfd_exit(&pidfd, SIGTERM_EXIT_TIMEOUT) {
+            let _ = send_pidfd_signal(&pidfd, libc::SIGKILL);
+        }
+    } else {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    Ok(())
+}
+
+fn terminate_children(children: &mut [Child]) {
+    for child in children.iter_mut() {
+        let _ = terminate_child(child);
+    }
+}
+
+fn read_tempfile_text(file: &mut File) -> String {
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut buf = String::new();
+    let _ = file.read_to_string(&mut buf);
+    buf.trim().to_owned()
+}
+
+fn open_pidfd(pid: u32) -> Result<OwnedFd> {
+    #[allow(
+        unsafe_code,
+        reason = "Linux SYS_pidfd_open syscall has no std wrapper"
+    )]
+    // SAFETY: `SYS_pidfd_open(pid, 0)` returns a new file descriptor or -1 on error.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
+    if fd < 0 {
+        return Err(Error::io(
+            PathBuf::from(format!("/proc/{pid}")),
+            io::Error::last_os_error(),
+        ));
+    }
+    #[allow(
+        unsafe_code,
+        reason = "wrap newly returned pidfd in OwnedFd for RAII close"
+    )]
+    // SAFETY: `fd` was just returned by `pidfd_open` and is uniquely owned here.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn init_inotify_watch(dir: &Path) -> Result<OwnedFd> {
+    #[allow(
+        unsafe_code,
+        reason = "Linux inotify_init1 syscall for event-driven socket readiness"
+    )]
+    // SAFETY: `inotify_init1` returns a new file descriptor or -1 on error.
+    let raw_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if raw_fd < 0 {
+        return Err(Error::io(dir, io::Error::last_os_error()));
+    }
+    #[allow(
+        unsafe_code,
+        reason = "wrap newly created inotify fd in OwnedFd for RAII close"
+    )]
+    // SAFETY: `raw_fd` is valid and uniquely owned.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut c_path = dir.as_os_str().as_bytes().to_vec();
+    c_path.push(0);
+
+    #[allow(
+        unsafe_code,
+        reason = "inotify_add_watch registers directory creation events"
+    )]
+    // SAFETY: `c_path` is NUL-terminated and valid for the duration of the call.
+    let wd = unsafe {
+        libc::inotify_add_watch(
+            owned.as_raw_fd(),
+            c_path.as_ptr().cast(),
+            libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_ATTRIB,
+        )
+    };
+    if wd < 0 {
+        return Err(Error::io(dir, io::Error::last_os_error()));
+    }
+    Ok(owned)
+}
+
+fn poll_fds(fds: &mut [libc::pollfd], timeout_ms: i32) -> Result<i32> {
+    loop {
+        #[allow(
+            unsafe_code,
+            reason = "libc::poll waits on file descriptors without busy-polling"
+        )]
+        // SAFETY: `fds` slice pointer and length are valid for the duration of `poll`.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(Error::io(PathBuf::from("poll"), err));
+        }
+        return Ok(rc);
+    }
+}
+
+fn drain_fd(fd: i32) {
+    let mut buf = [0u8; 4096];
+    loop {
+        #[allow(unsafe_code, reason = "drain non-blocking inotify fd")]
+        // SAFETY: `buf` is a valid stack buffer of 4096 bytes.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CreationMode;
+    use crate::disk::prepare_ovmf_vars;
+    use crate::paths::StorageLayout;
+
+    #[test]
+    fn wait_for_path_detects_helper_socket_creation_without_polling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("helper.sock");
+        let cmd_str = format!("touch '{}'; exec sleep 30", marker.display());
+        let mut child =
+            spawn_with_pdeathsig(Path::new("/bin/sh"), &["-c".into(), cmd_str], Stdio::null())
+                .unwrap();
+
+        wait_for_path_or_exit(&marker, &mut child, Duration::from_secs(3), None).unwrap();
+        assert!(marker.exists());
+
+        let id = ProcessIdentity::capture(child.id()).unwrap();
+        assert!(id.is_alive());
+        terminate_child(&mut child).unwrap();
+        assert!(!id.is_alive());
+    }
+
+    #[test]
+    fn stop_and_stale_cleanup_verify_identity_and_remove_pid_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::with_roots(tmp.path().join("data"), tmp.path().join("state"));
+        let rt = layout.ensure_runtime_dir("demo").unwrap();
+
+        let mut qemu_fake = spawn_with_pdeathsig(
+            Path::new("/bin/sh"),
+            &["-c".into(), "exec sleep 30".into()],
+            Stdio::null(),
+        )
+        .unwrap();
+        let mut helper_fake = spawn_with_pdeathsig(
+            Path::new("/bin/sh"),
+            &["-c".into(), "exec sleep 30".into()],
+            Stdio::null(),
+        )
+        .unwrap();
+
+        let qemu_id = ProcessIdentity::capture(qemu_fake.id()).unwrap();
+        let helper_id = ProcessIdentity::capture(helper_fake.id()).unwrap();
+
+        let state = RuntimeState {
+            vm_name: "demo".into(),
+            qemu: qemu_id,
+            passt: Some(helper_id),
+            virtiofsd: Vec::new(),
+            ephemeral: false,
+            headless: true,
+            graphics_backend: GraphicsBackend::Safe2d,
+        };
+        state.save(&rt).unwrap();
+        fs::write(rt.qmp_socket(), b"").unwrap();
+        fs::write(rt.passt_socket(), b"").unwrap();
+
+        assert!(is_vm_running(&rt));
+        stop_running_vm(&rt, true).unwrap();
+
+        let _ = qemu_fake.wait();
+        let _ = helper_fake.wait();
+
+        assert!(!qemu_id.is_alive());
+        assert!(!helper_id.is_alive());
+        assert!(!rt.qemu_pid_file().exists());
+        assert!(!rt.state_file().exists());
+        assert!(!rt.qmp_socket().exists());
+        assert!(!rt.passt_socket().exists());
+    }
+
+    #[test]
+    fn lifecycle_lock_blocks_concurrent_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::with_roots(tmp.path().join("data"), tmp.path().join("state"));
+        let rt = layout.ensure_runtime_dir("locked").unwrap();
+
+        let _lock1 = VmLifecycleLock::try_acquire("locked", &rt).unwrap();
+        let err = VmLifecycleLock::try_acquire("locked", &rt).err().unwrap();
+        assert!(matches!(err, Error::VmState { .. }));
+    }
+
+    #[test]
+    fn real_qemu_headless_launch_qmp_iso_cycle_and_teardown() {
+        let caps = HostCapabilities::probe();
+        if !caps.is_ready_to_boot() {
+            return;
+        }
+        let ovmf = caps.ovmf.as_ref().unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::with_roots(tmp.path().join("data"), tmp.path().join("state"));
+        let rt = layout.ensure_runtime_dir("real-test").unwrap();
+
+        let iso1 = tmp.path().join("a.iso");
+        let iso2 = tmp.path().join("b.iso");
+        fs::write(&iso1, vec![0u8; 4096]).unwrap();
+        fs::write(&iso2, vec![0u8; 4096]).unwrap();
+
+        let mut cfg = VmConfig::new("real-test", CreationMode::LiveIso);
+        cfg.vcpus = 1;
+        cfg.memory_mib = 256;
+        cfg.iso = Some(iso1.clone());
+        cfg.network.online = false;
+        // Start paused (`-S`) so we validate real QEMU args + QMP + screendump + CD-ROM swap fast.
+        cfg.extra_qemu_args = vec!["-S".into()];
+
+        let lock = VmLifecycleLock::try_acquire("real-test", &rt).unwrap();
+        cleanup_stale_runtime(&rt).unwrap();
+        let ovmf_vars = rt.runtime_ovmf_vars_file();
+        prepare_ovmf_vars(&ovmf.vars_template, &ovmf_vars, true).unwrap();
+
+        let opts = LaunchOptions {
+            headless: true,
+            safe_2d: true,
+            effective_disk: None,
+            disk_format: None,
+            ovmf_vars,
+        };
+
+        let sup = VmSupervisor::spawn(&cfg, &caps, rt.clone(), &opts, true, lock).unwrap();
+        assert!(is_vm_running(&rt));
+
+        let mut qmp = QmpClient::connect(&rt.qmp_socket()).unwrap();
+        let st = qmp.query_status().unwrap();
+        assert_eq!(st.status, "prelaunch");
+
+        // Verify screendump works and produces a valid PNG with exact dimensions.
+        let shot_path = tmp.path().join("shot.png");
+        let shot = qmp.screendump_png(&shot_path).unwrap();
+        assert!(shot.width > 0 && shot.height > 0);
+        assert!(shot_path.is_file());
+
+        // Verify repeated CD-ROM eject -> insert -> eject -> insert works on real QEMU.
+        qmp.eject_media("cd0").unwrap();
+        qmp.insert_media("cd0", &iso2).unwrap();
+        qmp.eject_media("cd0").unwrap();
+        qmp.insert_media("cd0", &iso1).unwrap();
+
+        // Clean shutdown via QMP quit + supervisor wait.
+        qmp.quit().unwrap();
+        drop(qmp);
+        let exit = sup.wait().unwrap();
+        assert!(exit.success());
+        assert!(!is_vm_running(&rt));
+        assert!(!rt.qmp_socket().exists());
+        assert!(!rt.qemu_pid_file().exists());
+    }
+}

@@ -4,29 +4,24 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::Shutdown;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use crucible_core::{
-    CreationMode, Error, HostCapabilities, QmpClient, StorageLayout, VmConfig, VmLifecycleLock,
-    VmStatus, attach_iso, create_sparse_qcow2, eject_iso, exec_in_guest, is_vm_running,
-    query_vm_status, read_serial_log, stop_running_vm, verify_ephemeral_overlay,
+    BoundedLineBuffer, CreationMode, Error, QmpClient, StorageLayout, VmConfig, VmStatus,
+    create_vm, delete_vm, is_vm_running, mount_shared_folder, query_vm_status, read_serial_log,
+    set_vm_iso, stop_running_vm, verify_ephemeral_overlay,
 };
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use triton_engine::{EventSender, PortalError};
 use triton_kit::{ConsoleLine, Theme};
-
-use super::theme::{load_theme_from_path, triton_palette_path};
-
-/// Maximum bytes buffered for a single newline-free serial line before flushing.
-const MAX_PENDING_LINE_BYTES: usize = 4096;
 
 /// Snapshot of one configured VM combining persistent `vm.toml` and live state.
 #[derive(Debug, Clone)]
@@ -288,7 +283,7 @@ impl LiveWatcher {
         let _ = fs::create_dir_all(&vms_dir);
         let _ = fs::create_dir_all(&state_dir);
 
-        let palette_path = triton_palette_path();
+        let palette_path = Theme::palette_path();
         let palette_dir = palette_path
             .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -322,7 +317,7 @@ impl LiveWatcher {
             });
             if palette_touched
                 && let Some(ref p) = cb_palette_path
-                && let Some(theme) = load_theme_from_path(p)
+                && let Some(theme) = Theme::load_from_path(p)
             {
                 let _ = cb_sender.send(GuiEvent::ThemeChanged(Box::new(theme)));
             }
@@ -457,7 +452,7 @@ impl SerialStreamHandle {
                 });
 
                 let mut buf = [0u8; 4096];
-                let mut pending = String::new();
+                let mut line_buf = BoundedLineBuffer::default();
                 loop {
                     if cancelled.load(Ordering::SeqCst) {
                         break;
@@ -466,7 +461,11 @@ impl SerialStreamHandle {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let chunk = String::from_utf8_lossy(&buf[..n]);
-                            let ready = flush_bounded_serial_lines(&mut pending, &chunk);
+                            let ready: Vec<ConsoleLine> = line_buf
+                                .push(&chunk)
+                                .into_iter()
+                                .map(classify_console_line)
+                                .collect();
                             if !ready.is_empty() && !cancelled.load(Ordering::SeqCst) {
                                 let _ = sender.send(GuiEvent::SerialBatch {
                                     vm: vm_name.clone(),
@@ -478,10 +477,12 @@ impl SerialStreamHandle {
                     }
                 }
 
-                if !pending.is_empty() && !cancelled.load(Ordering::SeqCst) {
+                if let Some(tail) = line_buf.finish()
+                    && !cancelled.load(Ordering::SeqCst)
+                {
                     let _ = sender.send(GuiEvent::SerialBatch {
                         vm: vm_name.clone(),
-                        lines: vec![classify_console_line(pending)],
+                        lines: vec![classify_console_line(tail)],
                         reset: false,
                     });
                 }
@@ -504,32 +505,6 @@ impl Drop for SerialStreamHandle {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-/// Append `chunk` to `pending`, emitting complete lines and bounding `pending`
-/// to [`MAX_PENDING_LINE_BYTES`] so continuous newline-free output never grows
-/// unboundedly in memory.
-pub(crate) fn flush_bounded_serial_lines(pending: &mut String, chunk: &str) -> Vec<ConsoleLine> {
-    pending.push_str(chunk);
-    let mut ready = Vec::new();
-    while let Some(pos) = pending.find('\n') {
-        let line = pending[..pos].trim_end_matches('\r').to_owned();
-        pending.drain(..=pos);
-        ready.push(classify_console_line(line));
-    }
-    while pending.len() > MAX_PENDING_LINE_BYTES {
-        let mut split_at = MAX_PENDING_LINE_BYTES;
-        while split_at > 0 && !pending.is_char_boundary(split_at) {
-            split_at -= 1;
-        }
-        if split_at == 0 {
-            break;
-        }
-        let part = pending[..split_at].to_owned();
-        pending.drain(..split_at);
-        ready.push(classify_console_line(part));
-    }
-    ready
 }
 
 fn split_console_lines(raw: &str) -> Vec<ConsoleLine> {
@@ -783,33 +758,8 @@ pub fn spawn_set_iso(
 ) {
     spawn_action("iso", sender, move || {
         let is_eject = iso.is_none();
-        let res = (|| -> crucible_core::Result<()> {
-            let vm_paths = layout.vm_paths(&vm)?;
-            let rt_paths = layout.runtime_paths(&vm)?;
-            let mut cfg = VmConfig::load(&vm_paths.config_file())?;
-            if let Some(ref path) = iso {
-                attach_iso(&mut cfg, path.clone())?;
-            } else {
-                eject_iso(&mut cfg);
-            }
-
-            // If running, perform the live QMP media change first so a failed
-            // QMP connection never silently leaves vm.toml out of sync.
-            if is_vm_running(&rt_paths) {
-                let mut qmp = QmpClient::connect(&rt_paths.qmp_socket())?;
-                if let Some(ref path) = iso {
-                    qmp.insert_media("cd0", path)?;
-                } else {
-                    qmp.eject_media("cd0")?;
-                }
-            }
-
-            cfg.save(&vm_paths.config_file())?;
-            Ok(())
-        })();
-
-        match res {
-            Ok(()) => GuiEvent::ActionCompleted {
+        match set_vm_iso(&layout, &vm, iso) {
+            Ok(_) => GuiEvent::ActionCompleted {
                 title: if is_eject {
                     format!("Ejected ISO from {vm}")
                 } else {
@@ -840,31 +790,7 @@ pub fn spawn_mount_shared_folder(
     sender: EventSender<GuiEvent>,
 ) {
     spawn_action("mount-share", sender, move || {
-        let res = (|| -> crucible_core::Result<()> {
-            let vm_paths = layout.vm_paths(&vm)?;
-            let rt_paths = layout.runtime_paths(&vm)?;
-            let cfg = VmConfig::load(&vm_paths.config_file())?;
-            let mountpoint = format!("/mnt/{tag}");
-            let opts = if readonly { "-o ro " } else { "" };
-            let script = format!(
-                "mkdir -p '{mountpoint}' && mount -t virtiofs {opts}'{tag}' '{mountpoint}'"
-            );
-            let cmd = vec!["sh".to_owned(), "-c".to_owned(), script];
-            let out = exec_in_guest(&cfg, &rt_paths, &cmd, None)?;
-            if out.exit_code != 0 {
-                return Err(Error::CommandFailed {
-                    program: "mount".into(),
-                    message: if out.stderr.trim().is_empty() {
-                        format!("exit code {}", out.exit_code)
-                    } else {
-                        out.stderr.trim().to_owned()
-                    },
-                });
-            }
-            Ok(())
-        })();
-
-        match res {
+        match mount_shared_folder(&layout, &vm, &tag, readonly) {
             Ok(()) => GuiEvent::ActionCompleted {
                 title: format!("Mounted '{tag}' at /mnt/{tag}"),
                 detail: None,
@@ -896,66 +822,25 @@ pub struct CreateVmParams {
     pub boot_now: bool,
 }
 
-/// Atomically create a persistent VM directory, disk (if InstallFromIso), and
-/// `vm.toml`, refusing to overwrite any existing VM directory or orphaned disk.
-pub(crate) fn create_persistent_vm(
+/// Create a persistent VM via [`crucible_core::create_vm`].
+fn create_persistent_vm(
     params: &CreateVmParams,
     layout: &StorageLayout,
 ) -> crucible_core::Result<()> {
-    let vm_paths = layout.vm_paths(&params.name)?;
-    fs::create_dir_all(layout.vms_dir()).map_err(|e| Error::io(layout.vms_dir(), e))?;
-
-    // Atomically reserve the VM directory so concurrent creation or an orphaned
-    // disk directory can never be overwritten.
-    match fs::create_dir(vm_paths.dir()) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(Error::VmAlreadyExists(params.name.clone()));
+    let mut cfg = VmConfig::new(params.name.clone(), params.mode);
+    cfg.vcpus = params.vcpus;
+    cfg.memory_mib = params.memory_mib;
+    match params.mode {
+        CreationMode::InstallFromIso => cfg.iso = Some(params.media_path.clone()),
+        CreationMode::BootDiskImage => cfg.disk = Some(params.media_path.clone()),
+        CreationMode::LiveIso => {
+            return Err(Error::Validation(
+                "LiveIso VMs do not create persistent storage".into(),
+            ));
         }
-        Err(err) => return Err(Error::io(vm_paths.dir(), err)),
     }
-
-    let setup_res = (|| -> crucible_core::Result<()> {
-        let mut cfg = VmConfig::new(params.name.clone(), params.mode);
-        cfg.vcpus = params.vcpus;
-        cfg.memory_mib = params.memory_mib;
-
-        match params.mode {
-            CreationMode::InstallFromIso => {
-                cfg.iso = Some(params.media_path.clone());
-                let disk_path = vm_paths.disk_file();
-                if disk_path.exists() {
-                    return Err(Error::VmAlreadyExists(params.name.clone()));
-                }
-                cfg.disk = Some(disk_path.clone());
-                cfg.validate_for_creation()?;
-                let caps = HostCapabilities::probe();
-                let qemu_img = caps
-                    .qemu_img
-                    .as_ref()
-                    .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
-                create_sparse_qcow2(&qemu_img.path, &disk_path, params.disk_gib)?;
-            }
-            CreationMode::BootDiskImage => {
-                cfg.disk = Some(params.media_path.clone());
-                cfg.validate_for_creation()?;
-            }
-            CreationMode::LiveIso => {
-                return Err(Error::Validation(
-                    "LiveIso VMs do not create persistent storage".into(),
-                ));
-            }
-        }
-
-        cfg.save(&vm_paths.config_file())?;
-        Ok(())
-    })();
-
-    if setup_res.is_err() {
-        // Only remove the directory we atomically created in this call.
-        let _ = fs::remove_dir_all(vm_paths.dir());
-    }
-    setup_res
+    let _ = create_vm(layout, cfg, params.disk_gib)?;
+    Ok(())
 }
 
 /// Create a VM (Install from ISO, Live/Throwaway ISO, or Boot Disk Image) and
@@ -1065,28 +950,7 @@ pub fn spawn_create_vm(
 /// Delete a VM's persistent data and runtime state (force-stopping if running).
 pub fn spawn_delete_vm(vm: String, layout: StorageLayout, sender: EventSender<GuiEvent>) {
     spawn_action("delete-vm", sender, move || {
-        let res = (|| -> crucible_core::Result<()> {
-            let vm_paths = layout.vm_paths(&vm)?;
-            let rt_paths = layout.runtime_paths(&vm)?;
-            if is_vm_running(&rt_paths) {
-                stop_running_vm(&rt_paths, true)?;
-            }
-            let _lock = if rt_paths.dir().exists() {
-                Some(VmLifecycleLock::try_acquire(&vm, &rt_paths)?)
-            } else {
-                None
-            };
-            if vm_paths.dir().exists() {
-                fs::remove_dir_all(vm_paths.dir()).map_err(|e| Error::io(vm_paths.dir(), e))?;
-            }
-            drop(_lock);
-            if rt_paths.dir().exists() {
-                fs::remove_dir_all(rt_paths.dir()).map_err(|e| Error::io(rt_paths.dir(), e))?;
-            }
-            Ok(())
-        })();
-
-        match res {
+        match delete_vm(&layout, &vm, true) {
             Ok(()) => GuiEvent::ActionCompleted {
                 title: format!("Removed {vm}"),
                 detail: None,
@@ -1099,47 +963,6 @@ pub fn spawn_delete_vm(vm: String, layout: StorageLayout, sender: EventSender<Gu
                 detail: Some(err.to_string()),
                 is_error: true,
                 refresh_vms: true,
-                select_vm: None,
-            },
-        }
-    });
-}
-
-/// Copy `text` to the Wayland clipboard using `wl-copy`.
-pub fn spawn_copy_clipboard(label: String, text: String, sender: EventSender<GuiEvent>) {
-    spawn_action("clipboard", sender, move || {
-        let res = Command::new("wl-copy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(text.as_bytes())?;
-                }
-                let status = child.wait()?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other(format!(
-                        "wl-copy exited with {status}"
-                    )))
-                }
-            });
-
-        match res {
-            Ok(()) => GuiEvent::ActionCompleted {
-                title: format!("Copied {label}"),
-                detail: Some(text),
-                is_error: false,
-                refresh_vms: false,
-                select_vm: None,
-            },
-            Err(err) => GuiEvent::ActionCompleted {
-                title: "Clipboard copy failed".into(),
-                detail: Some(format!("Install wl-clipboard (wl-copy): {err}")),
-                is_error: true,
-                refresh_vms: false,
                 select_vm: None,
             },
         }
@@ -1200,41 +1023,5 @@ mod tests {
             attrs: Default::default(),
         };
         assert!(should_trigger_vm_reload(&sock_ev, vms, state));
-    }
-
-    #[test]
-    fn bounded_serial_buffer_flushes_newline_free_output() {
-        let mut pending = String::new();
-        let big = "a".repeat(MAX_PENDING_LINE_BYTES * 2 + 123);
-        let lines = flush_bounded_serial_lines(&mut pending, &big);
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].text.len(), MAX_PENDING_LINE_BYTES);
-        assert_eq!(lines[1].text.len(), MAX_PENDING_LINE_BYTES);
-        assert_eq!(pending.len(), 123);
-    }
-
-    #[test]
-    fn create_persistent_vm_refuses_to_overwrite_existing_dir_or_orphan_disk() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let layout = StorageLayout::with_roots(tmp.path().join("data"), tmp.path().join("state"));
-        let vm_paths = layout.ensure_vm_dir("orphan").expect("vm dir");
-        fs::write(vm_paths.disk_file(), b"important-data").expect("write orphan disk");
-
-        let params = CreateVmParams {
-            name: "orphan".into(),
-            mode: CreationMode::InstallFromIso,
-            media_path: PathBuf::from("/tmp/fake.iso"),
-            vcpus: 4,
-            memory_mib: 4096,
-            disk_gib: 20,
-            ephemeral_overlay: false,
-            boot_now: false,
-        };
-        let err = create_persistent_vm(&params, &layout).expect_err("must reject existing dir");
-        assert!(matches!(err, Error::VmAlreadyExists(_)));
-        assert_eq!(
-            fs::read(vm_paths.disk_file()).expect("orphan disk intact"),
-            b"important-data"
-        );
     }
 }

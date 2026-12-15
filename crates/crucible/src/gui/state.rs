@@ -16,12 +16,11 @@ use triton_engine::{
 };
 use triton_kit::{ConsoleLine, ConsoleView, TextInputAction, TextInputState, Theme};
 
-use super::theme::load_triton_theme;
 use super::view;
 use super::watcher::{
     CreateVmParams, FileDialogPurpose, GuiEvent, ScanWorker, SerialStreamHandle, VmSnapshot,
-    scan_vms, spawn_copy_clipboard, spawn_create_vm, spawn_delete_vm, spawn_launch_vm,
-    spawn_mount_shared_folder, spawn_pause_resume, spawn_reset_vm, spawn_set_iso, spawn_stop_vm,
+    scan_vms, spawn_create_vm, spawn_delete_vm, spawn_launch_vm, spawn_mount_shared_folder,
+    spawn_pause_resume, spawn_reset_vm, spawn_set_iso, spawn_stop_vm,
 };
 
 /// Auto-dismiss timeout for non-error toast notifications.
@@ -223,7 +222,7 @@ impl CrucibleApp {
         events: Option<EventSender<GuiEvent>>,
         scanner: Option<ScanWorker>,
     ) -> Self {
-        let theme = load_triton_theme();
+        let theme = Theme::load_system();
         let host_caps = HostCapabilities::probe();
         let vms = scan_vms(&layout);
         let selected_vm = vms.first().map(|v| v.config.name.clone());
@@ -748,9 +747,12 @@ impl DesktopApp for CrucibleApp {
                 let cmd = format!(
                     "sudo mkdir -p /mnt/{tag} && sudo mount -t virtiofs {opts}{tag} /mnt/{tag}"
                 );
-                if let Some(tx) = self.events.clone() {
-                    spawn_copy_clipboard(format!("mount command for {tag}"), cmd, tx);
-                }
+                cmds.push(AppCommand::CopyClipboard(cmd.clone()));
+                cmds.extend(self.show_toast(
+                    format!("Copied mount command for {tag}"),
+                    Some(cmd),
+                    false,
+                ));
             }
             Msg::MountSharedFolderQga { vm, tag, readonly } => {
                 if let Some(tx) = self.events.clone() {
@@ -808,9 +810,8 @@ impl DesktopApp for CrucibleApp {
             }
             Msg::CopySshCommand(host_port) => {
                 let cmd = format!("ssh -p {host_port} localhost");
-                if let Some(tx) = self.events.clone() {
-                    spawn_copy_clipboard("SSH command".into(), cmd, tx);
-                }
+                cmds.push(AppCommand::CopyClipboard(cmd.clone()));
+                cmds.extend(self.show_toast("Copied SSH command".into(), Some(cmd), false));
             }
             Msg::PortInputEvent(event) => match self.port_input.apply_key(&event) {
                 Some(TextInputAction::Changed) => {
@@ -870,9 +871,8 @@ impl DesktopApp for CrucibleApp {
                     .map(|l| l.text.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                if let Some(tx) = self.events.clone() {
-                    spawn_copy_clipboard("serial console log".into(), text, tx);
-                }
+                cmds.push(AppCommand::CopyClipboard(text));
+                cmds.extend(self.show_toast("Copied serial console log".into(), None, false));
             }
 
             Msg::DismissToast => {

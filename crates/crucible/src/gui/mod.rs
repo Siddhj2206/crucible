@@ -2,7 +2,6 @@
 //! `triton-design` (following Triton's Material 3 Futura HIG and live theme).
 
 pub mod state;
-pub mod theme;
 pub mod view;
 pub mod watcher;
 

@@ -261,11 +261,7 @@ pub fn dispatch(cli: Cli) -> ExitCode {
 fn run_command(cli: Cli) -> crucible_core::Result<u8> {
     let as_json = cli.json;
     let Some(command) = cli.command else {
-        tracing::info!(app = crucible_core::APP_ID, "GUI not implemented yet");
-        println!(
-            "crucible {} (triton-engine/triton-kit wired; GUI coming in Phase 2)",
-            env!("CARGO_PKG_VERSION")
-        );
+        crate::gui::run_gui()?;
         return Ok(exit_code::OK);
     };
 

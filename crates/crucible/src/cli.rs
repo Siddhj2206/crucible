@@ -2,17 +2,18 @@
 
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use crucible_core::{
     CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, Error, GraphicsMode, HostCapabilities,
-    LaunchOptions, PortForward, PortProtocol, QmpClient, RuntimePaths, SharedFolder, StorageLayout,
-    VmConfig, VmLifecycleLock, VmPaths, VmStatus, VmSupervisor, cleanup_runtime_files,
-    cleanup_stale_runtime, create_sparse_qcow2, exec_in_guest, follow_serial, follow_serial_chunks,
-    is_vm_running, prepare_ovmf_vars, query_vm_status, read_serial_log, recreate_ephemeral_overlay,
+    LaunchOptions, PortForward, PortProtocol, QmpClient, RuntimePaths, RuntimeState, SharedFolder,
+    StorageLayout, VmConfig, VmLifecycleLock, VmPaths, VmStatus, VmSupervisor,
+    cleanup_runtime_files, cleanup_stale_runtime, configure_detached_session, create_sparse_qcow2,
+    exec_in_guest, follow_serial, follow_serial_chunks, is_vm_running, prepare_ovmf_vars,
+    query_vm_status, read_serial_log, recreate_ephemeral_overlay, redirect_stdio_to_devnull,
     stop_running_vm, verify_ephemeral_overlay,
 };
 use serde::Serialize;
@@ -133,7 +134,7 @@ pub enum Command {
         force: bool,
     },
 
-    /// Boot a named VM or a direct disk/ISO image path in the foreground.
+    /// Boot a named VM or a direct disk/ISO image path.
     Run {
         /// Named VM or path to an `.iso`, `.img`, or `.qcow2` file.
         target: String,
@@ -146,6 +147,12 @@ pub enum Command {
         /// Force safe 2D graphics (`virtio-vga`), bypassing 3D acceleration.
         #[arg(long)]
         safe_2d: bool,
+        /// Detach into a background supervisor session once QEMU is ready.
+        #[arg(short, long)]
+        detach: bool,
+        /// Internal flag used by `--detach` to run as the detached supervisor child.
+        #[arg(long, hide = true)]
+        detached_supervisor: bool,
     },
 
     /// Stop a running VM (graceful ACPI shutdown by default, or --force kill).
@@ -299,7 +306,22 @@ fn run_command(cli: Cli) -> crucible_core::Result<u8> {
             ephemeral,
             headless,
             safe_2d,
-        } => cmd_run(&target, ephemeral, headless, safe_2d, as_json),
+            detach,
+            detached_supervisor,
+        } => {
+            if detach && !detached_supervisor {
+                cmd_run_detached(&target, ephemeral, headless, safe_2d, as_json)
+            } else {
+                cmd_run(
+                    &target,
+                    ephemeral,
+                    headless,
+                    safe_2d,
+                    detached_supervisor,
+                    as_json,
+                )
+            }
+        }
         Command::Stop { vm, force } => cmd_stop(&vm, force, as_json),
         Command::Status { vm } => cmd_status(&vm, as_json),
         Command::Console { vm, tail, follow } => cmd_console(&vm, tail, follow, as_json),
@@ -562,11 +584,118 @@ fn cmd_rm(vm: &str, force: bool, as_json: bool) -> crucible_core::Result<u8> {
     Ok(exit_code::OK)
 }
 
+fn cmd_run_detached(
+    target: &str,
+    ephemeral: bool,
+    headless: bool,
+    safe_2d: bool,
+    as_json: bool,
+) -> crucible_core::Result<u8> {
+    let exe = env::current_exe().map_err(|e| Error::io(PathBuf::from("crucible"), e))?;
+    let mut cmd = ProcessCommand::new(&exe);
+    cmd.arg("run").arg(target);
+    if ephemeral {
+        cmd.arg("--ephemeral");
+    }
+    if headless {
+        cmd.arg("--headless");
+    }
+    if safe_2d {
+        cmd.arg("--safe-2d");
+    }
+    cmd.arg("--detached-supervisor")
+        .arg("--json")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_detached_session(&mut cmd);
+
+    let mut child = cmd.spawn().map_err(|e| Error::CommandFailed {
+        program: exe.display().to_string(),
+        message: format!("failed to spawn detached supervisor: {e}"),
+    })?;
+
+    let child_stdout = child.stdout.take().ok_or_else(|| Error::CommandFailed {
+        program: exe.display().to_string(),
+        message: "detached supervisor stdout pipe was not captured".into(),
+    })?;
+    let mut child_stderr = child.stderr.take();
+
+    let mut reader = BufReader::new(child_stdout);
+    let mut first_line = String::new();
+    reader
+        .read_line(&mut first_line)
+        .map_err(|e| Error::io(PathBuf::from("detached-supervisor-stdout"), e))?;
+
+    if let Ok(state) = serde_json::from_str::<RuntimeState>(first_line.trim()) {
+        // Detached child emitted its readiness state and redirected stdio to /dev/null.
+        // Drop pipe handles without waiting on `child` so it continues supervising in background.
+        drop(reader);
+        drop(child_stderr);
+
+        if as_json {
+            print_json(&state)?;
+        } else {
+            println!(
+                "running VM '{}' in background (pid={}, graphics={:?}, headless={}, ephemeral={})",
+                state.vm_name,
+                state.qemu.pid,
+                state.graphics_backend,
+                state.headless,
+                state.ephemeral
+            );
+        }
+        return Ok(exit_code::OK);
+    }
+
+    // Startup failed before readiness — collect remaining output and preserve child's exit code.
+    let mut full_stdout = first_line;
+    let _ = reader.read_to_string(&mut full_stdout);
+    let mut full_stderr = String::new();
+    if let Some(ref mut err_pipe) = child_stderr {
+        let _ = err_pipe.read_to_string(&mut full_stderr);
+    }
+    let status = child
+        .wait()
+        .map_err(|e| Error::io(PathBuf::from("detached-supervisor"), e))?;
+    let code = status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .filter(|&c| c != 0)
+        .unwrap_or(exit_code::GENERAL);
+
+    if let Ok(err_obj) = serde_json::from_str::<serde_json::Value>(full_stdout.trim())
+        && let Some(msg) = err_obj.get("error").and_then(|v| v.as_str())
+    {
+        if as_json {
+            println!("{}", full_stdout.trim());
+        } else {
+            eprintln!("error: {msg}");
+        }
+        return Ok(code);
+    }
+
+    let detail = if !full_stderr.trim().is_empty() {
+        full_stderr.trim().to_owned()
+    } else if !full_stdout.trim().is_empty() {
+        full_stdout.trim().to_owned()
+    } else {
+        format!("detached supervisor exited with {status}")
+    };
+    if as_json {
+        let _ = emit_json_error(&detail, code);
+    } else {
+        eprintln!("error: {detail}");
+    }
+    Ok(code)
+}
+
 fn cmd_run(
     target: &str,
     ephemeral: bool,
     headless: bool,
     safe_2d: bool,
+    detached_supervisor: bool,
     as_json: bool,
 ) -> crucible_core::Result<u8> {
     let layout = StorageLayout::from_env()?;
@@ -706,7 +835,21 @@ fn cmd_run(
         is_ephemeral,
         lock,
     )?;
-    if as_json {
+    if detached_supervisor {
+        let ready_line =
+            serde_json::to_string(supervisor.state()).map_err(|e| Error::Protocol {
+                protocol: "json",
+                message: e.to_string(),
+            })?;
+        {
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{ready_line}").map_err(|e| Error::io(PathBuf::from("stdout"), e))?;
+            stdout
+                .flush()
+                .map_err(|e| Error::io(PathBuf::from("stdout"), e))?;
+        }
+        redirect_stdio_to_devnull()?;
+    } else if as_json {
         print_json(supervisor.state())?;
     } else {
         println!(

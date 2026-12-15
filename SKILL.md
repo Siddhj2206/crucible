@@ -16,14 +16,14 @@ crucible doctor --json
 # Create a VM from a BuildStream/OS disk image (boots via qcow2 overlay)
 crucible create mercury --disk /path/to/disk.img --port 2222:22 --json
 
-# Boot headless in the foreground with a separate disposable overlay (run in background/terminal)
-crucible run mercury --ephemeral --headless
+# Boot headless in the background (returns once QEMU passes QMP readiness)
+crucible run mercury --ephemeral --headless --detach --json
 
 # Or boot any .img/.qcow2/.iso file directly without creating a named VM first
-crucible run /path/to/disk.img --ephemeral --headless
+crucible run /path/to/disk.img --ephemeral --headless --detach --json
 ```
 
-Note: `crucible run` supervises QEMU and helper processes in the foreground until the VM exits (cleanly tearing down helpers and runtime files on exit). Launch it in a background shell/task when driving the VM with other commands.
+Note: `crucible run` supervises QEMU and helper processes in the foreground by default, or in a detached background session with `--detach` (`-d`). Either way, helpers and runtime files are torn down cleanly when the VM stops.
 
 ## Runtime inspection & control
 

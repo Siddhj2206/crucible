@@ -40,7 +40,8 @@ pub use qemu::{
 pub use qmp::{QmpClient, QmpRunStatus, ScreenshotInfo, parse_ppm_p6};
 pub use supervisor::{
     ProcessIdentity, RuntimeState, VmLifecycleLock, VmSupervisor, cleanup_runtime_files,
-    cleanup_stale_runtime, is_pid_alive, is_vm_running, stop_running_vm,
+    cleanup_stale_runtime, configure_detached_session, is_pid_alive, is_vm_running,
+    redirect_stdio_to_devnull, stop_running_vm,
 };
 
 /// Default XDG application identifier used for `~/.local/share/crucible` and

@@ -563,6 +563,54 @@ pub fn spawn_with_pdeathsig(program: &Path, args: &[String], stderr: Stdio) -> R
     })
 }
 
+/// Configure `cmd` to start in a new POSIX session (`setsid`) so a detached
+/// supervisor process survives parent shell exit and terminal signals.
+pub fn configure_detached_session(cmd: &mut Command) {
+    #[allow(
+        unsafe_code,
+        reason = "pre_exec requires unsafe to call setsid() in the forked child before exec"
+    )]
+    // SAFETY: `setsid()` is async-signal-safe and touches no pointers or heap allocations.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Redirect `stdin`, `stdout`, and `stderr` of the current process to `/dev/null`.
+///
+/// Called by a detached supervisor immediately after reporting readiness so it
+/// releases any parent pipes and never fails with `EPIPE`.
+pub fn redirect_stdio_to_devnull() -> Result<()> {
+    let devnull = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .map_err(|e| Error::io(PathBuf::from("/dev/null"), e))?;
+    let null_fd = devnull.as_raw_fd();
+
+    for target_fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        #[allow(
+            unsafe_code,
+            reason = "dup2 redirects standard file descriptors of a detached supervisor to /dev/null"
+        )]
+        // SAFETY: `null_fd` is a valid open file descriptor for `/dev/null` and
+        // `target_fd` is one of the three standard POSIX descriptors (0, 1, 2).
+        let rc = unsafe { libc::dup2(null_fd, target_fd) };
+        if rc == -1 {
+            return Err(Error::io(
+                PathBuf::from("/dev/null"),
+                io::Error::last_os_error(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Wait for `path` to appear in its parent directory using Linux `inotify` +
 /// `pidfd_open` + `poll` (no sleeping/polling loops).
 pub fn wait_for_path_or_exit(

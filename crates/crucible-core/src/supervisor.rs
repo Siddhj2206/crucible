@@ -1008,6 +1008,7 @@ mod tests {
 
         let opts = LaunchOptions {
             headless: true,
+            embedded_display: false,
             safe_2d: true,
             effective_disk: None,
             disk_format: None,

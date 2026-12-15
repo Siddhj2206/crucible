@@ -6,7 +6,10 @@ use crucible_core::{CreationMode, GraphicsMode, PortProtocol};
 use triton_design::icon::{Icon, IconStyle};
 use triton_design::shape::{CORNER_SMOOTHING, RADII, SIZE, SPACE};
 use triton_design::typography::TypeStyle;
-use triton_engine::{Edges, Element, NodeKey, ViewContext, box_, col, icon, row, text};
+use triton_engine::{
+    Edges, Element, ImageFit, ImageStyle, NodeKey, Rgba, ViewContext, box_, col, icon, image, row,
+    text,
+};
 use triton_kit::{
     Button, ButtonSize, ButtonTone, Chip, ChipKind, ConfirmDialog, ConsoleView, DialogCard,
     ListFill, ListRow, NavItem, Orientation, PillStatus, ScrollArea, ScrollAreaOptions,
@@ -35,18 +38,31 @@ pub fn serial_console_key() -> NodeKey {
     NodeKey::named("crucible-serial-console")
 }
 
+pub fn viewport_surface_key(vm: &str) -> NodeKey {
+    NodeKey::named("crucible-viewport-surface").child(vm)
+}
+
 /// Build the full Crucible window element tree.
 pub fn build_view(app: &CrucibleApp, ctx: &mut ViewContext<'_>) -> Element<Msg> {
     let theme = &app.theme;
 
-    let sidebar = build_sidebar(app, theme, ctx);
-    let main_pane = build_main_pane(app, theme, ctx);
+    let body = if app.viewport_theater
+        && let Some(vm) = app.current_vm()
+        && (vm.status.state == "running" || vm.status.state == "paused")
+        && !vm.status.headless
+    {
+        build_theater_view(app, vm, theme, ctx)
+    } else {
+        let sidebar = build_sidebar(app, theme, ctx);
+        let main_pane = build_main_pane(app, theme, ctx);
+        row().w_full().h_full().child(sidebar).child(main_pane)
+    };
 
     let mut root = box_()
         .w_full()
         .h_full()
         .bg(theme.scheme.surface)
-        .child(row().w_full().h_full().child(sidebar).child(main_pane));
+        .child(body);
 
     // Floating non-blocking toast (bottom-right).
     if let Some(toast) = &app.toast {
@@ -173,13 +189,34 @@ fn build_sidebar(app: &CrucibleApp, theme: &Theme, ctx: &mut ViewContext<'_>) ->
                 CreationMode::BootDiskImage => Icon::HardDrive,
                 CreationMode::LiveIso => Icon::RocketLaunch,
             };
+            let trailing = if let Some(img_id) = app.viewports.image_id(&vm.config.name) {
+                row()
+                    .items_center()
+                    .gap(SPACE[1])
+                    .child(
+                        image(
+                            img_id,
+                            ImageStyle {
+                                fit: ImageFit::Cover,
+                                ..ImageStyle::default()
+                            },
+                        )
+                        .w(44.0)
+                        .h(26.0)
+                        .rounded(RADII.xs)
+                        .border(1.0, s.outline_variant),
+                    )
+                    .child(tag(status_label, None, status_tone, TagSize::S, theme))
+            } else {
+                tag(status_label, None, status_tone, TagSize::S, theme)
+            };
             items.push(nav_item(
                 theme,
                 NavItem {
                     key: vm_nav_key(&vm.config.name),
                     icon: vm_icon,
                     label: vm.config.name.clone(),
-                    trailing: Some(tag(status_label, None, status_tone, TagSize::S, theme)),
+                    trailing: Some(trailing),
                     selected,
                     on_click: Some((move || Msg::SelectVm(name.clone())).into()),
                     ..NavItem::default()
@@ -388,15 +425,328 @@ fn build_vm_detail_column(
         theme,
     );
 
-    col()
+    let mut column = col()
         .w_full()
         .max_w(DETAIL_MAX_WIDTH)
         .gap(SPACE[5])
-        .child(col().w_full().gap(SPACE[2]).child(header).child(toolbar))
+        .child(col().w_full().gap(SPACE[2]).child(header).child(toolbar));
+
+    // Embedded zero-copy live VM viewport (#12) when running non-headless.
+    if is_running && !vm.status.headless {
+        column = column.child(build_embedded_viewport_card(app, vm, theme, ctx, false));
+    }
+
+    column
         .child(hardware_section)
         .child(folders_section)
         .child(network_section)
         .child(danger_section)
+}
+
+/// Full-window unified Theater mode for an active VM viewport.
+fn build_theater_view(
+    app: &CrucibleApp,
+    vm: &VmSnapshot,
+    theme: &Theme,
+    ctx: &mut ViewContext<'_>,
+) -> Element<Msg> {
+    let s = &theme.scheme;
+    let vm_name = vm.config.name.clone();
+    let is_paused = vm.status.state == "paused";
+    let pause_vm = vm_name.clone();
+
+    let bar = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .px(SPACE[3])
+        .py(SPACE[1])
+        .bg(s.surface_container_low)
+        .child(
+            row()
+                .items_center()
+                .gap(SPACE[2])
+                .child(icon(
+                    Icon::Monitor,
+                    IconStyle::Filled,
+                    SIZE.icon_s,
+                    s.primary,
+                ))
+                .child(text(&vm.config.name, TypeStyle::TITLE_M, s.on_surface))
+                .child(build_viewport_status_pills(app, &vm.config.name, theme)),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(SPACE[1])
+                .child(build_viewport_grab_button(app, &vm.config.name, theme, ctx))
+                .child(button(
+                    theme,
+                    ctx.widgets(),
+                    Button::new(
+                        NodeKey::named("theater-pause"),
+                        if is_paused { "Resume" } else { "Pause" },
+                    )
+                    .lead_icon(if is_paused {
+                        Icon::PlayArrow
+                    } else {
+                        Icon::Pause
+                    })
+                    .tone(ButtonTone::Tonal)
+                    .size(ButtonSize::S)
+                    .on_click(move || Msg::TogglePauseVm(pause_vm.clone())),
+                ))
+                .child(button(
+                    theme,
+                    ctx.widgets(),
+                    Button::new(NodeKey::named("theater-console"), "Console")
+                        .lead_icon(Icon::Terminal)
+                        .tone(if app.serial_open {
+                            ButtonTone::Tonal
+                        } else {
+                            ButtonTone::Outlined
+                        })
+                        .size(ButtonSize::S)
+                        .on_click(|| Msg::ToggleSerialDrawer),
+                ))
+                .child(button(
+                    theme,
+                    ctx.widgets(),
+                    Button::new(NodeKey::named("theater-exit"), "Exit Expand")
+                        .lead_icon(Icon::Close)
+                        .tone(ButtonTone::Outlined)
+                        .size(ButtonSize::S)
+                        .on_click(|| Msg::ToggleViewportTheater),
+                )),
+        );
+
+    let mut root = col()
+        .w_full()
+        .h_full()
+        .child(bar)
+        .child(divider(Orientation::Horizontal, theme))
+        .child(
+            col()
+                .flex_1()
+                .w_full()
+                .min_h(0.0)
+                .p(Edges::all(SPACE[2]))
+                .child(build_viewport_surface(app, vm, theme, true)),
+        );
+
+    if app.serial_open {
+        root = root
+            .child(divider(Orientation::Horizontal, theme))
+            .child(build_serial_drawer(app, vm, theme, ctx));
+    }
+
+    root
+}
+
+/// Embedded live viewport card shown at the top of the VM detail view.
+fn build_embedded_viewport_card(
+    app: &CrucibleApp,
+    vm: &VmSnapshot,
+    theme: &Theme,
+    ctx: &mut ViewContext<'_>,
+    theater: bool,
+) -> Element<Msg> {
+    let s = &theme.scheme;
+    let grabbed = app.viewports.grabbed_vm.as_deref() == Some(vm.config.name.as_str());
+
+    let hint = if grabbed {
+        if app.viewports.pointer_locked {
+            "Pointer locked • Right Ctrl + Alt to release"
+        } else {
+            "Input captured • Right Ctrl + Alt to release"
+        }
+    } else {
+        "Click display to capture keyboard & mouse"
+    };
+
+    let header = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(SPACE[2])
+        .child(
+            row()
+                .items_center()
+                .gap(SPACE[1])
+                .child(build_viewport_status_pills(app, &vm.config.name, theme))
+                .child(text(hint, TypeStyle::LABEL_S, s.on_surface_variant)),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(SPACE[1])
+                .child(build_viewport_grab_button(app, &vm.config.name, theme, ctx))
+                .child(button(
+                    theme,
+                    ctx.widgets(),
+                    Button::new(NodeKey::named("viewport-expand"), "Expand")
+                        .lead_icon(Icon::Monitor)
+                        .tone(ButtonTone::Tonal)
+                        .size(ButtonSize::S)
+                        .on_click(|| Msg::ToggleViewportTheater),
+                )),
+        );
+
+    col()
+        .w_full()
+        .gap(SPACE[1])
+        .p(Edges::all(SPACE[2]))
+        .bg(s.surface_container)
+        .rounded(RADII.lg)
+        .smoothing(CORNER_SMOOTHING)
+        .border(
+            1.0,
+            if grabbed {
+                s.primary
+            } else {
+                s.outline_variant
+            },
+        )
+        .child(header)
+        .child(build_viewport_surface(app, vm, theme, theater))
+}
+
+fn build_viewport_status_pills(app: &CrucibleApp, vm_name: &str, theme: &Theme) -> Element<Msg> {
+    let mut pills = row().items_center().gap(SPACE[1]);
+    if app.viewports.is_connected(vm_name) {
+        let (label, tone) = if app.viewports.is_dmabuf(vm_name) {
+            ("DMA-BUF Zero-Copy", PillStatus::Primary)
+        } else {
+            ("2D Framebuffer", PillStatus::Neutral)
+        };
+        pills = pills.child(tag(label, None, tone, TagSize::S, theme));
+    } else {
+        pills = pills.child(tag(
+            "Connecting display…",
+            None,
+            PillStatus::Attention,
+            TagSize::S,
+            theme,
+        ));
+    }
+    if let Some((w, h)) = app.viewports.resolution(vm_name) {
+        let res = format!("{w}×{h}");
+        pills = pills.child(tag(&res, None, PillStatus::Neutral, TagSize::S, theme));
+    }
+    pills
+}
+
+fn build_viewport_grab_button(
+    app: &CrucibleApp,
+    vm_name: &str,
+    theme: &Theme,
+    ctx: &mut ViewContext<'_>,
+) -> Element<Msg> {
+    let grabbed = app.viewports.grabbed_vm.as_deref() == Some(vm_name);
+    let locked = grabbed && app.viewports.pointer_locked;
+    if locked {
+        button(
+            theme,
+            ctx.widgets(),
+            Button::new(NodeKey::named("viewport-release"), "Release")
+                .tone(ButtonTone::Tonal)
+                .size(ButtonSize::S)
+                .on_click(|| Msg::ReleaseViewportGrab),
+        )
+    } else {
+        let name = vm_name.to_owned();
+        button(
+            theme,
+            ctx.widgets(),
+            Button::new(NodeKey::named("viewport-lock-pointer"), "Lock Pointer")
+                .tone(ButtonTone::Outlined)
+                .size(ButtonSize::S)
+                .on_click(move || Msg::GrabViewport {
+                    vm: name.clone(),
+                    lock_pointer: true,
+                }),
+        )
+    }
+}
+
+/// Interactive zero-copy GPU texture surface rendering the live VM display.
+fn build_viewport_surface(
+    app: &CrucibleApp,
+    vm: &VmSnapshot,
+    theme: &Theme,
+    fill_height: bool,
+) -> Element<Msg> {
+    let s = &theme.scheme;
+    let vm_name = vm.config.name.clone();
+    let vm_drag = vm_name.clone();
+    let vm_right = vm_name.clone();
+    let vm_mid = vm_name.clone();
+    let grabbed = app.viewports.grabbed_vm.as_deref() == Some(vm.config.name.as_str());
+
+    let mut frame = box_()
+        .id(viewport_surface_key(&vm.config.name))
+        .semantic_role("region")
+        .semantic_label(format!("Live display for {}", vm.config.name))
+        .w_full()
+        .bg(Rgba::from_rgb(0.04, 0.05, 0.06))
+        .rounded(RADII.md)
+        .smoothing(CORNER_SMOOTHING)
+        .border(
+            if grabbed { 2.0 } else { 1.0 },
+            if grabbed {
+                s.primary
+            } else {
+                s.outline_variant
+            },
+        )
+        .on_drag_gesture(move |event| {
+            Some(Msg::ViewportDrag {
+                vm: vm_drag.clone(),
+                event,
+            })
+        })
+        .on_secondary_click(move || Msg::ViewportSecondaryClick {
+            vm: vm_right.clone(),
+        })
+        .on_middle_click(move || Msg::ViewportMiddleClick { vm: vm_mid.clone() });
+
+    frame = if fill_height {
+        frame.flex_1().min_h(0.0)
+    } else {
+        frame.h(380.0)
+    };
+
+    if let Some(img_id) = app.viewports.image_id(&vm.config.name) {
+        frame.child(
+            image(
+                img_id,
+                ImageStyle {
+                    fit: ImageFit::Contain,
+                    ..ImageStyle::default()
+                },
+            )
+            .w_full()
+            .h_full()
+            .rounded(RADII.md),
+        )
+    } else {
+        frame.items_center().justify_center().child(
+            col()
+                .items_center()
+                .gap(SPACE[1])
+                .child(icon(
+                    Icon::Monitor,
+                    IconStyle::Outlined,
+                    SIZE.icon_l,
+                    s.on_surface_variant,
+                ))
+                .child(text(
+                    "Waiting for guest framebuffer…",
+                    TypeStyle::BODY_S,
+                    s.on_surface_variant,
+                )),
+        )
+    }
 }
 
 fn build_lifecycle_toolbar(

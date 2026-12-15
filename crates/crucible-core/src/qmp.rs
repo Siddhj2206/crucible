@@ -3,6 +3,7 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -162,6 +163,62 @@ impl QmpClient {
         Ok(())
     }
 
+    /// Attach a peer-to-peer D-Bus display client (`-display dbus,p2p=on`) by
+    /// creating a Unix socketpair, passing one end to QEMU via `getfd`
+    /// (`SCM_RIGHTS`), and registering it with `add_client(protocol="@dbus-display")`.
+    ///
+    /// Returns the local `UnixStream` ready for `zbus` p2p D-Bus communication.
+    pub fn add_dbus_display_client(&mut self) -> Result<UnixStream> {
+        let (local, remote) = UnixStream::pair().map_err(|e| Error::Protocol {
+            protocol: "qmp",
+            message: format!("socketpair failed: {e}"),
+        })?;
+        let fd_id = NEXT_BLOCKDEV_ID.fetch_add(1, Ordering::Relaxed);
+        let fdname = format!("dbus-display-{fd_id}");
+        let req = json!({
+            "execute": "getfd",
+            "arguments": { "fdname": fdname },
+        });
+        let mut payload = serde_json::to_string(&req).map_err(|e| Error::Protocol {
+            protocol: "qmp",
+            message: e.to_string(),
+        })?;
+        payload.push('\n');
+
+        send_bytes_with_fd(&self.writer, payload.as_bytes(), remote.as_raw_fd())?;
+        drop(remote);
+
+        // Read the `getfd` response (skipping any interleaved async events).
+        loop {
+            let msg = self.read_json_line()?;
+            if msg.get("event").is_some() {
+                continue;
+            }
+            if let Some(err) = msg.get("error") {
+                return Err(Error::Protocol {
+                    protocol: "qmp",
+                    message: format!("command 'getfd' returned error: {err}"),
+                });
+            }
+            if msg.get("return").is_some() {
+                break;
+            }
+            return Err(Error::Protocol {
+                protocol: "qmp",
+                message: format!("unexpected QMP response to 'getfd': {msg}"),
+            });
+        }
+
+        let _ = self.execute(
+            "add_client",
+            Some(json!({
+                "protocol": "@dbus-display",
+                "fdname": fdname,
+            })),
+        )?;
+        Ok(local)
+    }
+
     /// Query the current display framebuffer dimensions `(width, height)` via
     /// a temporary `screendump` into a private RAII temp directory.
     pub fn query_display_size(&mut self) -> Result<(u32, u32)> {
@@ -310,6 +367,72 @@ impl QmpClient {
             message: format!("invalid JSON from QMP: {e}"),
         })
     }
+}
+
+/// Send `bytes` over `stream` with a single `SCM_RIGHTS` file descriptor attached.
+#[allow(
+    unsafe_code,
+    reason = "POSIX sendmsg with SCM_RIGHTS ancillary fd for QMP getfd"
+)]
+fn send_bytes_with_fd(stream: &UnixStream, bytes: &[u8], fd: i32) -> Result<()> {
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr().cast_mut().cast(),
+        iov_len: bytes.len(),
+    };
+    let cmsg_space =
+        // SAFETY: `CMSG_SPACE` is a pure size calculation on Linux/glibc.
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as usize };
+    let mut cmsg_buf = vec![0u8; cmsg_space];
+
+    let mut hdr: libc::msghdr =
+        // SAFETY: zero-initializing POSIX `msghdr` before populating fields is standard.
+        unsafe { std::mem::zeroed() };
+    hdr.msg_iov = &mut iov;
+    hdr.msg_iovlen = 1;
+    hdr.msg_control = cmsg_buf.as_mut_ptr().cast();
+    hdr.msg_controllen = cmsg_buf.len();
+
+    // SAFETY: `cmsg_buf` has `CMSG_SPACE(sizeof(c_int))` bytes and `hdr.msg_control` points to it.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&hdr);
+        if cmsg.is_null() {
+            return Err(Error::Protocol {
+                protocol: "qmp",
+                message: "CMSG_FIRSTHDR returned null".into(),
+            });
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as usize;
+        std::ptr::copy_nonoverlapping(
+            &fd as *const libc::c_int as *const u8,
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<libc::c_int>(),
+        );
+    }
+
+    // SAFETY: `stream`, `hdr`, `iov`, and `cmsg_buf` are valid for the duration of `sendmsg`.
+    let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &hdr, 0) };
+    if sent < 0 {
+        return Err(Error::Protocol {
+            protocol: "qmp",
+            message: format!(
+                "sendmsg(SCM_RIGHTS) failed: {}",
+                std::io::Error::last_os_error()
+            ),
+        });
+    }
+    let sent = sent as usize;
+    if sent < bytes.len() {
+        let mut writer = stream;
+        writer
+            .write_all(&bytes[sent..])
+            .map_err(|e| Error::Protocol {
+                protocol: "qmp",
+                message: format!("write remainder after sendmsg failed: {e}"),
+            })?;
+    }
+    Ok(())
 }
 
 /// Parse a binary P6 PPM image (as produced by QEMU `screendump`) into

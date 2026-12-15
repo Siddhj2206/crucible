@@ -39,6 +39,10 @@ impl DiskFormat {
 pub struct LaunchOptions {
     /// Run without a GUI window (`-display none`, `virtio-vga`, no PipeWire audio).
     pub headless: bool,
+    /// Use QEMU's peer-to-peer D-Bus display backend (`-display dbus,p2p=on`) so
+    /// Crucible's GUI can embed the VM framebuffer directly via zero-copy DMA-BUF
+    /// instead of spawning a separate GTK/SDL window.
+    pub embedded_display: bool,
     /// Force safe 2D graphics (`virtio-vga`), overriding `vm.toml`.
     pub safe_2d: bool,
     /// Effective primary disk path (e.g. persistent `disk.qcow2` or `overlay.qcow2`).
@@ -152,16 +156,24 @@ pub fn build_qemu_command(
     if options.headless {
         args.extend(["-display".into(), "none".into()]);
     } else {
-        let display = caps.graphics.preferred_window_display().unwrap_or("gtk");
         let gl_flag = if graphics_backend == GraphicsBackend::Safe2d {
             "off"
         } else {
             "on"
         };
-        args.extend(["-display".into(), format!("{display},gl={gl_flag}")]);
-        // Modern virtio input devices (replacing legacy PS/2).
+        if options.embedded_display && caps.graphics.supports_dbus_display() {
+            args.extend(["-display".into(), format!("dbus,p2p=on,gl={gl_flag}")]);
+        } else {
+            let display = caps.graphics.preferred_window_display().unwrap_or("gtk");
+            args.extend(["-display".into(), format!("{display},gl={gl_flag}")]);
+        }
+        // Modern virtio input devices (replacing legacy PS/2):
+        // - keyboard for raw scancodes
+        // - tablet for seamless absolute cursor positioning
+        // - mouse for locked relative motion (`zwp_relative_pointer_v1`)
         args.extend(["-device".into(), "virtio-keyboard-pci".into()]);
         args.extend(["-device".into(), "virtio-tablet-pci".into()]);
+        args.extend(["-device".into(), "virtio-mouse-pci".into()]);
     }
 
     // Primary virtio-blk storage (aio=io_uring, cache.direct=on).
@@ -420,7 +432,7 @@ mod tests {
         // Headless forces Safe2d (`virtio-vga`) alongside `-display none` and skips audio
         let headless_opts = LaunchOptions {
             headless: true,
-            ..opts
+            ..opts.clone()
         };
         let spec = build_qemu_command(&cfg, &fake_caps(true, true), &rt, &headless_opts).unwrap();
         assert_eq!(spec.graphics_backend, GraphicsBackend::Safe2d);
@@ -428,6 +440,20 @@ mod tests {
         assert!(!spec.args.iter().any(|a| a.contains("virtio-vga-gl")));
         assert!(spec.args.contains(&"none".into()));
         assert!(!spec.args.iter().any(|a| a.contains("pipewire")));
+
+        // Embedded D-Bus display uses `-display dbus,p2p=on,gl=on` + virtio-mouse-pci
+        let mut dbus_caps = fake_caps(true, true);
+        dbus_caps.graphics.display_backends.push("dbus".into());
+        let embedded_opts = LaunchOptions {
+            embedded_display: true,
+            ..opts
+        };
+        let spec = build_qemu_command(&cfg, &dbus_caps, &rt, &embedded_opts).unwrap();
+        assert_eq!(spec.graphics_backend, GraphicsBackend::Venus);
+        assert!(spec.args.contains(&"dbus,p2p=on,gl=on".into()));
+        assert!(spec.args.contains(&"virtio-keyboard-pci".into()));
+        assert!(spec.args.contains(&"virtio-tablet-pci".into()));
+        assert!(spec.args.contains(&"virtio-mouse-pci".into()));
     }
 
     #[test]

@@ -145,11 +145,16 @@ impl GraphicsCapabilities {
         }
     }
 
-    /// Pick the preferred graphical display backend (`gtk`, then `sdl`).
+    /// Pick the preferred external window display backend (`gtk`, then `sdl`).
     pub fn preferred_window_display(&self) -> Option<&str> {
         ["gtk", "sdl"]
             .into_iter()
             .find(|&candidate| self.display_backends.iter().any(|b| b == candidate))
+    }
+
+    /// Whether QEMU supports `-display dbus` for embedded zero-copy viewports.
+    pub fn supports_dbus_display(&self) -> bool {
+        self.display_backends.iter().any(|b| b == "dbus")
     }
 }
 

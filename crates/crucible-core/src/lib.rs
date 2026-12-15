@@ -7,6 +7,7 @@
 pub mod config;
 pub mod console;
 pub mod disk;
+pub mod display;
 pub mod error;
 pub mod guest;
 pub mod ops;
@@ -27,6 +28,10 @@ pub use console::{
 pub use disk::{
     BackingFingerprint, attach_iso, create_sparse_qcow2, eject_iso, prepare_ovmf_vars,
     recreate_ephemeral_overlay, verify_ephemeral_overlay,
+};
+pub use display::{
+    DbusDisplaySession, DisplayCommand, DisplayDmaBuf, DisplayDmaBufPlane, DisplayEvent,
+    evdev_button_to_qemu, evdev_to_qnum,
 };
 pub use error::{Error, Result};
 pub use guest::{

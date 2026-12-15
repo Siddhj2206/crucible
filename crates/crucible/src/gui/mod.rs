@@ -3,6 +3,7 @@
 
 pub mod state;
 pub mod view;
+pub mod viewport;
 pub mod watcher;
 
 use crucible_core::{Error, StorageLayout};
@@ -222,6 +223,87 @@ mod tests {
         assert!(json.contains("Booting Mercury Linux"));
         assert!(json.contains("\"role\": \"log\""));
         assert!(json.contains("\"role\": \"switch\""));
+    }
+
+    #[test]
+    fn embedded_viewport_grab_release_and_theater_mode() {
+        use crucible_core::{GraphicsBackend, VmStatus};
+        use std::collections::HashSet;
+        use triton_engine::{ImageId, InputGrab, RawInputEvent};
+
+        let (_tmp, layout) = temp_layout();
+        let mut app = CrucibleApp::new(layout, None, None);
+        let now = Instant::now();
+
+        let cfg = VmConfig::new("mercury-dev", CreationMode::BootDiskImage);
+        let snap = super::watcher::VmSnapshot {
+            config: cfg,
+            status: VmStatus {
+                name: "mercury-dev".into(),
+                state: "running".into(),
+                pid: Some(12345),
+                display_size: Some((1920, 1080)),
+                guest_agent: true,
+                serial_ready: true,
+                ephemeral: true,
+                headless: false,
+                graphics_backend: Some(GraphicsBackend::Venus),
+            },
+            stale_overlay: false,
+            active_shares: HashSet::new(),
+        };
+        let _ = app.on_background_event(GuiEvent::VmsReloaded(vec![snap]), now);
+        app.viewports
+            .set_test_frame("mercury-dev", ImageId(42), (1920, 1080), true);
+
+        let json = render_tree_json(&app);
+        assert!(json.contains("DMA-BUF Zero-Copy"));
+        assert!(json.contains("1920×1080"));
+        assert!(json.contains("Live display for mercury-dev"));
+        assert!(json.contains("Lock Pointer"));
+
+        // Grab with pointer lock -> issues SetInputGrab(Some(...)).
+        let cmds = app.update(
+            Msg::GrabViewport {
+                vm: "mercury-dev".into(),
+                lock_pointer: true,
+            },
+            now,
+        );
+        assert!(cmds.contains(&AppCommand::SetInputGrab(Some((
+            DesktopWindow,
+            InputGrab {
+                lock_pointer: true,
+                inhibit_shortcuts: true,
+            },
+        )))));
+        assert_eq!(app.viewports.grabbed_vm.as_deref(), Some("mercury-dev"));
+        assert!(app.viewports.pointer_locked);
+
+        // Right Ctrl + Left Alt chord releases grab cleanly.
+        let _ = app.on_raw_input(
+            RawInputEvent::KeyPress {
+                raw_code: 97,
+                repeat: false,
+            },
+            now,
+        );
+        let release_cmds = app.on_raw_input(
+            RawInputEvent::KeyPress {
+                raw_code: 56,
+                repeat: false,
+            },
+            now,
+        );
+        assert!(release_cmds.contains(&AppCommand::SetInputGrab(None)));
+        assert!(app.viewports.grabbed_vm.is_none());
+        assert!(!app.viewports.pointer_locked);
+
+        // Toggle Theater mode -> unified full-window viewport with Exit Expand bar.
+        let _ = app.update(Msg::ToggleViewportTheater, now);
+        let theater_json = render_tree_json(&app);
+        assert!(theater_json.contains("Exit Expand"));
+        assert!(theater_json.contains("Live display for mercury-dev"));
     }
 
     #[test]

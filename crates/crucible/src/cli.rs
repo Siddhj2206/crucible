@@ -144,6 +144,9 @@ pub enum Command {
         /// Run without a graphical window (`-display none`, `virtio-vga`).
         #[arg(long)]
         headless: bool,
+        /// Use QEMU's peer-to-peer D-Bus display (`-display dbus,p2p=on`) for Crucible's embedded zero-copy viewport.
+        #[arg(long)]
+        embedded: bool,
         /// Force safe 2D graphics (`virtio-vga`), bypassing 3D acceleration.
         #[arg(long)]
         safe_2d: bool,
@@ -301,17 +304,19 @@ fn run_command(cli: Cli) -> crucible_core::Result<u8> {
             target,
             ephemeral,
             headless,
+            embedded,
             safe_2d,
             detach,
             detached_supervisor,
         } => {
             if detach && !detached_supervisor {
-                cmd_run_detached(&target, ephemeral, headless, safe_2d, as_json)
+                cmd_run_detached(&target, ephemeral, headless, embedded, safe_2d, as_json)
             } else {
                 cmd_run(
                     &target,
                     ephemeral,
                     headless,
+                    embedded,
                     safe_2d,
                     detached_supervisor,
                     as_json,
@@ -535,6 +540,7 @@ fn cmd_run_detached(
     target: &str,
     ephemeral: bool,
     headless: bool,
+    embedded: bool,
     safe_2d: bool,
     as_json: bool,
 ) -> crucible_core::Result<u8> {
@@ -546,6 +552,9 @@ fn cmd_run_detached(
     }
     if headless {
         cmd.arg("--headless");
+    }
+    if embedded {
+        cmd.arg("--embedded");
     }
     if safe_2d {
         cmd.arg("--safe-2d");
@@ -641,6 +650,7 @@ fn cmd_run(
     target: &str,
     ephemeral: bool,
     headless: bool,
+    embedded: bool,
     safe_2d: bool,
     detached_supervisor: bool,
     as_json: bool,
@@ -768,6 +778,7 @@ fn cmd_run(
 
     let launch_opts = LaunchOptions {
         headless,
+        embedded_display: embedded,
         safe_2d,
         effective_disk,
         disk_format: None,

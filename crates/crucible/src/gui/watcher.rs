@@ -72,6 +72,14 @@ pub enum GuiEvent {
     },
     /// Zero-copy DMA-BUF or 2D display event from a running VM's D-Bus display.
     Display { vm: String, event: DisplayEvent },
+    /// A background VM launch (`crucible run --detach`) finished.
+    LaunchCompleted {
+        vm: String,
+        title: String,
+        detail: Option<String>,
+        is_error: bool,
+        refresh_vms: bool,
+    },
     /// A background VM action or clipboard copy finished.
     ActionCompleted {
         title: String,
@@ -556,12 +564,12 @@ pub fn spawn_launch_vm(
         let exe = match std::env::current_exe() {
             Ok(p) => p,
             Err(err) => {
-                return GuiEvent::ActionCompleted {
+                return GuiEvent::LaunchCompleted {
+                    vm: label.clone(),
                     title: format!("Failed to start {label}"),
                     detail: Some(err.to_string()),
                     is_error: true,
                     refresh_vms: false,
-                    select_vm: None,
                 };
             }
         };
@@ -579,7 +587,8 @@ pub fn spawn_launch_vm(
             cmd.arg("--safe-2d");
         }
         match cmd.output() {
-            Ok(out) if out.status.success() => GuiEvent::ActionCompleted {
+            Ok(out) if out.status.success() => GuiEvent::LaunchCompleted {
+                vm: label.clone(),
                 title: if safe_2d {
                     format!("Started {label} (Safe 2D)")
                 } else {
@@ -588,24 +597,23 @@ pub fn spawn_launch_vm(
                 detail: None,
                 is_error: false,
                 refresh_vms: true,
-                select_vm: None,
             },
             Ok(out) => {
                 let detail = extract_cli_error(&out.stdout, &out.stderr);
-                GuiEvent::ActionCompleted {
+                GuiEvent::LaunchCompleted {
+                    vm: label.clone(),
                     title: format!("Failed to start {label}"),
                     detail: Some(detail),
                     is_error: true,
                     refresh_vms: true,
-                    select_vm: None,
                 }
             }
-            Err(err) => GuiEvent::ActionCompleted {
+            Err(err) => GuiEvent::LaunchCompleted {
+                vm: label.clone(),
                 title: format!("Failed to start {label}"),
                 detail: Some(err.to_string()),
                 is_error: true,
                 refresh_vms: false,
-                select_vm: None,
             },
         }
     });

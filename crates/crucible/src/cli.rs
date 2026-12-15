@@ -11,7 +11,7 @@ use crucible_core::{
     CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, Error, GraphicsMode, HostCapabilities,
     LaunchOptions, PortForward, PortProtocol, QmpClient, RuntimePaths, RuntimeState, SharedFolder,
     StorageLayout, VmConfig, VmLifecycleLock, VmPaths, VmStatus, VmSupervisor,
-    cleanup_runtime_files, cleanup_stale_runtime, configure_detached_session, create_sparse_qcow2,
+    cleanup_runtime_files, cleanup_stale_runtime, configure_detached_session, create_vm, delete_vm,
     exec_in_guest, follow_serial, follow_serial_chunks, is_vm_running, prepare_ovmf_vars,
     query_vm_status, read_serial_log, recreate_ephemeral_overlay, redirect_stdio_to_devnull,
     stop_running_vm, verify_ephemeral_overlay,
@@ -261,11 +261,7 @@ pub fn dispatch(cli: Cli) -> ExitCode {
 fn run_command(cli: Cli) -> crucible_core::Result<u8> {
     let as_json = cli.json;
     let Some(command) = cli.command else {
-        tracing::info!(app = crucible_core::APP_ID, "GUI not implemented yet");
-        println!(
-            "crucible {} (triton-engine/triton-kit wired; GUI coming in Phase 2)",
-            env!("CARGO_PKG_VERSION")
-        );
+        crate::gui::run_gui()?;
         return Ok(exit_code::OK);
     };
 
@@ -473,10 +469,6 @@ struct CreateArgs {
 
 fn cmd_create(args: CreateArgs, as_json: bool) -> crucible_core::Result<u8> {
     let layout = StorageLayout::from_env()?;
-    let vm_paths = layout.vm_paths(&args.name)?;
-    if vm_paths.config_file().exists() {
-        return Err(Error::VmAlreadyExists(args.name));
-    }
 
     if args.live && args.disk.is_some() {
         return Err(Error::Validation(
@@ -492,12 +484,15 @@ fn cmd_create(args: CreateArgs, as_json: bool) -> crucible_core::Result<u8> {
         CreationMode::InstallFromIso
     };
 
-    let mut cfg = VmConfig::new(args.name.clone(), mode);
+    let mut cfg = VmConfig::new(args.name, mode);
     cfg.vcpus = args.vcpus;
     cfg.memory_mib = args.memory_mib;
     cfg.graphics = args.graphics;
     cfg.network.online = !args.offline;
     cfg.iso = args.iso.map(resolve_user_path).transpose()?;
+    if mode == CreationMode::BootDiskImage {
+        cfg.disk = args.disk.map(resolve_user_path).transpose()?;
+    }
 
     for spec in &args.ports {
         cfg.network.port_forwards.push(parse_port_forward(spec)?);
@@ -508,31 +503,7 @@ fn cmd_create(args: CreateArgs, as_json: bool) -> crucible_core::Result<u8> {
         cfg.shared_folders.push(folder);
     }
 
-    match mode {
-        CreationMode::InstallFromIso => {
-            let disk_path = vm_paths.disk_file();
-            cfg.disk = Some(disk_path.clone());
-            cfg.validate_for_creation()?;
-            let caps = HostCapabilities::probe();
-            let qemu_img = caps
-                .qemu_img
-                .as_ref()
-                .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
-            layout.ensure_vm_dir(&args.name)?;
-            create_sparse_qcow2(&qemu_img.path, &disk_path, args.size_gib)?;
-        }
-        CreationMode::BootDiskImage => {
-            cfg.disk = args.disk.map(resolve_user_path).transpose()?;
-            cfg.validate_for_creation()?;
-            layout.ensure_vm_dir(&args.name)?;
-        }
-        CreationMode::LiveIso => {
-            cfg.validate_for_creation()?;
-            layout.ensure_vm_dir(&args.name)?;
-        }
-    }
-
-    cfg.save(&vm_paths.config_file())?;
+    let (cfg, vm_paths) = create_vm(&layout, cfg, args.size_gib)?;
 
     if as_json {
         print_json(&cfg)?;
@@ -549,32 +520,8 @@ fn cmd_create(args: CreateArgs, as_json: bool) -> crucible_core::Result<u8> {
 
 fn cmd_rm(vm: &str, force: bool, as_json: bool) -> crucible_core::Result<u8> {
     let layout = StorageLayout::from_env()?;
-    let (vm_paths, rt_paths) = lookup_existing_vm(&layout, vm)?;
-
-    if is_vm_running(&rt_paths) {
-        if !force {
-            return Err(Error::VmState {
-                name: vm.to_owned(),
-                message: "VM is running; pass --force to stop and remove it".into(),
-            });
-        }
-        stop_running_vm(&rt_paths, true)?;
-    }
-
-    // Acquire lifecycle lock when state dir exists so removal cannot race with a launch.
-    let _lock = if rt_paths.dir().exists() {
-        Some(VmLifecycleLock::try_acquire(vm, &rt_paths)?)
-    } else {
-        None
-    };
-
-    if vm_paths.dir().exists() {
-        fs::remove_dir_all(vm_paths.dir()).map_err(|e| Error::io(vm_paths.dir(), e))?;
-    }
-    drop(_lock);
-    if rt_paths.dir().exists() {
-        fs::remove_dir_all(rt_paths.dir()).map_err(|e| Error::io(rt_paths.dir(), e))?;
-    }
+    let _ = lookup_existing_vm(&layout, vm)?;
+    delete_vm(&layout, vm, force)?;
 
     if as_json {
         print_json(&serde_json::json!({ "removed": vm }))?;

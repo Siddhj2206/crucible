@@ -9,6 +9,7 @@ pub mod console;
 pub mod disk;
 pub mod error;
 pub mod guest;
+pub mod ops;
 pub mod paths;
 pub mod probe;
 pub mod qemu;
@@ -19,7 +20,10 @@ pub use config::{
     CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, GraphicsMode, MIN_MEMORY_MIB, NetworkConfig,
     PortForward, PortProtocol, SharedFolder, VmConfig,
 };
-pub use console::{follow_serial, follow_serial_chunks, is_serial_ready, read_serial_log};
+pub use console::{
+    BoundedLineBuffer, DEFAULT_MAX_LINE_BYTES, follow_serial, follow_serial_chunks,
+    is_serial_ready, read_serial_log,
+};
 pub use disk::{
     BackingFingerprint, attach_iso, create_sparse_qcow2, eject_iso, prepare_ovmf_vars,
     recreate_ephemeral_overlay, verify_ephemeral_overlay,
@@ -29,6 +33,7 @@ pub use guest::{
     GuestExecOutput, GuestExecStatus, QgaClient, VmStatus, build_ssh_remote_command, exec_in_guest,
     exec_via_ssh, query_vm_status, validate_ssh_user,
 };
+pub use ops::{create_vm, delete_vm, mount_shared_folder, set_vm_iso};
 pub use paths::{MAX_VM_NAME_LEN, RuntimePaths, StorageLayout, VmPaths, validate_vm_name};
 pub use probe::{
     BinaryInfo, GraphicsBackend, GraphicsCapabilities, HostCapabilities, KvmStatus, OvmfFirmware,

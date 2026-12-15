@@ -1,4 +1,5 @@
 mod cli;
+mod gui;
 
 use std::env;
 use std::io;

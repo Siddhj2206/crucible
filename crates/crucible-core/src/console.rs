@@ -12,6 +12,67 @@ use crate::paths::RuntimePaths;
 /// long-running VMs never exhaust memory.
 const MAX_TAIL_WINDOW_BYTES: u64 = 256 * 1024;
 
+/// Default maximum buffered bytes for a single newline-free serial line before
+/// emitting a bounded partial line.
+pub const DEFAULT_MAX_LINE_BYTES: usize = 4096;
+
+/// Bounded line-splitter for streaming serial output without unbounded memory
+/// growth when a guest emits continuous newline-free bytes.
+#[derive(Debug, Clone)]
+pub struct BoundedLineBuffer {
+    pending: String,
+    max_bytes: usize,
+}
+
+impl Default for BoundedLineBuffer {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_LINE_BYTES)
+    }
+}
+
+impl BoundedLineBuffer {
+    /// Create a bounded line buffer capping pending partial lines at `max_bytes`.
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            pending: String::new(),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    /// Push a chunk of UTF-8 text and return all complete (or size-bounded) lines.
+    pub fn push(&mut self, chunk: &str) -> Vec<String> {
+        self.pending.push_str(chunk);
+        let mut ready = Vec::new();
+        while let Some(pos) = self.pending.find('\n') {
+            let line = self.pending[..pos].trim_end_matches('\r').to_owned();
+            self.pending.drain(..=pos);
+            ready.push(line);
+        }
+        while self.pending.len() > self.max_bytes {
+            let mut split_at = self.max_bytes;
+            while split_at > 0 && !self.pending.is_char_boundary(split_at) {
+                split_at -= 1;
+            }
+            if split_at == 0 {
+                break;
+            }
+            let part = self.pending[..split_at].to_owned();
+            self.pending.drain(..split_at);
+            ready.push(part);
+        }
+        ready
+    }
+
+    /// Flush any remaining partial line at EOF.
+    pub fn finish(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.pending))
+        }
+    }
+}
+
 /// Return whether the VM's serial console Unix socket exists and is a socket.
 pub fn is_serial_ready(runtime: &RuntimePaths) -> bool {
     fs::metadata(runtime.serial_socket())
@@ -149,5 +210,15 @@ mod tests {
             String::from_utf8(captured).unwrap(),
             "booting kernel...\nlogin: "
         );
+    }
+
+    #[test]
+    fn bounded_line_buffer_flushes_newline_free_output() {
+        let mut buf = BoundedLineBuffer::new(1024);
+        let blob = "x".repeat(1024 * 2 + 128);
+        let lines = buf.push(&blob);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(buf.finish().as_deref().map(str::len), Some(128));
+        assert!(buf.finish().is_none());
     }
 }

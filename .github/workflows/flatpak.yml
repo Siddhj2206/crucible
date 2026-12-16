@@ -47,7 +47,6 @@ jobs:
         with:
           bundle: crucible-x86_64.flatpak
           manifest-path: packaging/flatpak/io.github.siddhj2206.crucible.yml
-          repository-name: crucible
           cache-key: flatpak-builder-${{ hashFiles('packaging/flatpak/io.github.siddhj2206.crucible.yml') }}
 
       - name: Compute bundle checksum

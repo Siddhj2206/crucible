@@ -1,0 +1,221 @@
+id: io.github.siddhj2206.crucible
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: crucible
+
+finish-args:
+  - --socket=wayland
+  - --filesystem=xdg-run/pipewire-0
+  - --device=dri
+  - --device=kvm
+  - --share=network
+  - --share=ipc
+  - --filesystem=home
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+
+modules:
+  - name: liburing
+    buildsystem: simple
+    build-commands:
+      - ./configure --prefix=/app --libdir=/app/lib
+      - make -C src -j${FLATPAK_BUILDER_N_JOBS}
+      - make install
+    cleanup:
+      - /include
+      - /lib/pkgconfig
+      - /lib/*.a
+      - /share/man
+    sources:
+      - type: archive
+        url: https://github.com/axboe/liburing/archive/refs/tags/liburing-2.15.tar.gz
+        sha256: 8d052f2622dcb3678cbaee5ff582a87572672a6c0a56533cdda5b65cb636120a
+
+  - name: mbx
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 mbx /app/bin/mbx
+    cleanup:
+      - '*'
+    sources:
+      - type: archive
+        strip-components: 0
+        url: https://github.com/jdx/mr-boxington/releases/download/v2.1.0/mbx-x86_64-unknown-linux-musl.tar.gz
+        sha256: e6aae938e4774173ae49cb37d3f45e5002d2294317b8219ed72698feb20deb9b
+
+  - name: python3-pyyaml
+    buildsystem: simple
+    build-commands:
+      - |
+        SITE_PACKAGES="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib", vars={"base": "/app"}))')"
+        mkdir -p "$SITE_PACKAGES"
+        cp -r lib/yaml "$SITE_PACKAGES/"
+    cleanup:
+      - '*'
+    sources:
+      - type: archive
+        url: https://files.pythonhosted.org/packages/e8/84/61687654a726c5a28b92f74c70745ee9bf769167e0222135399fe183abbe/pyyaml-6.0.5.tar.gz
+        sha256: 0a4ff1cc504d5eb9d6b29df2b701379809d9a98a6d30c09a0ae135feb9b3b5f4
+
+  - name: libdrm
+    buildsystem: meson
+    config-opts:
+      - -Damdgpu=enabled
+      - -Dintel=disabled
+      - -Dradeon=disabled
+      - -Dnouveau=disabled
+      - -Dvmwgfx=disabled
+      - -Dvalgrind=disabled
+      - -Dtests=false
+      - -Dman-pages=disabled
+    cleanup:
+      - /include
+      - /lib/pkgconfig
+    sources:
+      - type: archive
+        url: https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz
+        sha256: ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95
+
+  - name: virglrenderer
+    buildsystem: meson
+    config-opts:
+      - -Dvenus=true
+      - -Ddrm-renderers=amdgpu-experimental,i915-experimental
+      - -Dvideo=true
+      - -Dtests=false
+      - -Dvalgrind=false
+    cleanup:
+      - /include
+      - /lib/pkgconfig
+    sources:
+      - type: archive
+        url: https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/1.3.0/virglrenderer-1.3.0.tar.bz2
+        sha256: 088040d130eaa0458a978fe7867fbfb1fcf1fdff52bf3b27a00658828bc4189f
+
+  - name: libcap-ng
+    buildsystem: simple
+    build-commands:
+      - touch NEWS
+      - autoreconf -fi
+      - ./configure --prefix=/app --libdir=/app/lib --without-python --without-python3
+      - make -j${FLATPAK_BUILDER_N_JOBS}
+      - make install
+    cleanup:
+      - /bin
+      - /include
+      - /lib/pkgconfig
+      - /lib/*.la
+      - /lib/*.a
+      - /share/aclocal
+      - /share/man
+    sources:
+      - type: archive
+        url: https://github.com/stevegrubb/libcap-ng/archive/refs/tags/v0.8.5.tar.gz
+        sha256: e4be07fdd234f10b866433f224d183626003c65634ed0552b02e654a380244c2
+
+  - name: passt
+    buildsystem: simple
+    build-commands:
+      - make -j${FLATPAK_BUILDER_N_JOBS} passt passt.avx2
+      - install -Dm755 passt /app/bin/passt
+      - install -Dm755 passt.avx2 /app/bin/passt.avx2
+    sources:
+      - type: archive
+        url: https://passt.top/passt/snapshot/passt-2026_12_04.a39d958.tar.xz
+        sha256: 664e4c8dc7fddf7acc250685eeb39ab0fc4c9d4e3ea2ab135ec226f5d0864a50
+      - type: patch
+        path: passt-flatpak-sandbox.patch
+
+  - name: qemu
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --filesystem=~/.cache/mbx:create
+    build-commands:
+      - |
+        ./configure \
+          --prefix=/app \
+          --target-list=x86_64-softmmu \
+          --enable-kvm \
+          --enable-opengl \
+          --enable-virglrenderer \
+          --enable-dbus-display \
+          --enable-pipewire \
+          --enable-linux-io-uring \
+          --enable-vhost-user \
+          --enable-tools \
+          --disable-gtk \
+          --disable-sdl \
+          --disable-vnc \
+          --disable-spice \
+          --disable-curses \
+          --disable-docs \
+          --disable-user \
+          --disable-linux-user \
+          --disable-bsd-user \
+          --disable-guest-agent \
+          --disable-fdt \
+          --disable-download \
+          --disable-werror
+      - MBX_CACHE_DIR="$HOME/.cache/mbx" mbx exec --project-root /run/build/qemu ninja -C build -j${FLATPAK_BUILDER_N_JOBS}
+      - ninja -C build install
+    cleanup:
+      - /include
+      - /share/applications
+      - /share/icons
+      - /share/doc
+      - /share/man
+      - /bin/qemu-edid
+      - /bin/qemu-io
+      - /bin/qemu-nbd
+      - /bin/qemu-pr-helper
+      - /bin/qemu-storage-daemon
+      - /bin/qemu-vmsr-helper
+    sources:
+      - type: archive
+        url: https://download.qemu.org/qemu-11.1.4.tar.xz
+        sha256: 2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
+
+  - name: virtiofsd
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --share=network
+        - --filesystem=~/.cache/mbx:create
+        - --filesystem=~/.cache/crucible-cargo:create
+    build-commands:
+      - CARGO_TARGET_DIR=target RUSTFLAGS="-L native=/app/lib" CARGO_HOME="$HOME/.cache/crucible-cargo" MBX_CACHE_DIR="$HOME/.cache/mbx" mbx build --release --locked
+      - install -Dm755 target/release/virtiofsd /app/libexec/virtiofsd
+    sources:
+      - type: git
+        url: https://gitlab.com/virtio-fs/virtiofsd.git
+        tag: v1.15.0
+
+  - name: crucible
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --share=network
+        - --filesystem=~/.cache/mbx:create
+        - --filesystem=~/.cache/crucible-cargo:create
+    build-commands:
+      - CARGO_TARGET_DIR=target CARGO_HOME="$HOME/.cache/crucible-cargo" MBX_CACHE_DIR="$HOME/.cache/mbx" mbx build --release --locked --ignore-rust-version -p crucible
+      - install -Dm755 target/release/crucible /app/bin/crucible
+      - install -Dm644 packaging/flatpak/io.github.siddhj2206.crucible.desktop /app/share/applications/io.github.siddhj2206.crucible.desktop
+      - install -Dm644 packaging/flatpak/io.github.siddhj2206.crucible.metainfo.xml /app/share/metainfo/io.github.siddhj2206.crucible.metainfo.xml
+      - install -Dm644 packaging/flatpak/io.github.siddhj2206.crucible.svg /app/share/icons/hicolor/scalable/apps/io.github.siddhj2206.crucible.svg
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - .flatpak-builder
+          - flatpak-build
+          - flatpak-repo
+          - dist-out
+          - dev/lib
+          - .git

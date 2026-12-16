@@ -13,6 +13,7 @@ Crucible sits cleanly between GNOME Boxes and virt-manager: direct QEMU (no libv
 
 ```sh
 mise run setup   # link host libxkbcommon (no -devel packages) + install commit-msg hook
+mise run dev     # build (release) and launch crucible (forward CLI args with `--`)
 mise run check   # fmt, clippy (-D warnings), workspace + doc tests
 ```
 

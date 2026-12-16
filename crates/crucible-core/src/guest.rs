@@ -444,7 +444,7 @@ fn shell_quote(arg: &str) -> String {
 /// QGA, and serial socket.
 pub fn query_vm_status(name: &str, runtime: &RuntimePaths) -> Result<VmStatus> {
     let state_manifest = RuntimeState::load(runtime)?;
-    let alive_state = state_manifest.filter(|s| s.qemu.is_alive());
+    let alive_state = state_manifest.filter(|s| crate::supervisor::is_vm_state_alive(s, runtime));
 
     let Some(rt_state) = alive_state else {
         return Ok(VmStatus {

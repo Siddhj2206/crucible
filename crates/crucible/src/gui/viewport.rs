@@ -29,6 +29,25 @@ enum PendingFrame {
     Rgba(ImageData),
 }
 
+/// Pending hardware cursor texture mutation staged on the GUI thread.
+#[derive(Debug)]
+enum PendingCursor {
+    None,
+    Update(ImageData),
+    Clear,
+}
+
+/// Positioned guest hardware cursor overlay in logical pixels local to the
+/// viewport surface element.
+#[derive(Debug, Clone, Copy)]
+pub struct CursorOverlay {
+    pub image_id: ImageId,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Live display state for one running embedded-display VM.
 pub struct VmViewport {
     session: DbusDisplaySession,
@@ -40,6 +59,12 @@ pub struct VmViewport {
     pub resolution: Option<(u32, u32)>,
     pub image_id: Option<ImageId>,
     pending: PendingFrame,
+    cursor_image_id: Option<ImageId>,
+    cursor_size: (u32, u32),
+    cursor_hot: (i32, i32),
+    cursor_pos: (i32, i32),
+    cursor_visible: bool,
+    pending_cursor: PendingCursor,
     last_sent_resize: Option<(u32, u32)>,
 }
 
@@ -151,6 +176,46 @@ impl ViewportManager {
             .or_else(|| self.static_frames.get(vm).map(|(_, res, _)| *res))
     }
 
+    /// Return the positioned guest hardware cursor overlay (in local logical
+    /// pixels inside the viewport canvas) if the guest has an active, visible
+    /// hardware cursor plane (e.g. GNOME/Mutter on `virtio-gpu`).
+    pub fn cursor_overlay(&self, vm: &str) -> Option<CursorOverlay> {
+        let vp = self.sessions.get(vm)?;
+        if !vp.cursor_visible {
+            return None;
+        }
+        let image_id = vp.cursor_image_id?;
+        let (cw, ch) = vp.cursor_size;
+        if cw == 0 || ch == 0 {
+            return None;
+        }
+        let (gw, gh) = vp.resolution?;
+        if gw == 0 || gh == 0 {
+            return None;
+        }
+        let rect = self.last_viewport_rect?;
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return None;
+        }
+        let dst = match self.scale_mode {
+            DisplayScaleMode::Fit => triton_engine::image::compute_contain_dst(
+                gw as f32,
+                gh as f32,
+                [0.0, 0.0, rect.w, rect.h],
+            ),
+            DisplayScaleMode::Fill => [0.0, 0.0, rect.w, rect.h],
+        };
+        let sx = dst[2] / (gw as f32);
+        let sy = dst[3] / (gh as f32);
+        Some(CursorOverlay {
+            image_id,
+            left: dst[0] + ((vp.cursor_pos.0 - vp.cursor_hot.0) as f32) * sx,
+            top: dst[1] + ((vp.cursor_pos.1 - vp.cursor_hot.1) as f32) * sy,
+            width: (cw as f32) * sx,
+            height: (ch as f32) * sy,
+        })
+    }
+
     /// Inject a synthetic frame for headless screenshot/UI tests.
     #[cfg(test)]
     pub fn set_test_frame(
@@ -205,6 +270,9 @@ impl ViewportManager {
                 if let Some(id) = vp.image_id {
                     self.pending_removals.push(id);
                 }
+                if let Some(cid) = vp.cursor_image_id {
+                    self.pending_removals.push(cid);
+                }
             }
             outcome.dirty = true;
         }
@@ -248,6 +316,12 @@ impl ViewportManager {
                             resolution: None,
                             image_id: None,
                             pending: PendingFrame::None,
+                            cursor_image_id: None,
+                            cursor_size: (0, 0),
+                            cursor_hot: (0, 0),
+                            cursor_pos: (0, 0),
+                            cursor_visible: false,
+                            pending_cursor: PendingCursor::None,
                             last_sent_resize: None,
                         },
                     );
@@ -326,6 +400,35 @@ impl ViewportManager {
                     ViewportSyncOutcome::default()
                 }
             }
+            DisplayEvent::CursorDefine {
+                width,
+                height,
+                hot_x,
+                hot_y,
+                rgba,
+            } => {
+                if width == 0 || height == 0 || rgba.is_empty() {
+                    vp.cursor_size = (0, 0);
+                    vp.cursor_hot = (0, 0);
+                    vp.pending_cursor = PendingCursor::Clear;
+                } else if let Some(img) = ImageData::from_rgba(width, height, rgba) {
+                    vp.cursor_size = (width, height);
+                    vp.cursor_hot = (hot_x, hot_y);
+                    vp.pending_cursor = PendingCursor::Update(img);
+                }
+                ViewportSyncOutcome {
+                    dirty: true,
+                    release_grab: false,
+                }
+            }
+            DisplayEvent::MouseSet { x, y, visible } => {
+                vp.cursor_pos = (x, y);
+                vp.cursor_visible = visible;
+                ViewportSyncOutcome {
+                    dirty: true,
+                    release_grab: false,
+                }
+            }
             DisplayEvent::Disabled => {
                 // Keep the last valid GPU texture and resolution visible across
                 // transient guest modesets / output switches so resolution
@@ -342,10 +445,13 @@ impl ViewportManager {
                     self.release_grab();
                     release_grab = true;
                 }
-                if let Some(removed) = self.sessions.remove(vm)
-                    && let Some(id) = removed.image_id
-                {
-                    self.pending_removals.push(id);
+                if let Some(removed) = self.sessions.remove(vm) {
+                    if let Some(id) = removed.image_id {
+                        self.pending_removals.push(id);
+                    }
+                    if let Some(cid) = removed.cursor_image_id {
+                        self.pending_removals.push(cid);
+                    }
                 }
                 ViewportSyncOutcome {
                     dirty: true,
@@ -385,6 +491,22 @@ impl ViewportManager {
                         vp.image_id = Some(images.insert(data));
                     }
                 },
+            }
+            match std::mem::replace(&mut vp.pending_cursor, PendingCursor::None) {
+                PendingCursor::None => {}
+                PendingCursor::Update(data) => match vp.cursor_image_id {
+                    Some(id) => {
+                        images.update(id, data);
+                    }
+                    None => {
+                        vp.cursor_image_id = Some(images.insert(data));
+                    }
+                },
+                PendingCursor::Clear => {
+                    if let Some(id) = vp.cursor_image_id.take() {
+                        images.remove(id);
+                    }
+                }
             }
         }
     }

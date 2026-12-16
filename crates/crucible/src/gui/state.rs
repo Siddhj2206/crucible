@@ -888,7 +888,7 @@ impl DesktopApp for CrucibleApp {
         (
             WindowSpec {
                 title: "Crucible".into(),
-                app_id: "org.projectsolstice.crucible".into(),
+                app_id: "io.github.siddhj2206.crucible".into(),
                 min_size: Some((760, 520)),
             },
             (1160, 760),

@@ -1,0 +1,160 @@
+name: Flatpak & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: flatpak-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+    timeout-minutes: 90
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate AppStream metadata
+        run: appstreamcli validate --no-net packaging/flatpak/io.github.siddhj2206.crucible.metainfo.xml
+
+      - name: Restore mbx and Cargo caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/mbx
+            ~/.cache/crucible-cargo
+          key: flatpak-mbx-${{ hashFiles('packaging/flatpak/io.github.siddhj2206.crucible.yml', 'Cargo.lock') }}
+          restore-keys: |
+            flatpak-mbx-
+
+      - name: Build Flatpak and OSTree repo
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: crucible-x86_64.flatpak
+          manifest-path: packaging/flatpak/io.github.siddhj2206.crucible.yml
+          cache-key: flatpak-builder-${{ hashFiles('packaging/flatpak/io.github.siddhj2206.crucible.yml') }}
+
+      - name: Compute bundle checksum
+        run: sha256sum crucible-x86_64.flatpak > SHA256SUMS.txt
+
+      - name: Upload Flatpak bundle & checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: crucible-flatpak-x86_64
+          path: |
+            crucible-x86_64.flatpak
+            SHA256SUMS.txt
+
+      - name: Sign OSTree repo and export GitHub Pages site
+        if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+        env:
+          FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
+          FLATPAK_GPG_KEY_ID: ${{ secrets.FLATPAK_GPG_KEY_ID }}
+        run: |
+          if [ -n "$FLATPAK_GPG_KEY" ] && [ -n "$FLATPAK_GPG_KEY_ID" ]; then
+            export GNUPGHOME="$(mktemp -d)"
+            chmod 700 "$GNUPGHOME"
+            printf '%s' "$FLATPAK_GPG_KEY" | base64 -d | gpg --batch --import
+            flatpak build-update-repo \
+              --gpg-sign="$FLATPAK_GPG_KEY_ID" \
+              --gpg-homedir="$GNUPGHOME" \
+              --generate-static-deltas \
+              --title="Crucible" \
+              repo
+            rm -rf "$GNUPGHOME"
+          fi
+
+          mkdir -p pages-site
+          cp -a repo pages-site/repo
+          GPG_PUB="$(tr -d '\n' < packaging/flatpak/crucible.gpg.b64)"
+          cat > pages-site/crucible.flatpakrepo <<EOF
+          [Flatpak Repo]
+          Title=Crucible
+          Url=https://siddhj2206.github.io/crucible/repo/
+          Homepage=https://github.com/Siddhj2206/crucible
+          Comment=Fast, lightweight, Wayland-native Linux VM manager
+          DefaultBranch=stable
+          GPGKey=${GPG_PUB}
+          EOF
+          cat > pages-site/index.html <<'EOF'
+          <!doctype html>
+          <meta charset="utf-8">
+          <title>Crucible Flatpak Repository</title>
+          <h1>Crucible Flatpak Repository</h1>
+          <pre>flatpak install --user https://siddhj2206.github.io/crucible/crucible.flatpakrepo</pre>
+          EOF
+
+      - name: Upload GitHub Pages artifact
+        if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages-site
+
+  publish-pages:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy OSTree Flatpak repo to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Flatpak bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: crucible-flatpak-x86_64
+
+      - name: Generate release notes with git-cliff
+        id: changelog
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --latest --strip header
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body: |
+            ${{ steps.changelog.outputs.content }}
+
+            ### Install / Auto-update via Flatpak
+            ```bash
+            flatpak install --user https://siddhj2206.github.io/crucible/crucible.flatpakrepo
+            ```
+            Or install the standalone `.flatpak` bundle attached below.
+          files: |
+            crucible-x86_64.flatpak
+            SHA256SUMS.txt

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.siddhj2206.crucible</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Crucible</name>
+  <summary>Fast, lightweight, Wayland-native Linux VM manager</summary>
+  <description>
+    <p>
+      Crucible is a fast, lightweight Linux virtual machine manager and agent-first CLI
+      built directly on QEMU, KVM, and Wayland with an embedded zero-copy DMA-BUF 3D viewport.
+    </p>
+    <ul>
+      <li>Embedded zero-copy EGL DMA-BUF viewport with Virgl and Vulkan Venus 3D acceleration</li>
+      <li>Three instant VM creation flows: Install ISO, Live ISO, and Boot Disk Image</li>
+      <li>Rootless user-mode networking via passt and shared folders via virtiofsd</li>
+      <li>Agent-first CLI with JSON output, serial console streaming, screenshots, and guest exec</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.siddhj2206.crucible.desktop</launchable>
+  <url type="homepage">https://github.com/Siddhj2206/crucible</url>
+  <url type="bugtracker">https://github.com/Siddhj2206/crucible/issues</url>
+  <developer id="io.github.siddhj2206">
+    <name>Siddhj2206</name>
+  </developer>
+  <categories>
+    <category>System</category>
+    <category>Emulator</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-15">
+      <description>
+        <p>Initial Flatpak release with bundled QEMU, OVMF, virglrenderer, passt, and virtiofsd.</p>
+      </description>
+    </release>
+  </releases>
+</component>

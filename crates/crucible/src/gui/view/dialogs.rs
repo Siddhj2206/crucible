@@ -670,7 +670,10 @@ fn build_prefs_resources(
     // Graphics mode
     let gfx_selected = match vm.config.graphics {
         GraphicsMode::Safe2d => Some(1),
-        GraphicsMode::Auto | GraphicsMode::Venus | GraphicsMode::Virgl => Some(0),
+        GraphicsMode::Auto
+        | GraphicsMode::Venus
+        | GraphicsMode::NativeContext
+        | GraphicsMode::Virgl => Some(0),
     };
     let vm_gfx_auto = vm.config.name.clone();
     let vm_gfx_2d = vm.config.name.clone();

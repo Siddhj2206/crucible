@@ -25,6 +25,10 @@ run = "sh dev/setup.sh"
 description = "Build all crates (debug)"
 run = "cargo build"
 
+[tasks.dev]
+description = "Build (release) and launch crucible (forward CLI args with `--`)"
+run = "cargo run --release -p crucible --"
+
 [tasks.check]
 description = "fmt check, clippy (warnings are errors), tests (incl. example + doc tests)"
 run = [

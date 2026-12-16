@@ -274,6 +274,7 @@ fn build_display_canvas(
             .flex_1()
             .w_full()
             .min_h(0.0)
+            .clip()
             .bg(Scheme::DARK.surface_container_lowest)
             .on_drag_gesture(move |event| {
                 Some(Msg::ViewportDrag {
@@ -294,6 +295,21 @@ fn build_display_canvas(
                 .w_full()
                 .h_full(),
             );
+            if let Some(cur) = app.viewports.cursor_overlay(&vm.config.name) {
+                frame = frame.child(
+                    image(
+                        cur.image_id,
+                        ImageStyle {
+                            fit: ImageFit::Fill,
+                            ..ImageStyle::default()
+                        },
+                    )
+                    .absolute()
+                    .inset_xy(cur.left, cur.top)
+                    .w(cur.width)
+                    .h(cur.height),
+                );
+            }
         } else {
             let dark_screen = Theme::dark();
             frame = frame.items_center().justify_center().child(loading_state(

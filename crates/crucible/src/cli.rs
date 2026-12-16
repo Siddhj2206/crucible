@@ -65,6 +65,7 @@ pub struct Cli {
 pub enum CliGraphicsMode {
     Auto,
     Venus,
+    NativeContext,
     Virgl,
     #[value(name = "2d")]
     Safe2d,
@@ -75,6 +76,7 @@ impl From<CliGraphicsMode> for GraphicsMode {
         match value {
             CliGraphicsMode::Auto => Self::Auto,
             CliGraphicsMode::Venus => Self::Venus,
+            CliGraphicsMode::NativeContext => Self::NativeContext,
             CliGraphicsMode::Virgl => Self::Virgl,
             CliGraphicsMode::Safe2d => Self::Safe2d,
         }

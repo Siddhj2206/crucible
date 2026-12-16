@@ -152,10 +152,14 @@ pub fn build_qemu_command(
     ]);
 
     // Graphics device & display backend.
-    // Note: `drm_native_context=true` is intentionally NOT enabled by default
-    // because Flatpak runtimes with mismatched Mesa break Wayland DMA-BUF
-    // `create_immed` negotiation against guest compositors using native context.
+    // `drm_native_context=true` is opt-in (`GraphicsMode::NativeContext`) because
+    // Flatpak apps *inside the guest* (e.g. Zen Browser) ship their own Mesa
+    // runtime, which can fail Wayland `zwp_linux_dmabuf_v1::create_immed`
+    // against a guest compositor (`niri`) using AMD/Intel native context modifiers.
     let vga_device = match graphics_backend {
+        GraphicsBackend::NativeContext => {
+            "virtio-vga-gl,blob=true,venus=true,drm_native_context=true,hostmem=4G"
+        }
         GraphicsBackend::Venus => "virtio-vga-gl,blob=true,venus=true,hostmem=4G",
         GraphicsBackend::Virgl => "virtio-vga-gl",
         GraphicsBackend::Safe2d => "virtio-vga",
@@ -196,7 +200,7 @@ pub fn build_qemu_command(
         args.extend([
             "-drive".into(),
             format!(
-                "id=disk0,if=none,format={},file={},aio=io_uring,cache.direct=on",
+                "id=disk0,if=none,format={},file={},aio=io_uring,cache.direct=on,discard=unmap,detect-zeroes=unmap",
                 fmt.as_qemu_str(),
                 escape_qemu_path(disk_path)
             ),
@@ -251,15 +255,27 @@ pub fn build_qemu_command(
     }
 
     // Networking via passt or offline (with -nodefaults, omitting netdev leaves it offline).
+    // Prefer `vhost-user` when passt supports it so packets bypass QEMU's main loop (BQL).
     if config.network.online {
         let passt_sock = runtime.passt_socket();
-        args.extend([
-            "-netdev".into(),
-            format!(
-                "stream,id=net0,server=off,addr.type=unix,addr.path={}",
-                escape_qemu_path(&passt_sock)
-            ),
-        ]);
+        if caps.passt_vhost_user {
+            args.extend([
+                "-chardev".into(),
+                format!("socket,id=net0-chr,path={}", escape_qemu_path(&passt_sock)),
+            ]);
+            args.extend([
+                "-netdev".into(),
+                "vhost-user,id=net0,chardev=net0-chr".into(),
+            ]);
+        } else {
+            args.extend([
+                "-netdev".into(),
+                format!(
+                    "stream,id=net0,server=off,addr.type=unix,addr.path={}",
+                    escape_qemu_path(&passt_sock)
+                ),
+            ]);
+        }
         args.extend(["-device".into(), "virtio-net-pci,netdev=net0".into()]);
     }
 
@@ -308,13 +324,24 @@ pub fn build_qemu_command(
 }
 
 /// Build arguments for `passt` rootless user-mode networking.
-pub fn build_passt_args(config: &VmConfig, runtime: &RuntimePaths) -> Vec<String> {
-    let mut args = vec![
+///
+/// When `vhost_user` is `true`, passes `--vhost-user` so `passt` maps guest
+/// memory directly and bypasses QEMU's main event loop (BQL).
+pub fn build_passt_args(
+    config: &VmConfig,
+    runtime: &RuntimePaths,
+    vhost_user: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if vhost_user {
+        args.push("--vhost-user".into());
+    }
+    args.extend([
         "--foreground".into(),
         "--quiet".into(),
         "--socket".into(),
         runtime.passt_socket().display().to_string(),
-    ];
+    ]);
 
     for pf in &config.network.port_forwards {
         let flag = match pf.protocol {
@@ -383,6 +410,7 @@ mod tests {
                 path: PathBuf::from("/usr/bin/passt"),
                 version: None,
             }),
+            passt_vhost_user: true,
             ovmf: Some(OvmfFirmware {
                 code: PathBuf::from("/usr/share/edk2/ovmf/OVMF_CODE.fd"),
                 vars_template: PathBuf::from("/usr/share/edk2/ovmf/OVMF_VARS.fd"),
@@ -431,8 +459,32 @@ mod tests {
                 .contains(&"memory-backend-memfd,id=mem,size=4096M,share=on".into())
         );
         assert!(spec.args.iter().any(|a| a.contains("aio=io_uring")));
+        assert!(spec.args.iter().any(|a| a.contains("discard=unmap")));
+        assert!(
+            spec.args
+                .contains(&"vhost-user,id=net0,chardev=net0-chr".into())
+        );
         assert!(spec.args.contains(&"virtio-balloon-pci".into()));
         assert!(spec.args.contains(&"pipewire,id=snd0".into()));
+
+        // Opt-in `GraphicsMode::NativeContext` enables `drm_native_context=true`
+        let mut native_cfg = cfg.clone();
+        native_cfg.graphics = GraphicsMode::NativeContext;
+        let spec = build_qemu_command(&native_cfg, &fake_caps(true, true), &rt, &opts).unwrap();
+        assert_eq!(spec.graphics_backend, GraphicsBackend::NativeContext);
+        assert!(spec.args.contains(
+            &"virtio-vga-gl,blob=true,venus=true,drm_native_context=true,hostmem=4G".into()
+        ));
+
+        // Legacy passt without `--vhost-user` falls back to `-netdev stream`
+        let mut legacy_net_caps = fake_caps(true, true);
+        legacy_net_caps.passt_vhost_user = false;
+        let spec = build_qemu_command(&cfg, &legacy_net_caps, &rt, &opts).unwrap();
+        assert!(
+            spec.args
+                .iter()
+                .any(|a| a.starts_with("stream,id=net0,server=off,addr.type=unix"))
+        );
 
         // Virgl fallback
         let spec = build_qemu_command(&cfg, &fake_caps(false, true), &rt, &opts).unwrap();
@@ -538,9 +590,14 @@ mod tests {
             },
         ];
 
-        let args = build_passt_args(&cfg, &rt);
+        let args = build_passt_args(&cfg, &rt, true);
+        assert!(args.contains(&"--vhost-user".into()));
         assert!(args.contains(&"/state/netvm/passt.sock".into()));
         assert!(args.windows(2).any(|w| w == ["-t", "2222:22"]));
         assert!(args.windows(2).any(|w| w == ["-u", "5353:53"]));
+
+        let legacy_args = build_passt_args(&cfg, &rt, false);
+        assert!(!legacy_args.contains(&"--vhost-user".into()));
+        assert!(legacy_args.contains(&"/state/netvm/passt.sock".into()));
     }
 }

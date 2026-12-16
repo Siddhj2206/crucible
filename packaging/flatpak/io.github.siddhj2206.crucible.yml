@@ -61,10 +61,31 @@ modules:
         url: https://files.pythonhosted.org/packages/e8/84/61687654a726c5a28b92f74c70745ee9bf769167e0222135399fe183abbe/pyyaml-6.0.5.tar.gz
         sha256: 0a4ff1cc504d5eb9d6b29df2b701379809d9a98a6d30c09a0ae135feb9b3b5f4
 
+  - name: libdrm
+    buildsystem: meson
+    config-opts:
+      - -Damdgpu=enabled
+      - -Dintel=disabled
+      - -Dradeon=disabled
+      - -Dnouveau=disabled
+      - -Dvmwgfx=disabled
+      - -Dvalgrind=disabled
+      - -Dtests=false
+      - -Dman-pages=disabled
+    cleanup:
+      - /include
+      - /lib/pkgconfig
+    sources:
+      - type: archive
+        url: https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz
+        sha256: ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95
+
   - name: virglrenderer
     buildsystem: meson
     config-opts:
       - -Dvenus=true
+      - -Ddrm-renderers=amdgpu-experimental,i915-experimental
+      - -Dvideo=true
       - -Dtests=false
       - -Dvalgrind=false
     cleanup:

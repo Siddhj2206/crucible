@@ -282,7 +282,7 @@ impl VmSupervisor {
 
             let sock = runtime.passt_socket();
             let _ = fs::remove_file(&sock);
-            let args = build_passt_args(config, &runtime);
+            let args = build_passt_args(config, &runtime, caps.passt_vhost_user);
             let child = spawn_with_pdeathsig(&passt_bin.path, &args, Stdio::null())?;
             let id = ProcessIdentity::capture(child.id())?;
             guard.helpers.push(child);

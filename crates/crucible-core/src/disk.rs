@@ -2,7 +2,7 @@
 //! and config-level ISO attach/eject helpers.
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
@@ -27,12 +27,13 @@ pub struct BackingFingerprint {
     pub mtime_secs: u64,
     /// Modification time (sub-second nanoseconds).
     pub mtime_nanos: u32,
-    /// Hex-encoded full-file SHA-256 content digest.
+    /// Hex-encoded sampled SHA-256 content digest (full file when <= 768 KiB,
+    /// otherwise head + middle + tail 256 KiB windows + file size).
     pub content_hash: String,
 }
 
 impl BackingFingerprint {
-    /// Compute the full streaming SHA-256 fingerprint of `backing_path` on disk.
+    /// Compute the fast O(1) sampled SHA-256 fingerprint of `backing_path` on disk.
     pub fn compute(backing_path: &Path) -> Result<Self> {
         let canonical =
             fs::canonicalize(backing_path).unwrap_or_else(|_| backing_path.to_path_buf());
@@ -45,7 +46,7 @@ impl BackingFingerprint {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
 
-        let content_hash = hash_file_streaming(&canonical)?;
+        let content_hash = hash_file_sampled(&canonical, size_bytes)?;
         let format = DiskFormat::from_path(&canonical).as_qemu_str().to_owned();
 
         Ok(Self {
@@ -165,6 +166,22 @@ pub fn verify_ephemeral_overlay(
             path: canonical_expected,
         });
     }
+    // Fast metadata pre-check avoids opening/reading the backing file when
+    // size or mtime already diverged.
+    let meta = fs::metadata(&canonical_expected).map_err(|e| Error::io(&canonical_expected, e))?;
+    let modified = meta
+        .modified()
+        .map_err(|e| Error::io(&canonical_expected, e))?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    if meta.len() != saved.size_bytes
+        || modified.as_secs() != saved.mtime_secs
+        || modified.subsec_nanos() != saved.mtime_nanos
+    {
+        return Err(Error::StaleOverlay {
+            path: canonical_expected,
+        });
+    }
     let current = BackingFingerprint::compute(&canonical_expected)?;
     if current != saved {
         return Err(Error::StaleOverlay {
@@ -236,16 +253,46 @@ fn run_qemu_img(qemu_img: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn hash_file_streaming(path: &Path) -> Result<String> {
+/// Size of each head/middle/tail window hashed for large backing images (256 KiB).
+const SAMPLE_WINDOW_BYTES: u64 = 256 * 1024;
+
+/// Compute a fast O(1) SHA-256 content digest for a backing disk image.
+///
+/// Files up to `3 * SAMPLE_WINDOW_BYTES` (768 KiB) are hashed in full. Larger
+/// disk images hash their byte length plus 256 KiB windows at the head, middle,
+/// and tail so multi-gigabyte images fingerprint in <1 ms instead of seconds.
+fn hash_file_sampled(path: &Path, size_bytes: u64) -> Result<String> {
     let mut file = File::open(path).map_err(|e| Error::io(path, e))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 256 * 1024];
-    loop {
-        let n = file.read(&mut buf).map_err(|e| Error::io(path, e))?;
-        if n == 0 {
-            break;
+    let mut buf = vec![0u8; SAMPLE_WINDOW_BYTES as usize];
+
+    if size_bytes <= SAMPLE_WINDOW_BYTES * 3 {
+        loop {
+            let n = file.read(&mut buf).map_err(|e| Error::io(path, e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
         }
-        hasher.update(&buf[..n]);
+    } else {
+        hasher.update(size_bytes.to_le_bytes());
+        let mid_offset = (size_bytes / 2).saturating_sub(SAMPLE_WINDOW_BYTES / 2);
+        let tail_offset = size_bytes.saturating_sub(SAMPLE_WINDOW_BYTES);
+        for offset in [0, mid_offset, tail_offset] {
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| Error::io(path, e))?;
+            let mut remaining = SAMPLE_WINDOW_BYTES as usize;
+            while remaining > 0 {
+                let n = file
+                    .read(&mut buf[..remaining])
+                    .map_err(|e| Error::io(path, e))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                remaining -= n;
+            }
+        }
     }
 
     let digest = hasher.finalize();
@@ -318,5 +365,35 @@ mod tests {
         assert!(cfg.iso.is_none());
 
         assert!(attach_iso(&mut cfg, tmp.path().join("missing.iso")).is_err());
+    }
+
+    #[test]
+    fn sampled_fingerprint_detects_head_middle_and_tail_changes_on_large_images() {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("large.img");
+        let len = 2 * 1024 * 1024usize;
+        fs::write(&img, vec![0x11u8; len]).unwrap();
+
+        let base = BackingFingerprint::compute(&img).unwrap();
+
+        for offset in [0u64, (len as u64) / 2, (len as u64) - 16] {
+            let mut file = fs::OpenOptions::new().write(true).open(&img).unwrap();
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(&[0xEE; 16]).unwrap();
+            file.sync_all().unwrap();
+
+            let mutated = BackingFingerprint::compute(&img).unwrap();
+            assert_ne!(
+                base.content_hash, mutated.content_hash,
+                "mutation at offset {offset} should change sampled content hash"
+            );
+
+            // Restore original bytes before testing the next region.
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(&[0x11; 16]).unwrap();
+            file.sync_all().unwrap();
+        }
     }
 }

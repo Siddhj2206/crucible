@@ -84,6 +84,8 @@ pub struct OvmfFirmware {
 pub enum GraphicsBackend {
     /// Vulkan Venus (`virtio-vga-gl,blob=true,venus=true`).
     Venus,
+    /// DRM native context + Venus (`virtio-vga-gl,blob=true,venus=true,drm_native_context=true`).
+    NativeContext,
     /// OpenGL Virgl (`virtio-vga-gl`).
     Virgl,
     /// Safe 2D fallback (`virtio-vga`).
@@ -183,6 +185,9 @@ pub struct HostCapabilities {
     /// `passt` binary (for rootless user-mode networking).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passt: Option<BinaryInfo>,
+    /// Whether `passt` supports `--vhost-user` (bypasses QEMU's main loop / BQL).
+    #[serde(default)]
+    pub passt_vhost_user: bool,
     /// Discovered x86_64 OVMF/EDK2 UEFI firmware.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ovmf: Option<OvmfFirmware>,
@@ -198,6 +203,7 @@ impl HostCapabilities {
         let qemu_img = find_binary("qemu-img", &[]).map(probe_binary_version);
         let virtiofsd = find_binary("virtiofsd", EXTRA_VIRTIOFSD_PATHS).map(probe_binary_version);
         let passt = find_binary("passt", &[]).map(probe_binary_version);
+        let passt_vhost_user = probe_passt_vhost_user(passt.as_ref().map(|b| b.path.as_path()));
 
         let qemu_path = qemu.as_ref().map(|b| b.path.as_path());
         let ovmf = discover_ovmf(qemu_path);
@@ -209,6 +215,7 @@ impl HostCapabilities {
             qemu_img,
             virtiofsd,
             passt,
+            passt_vhost_user,
             ovmf,
             graphics,
         }
@@ -224,6 +231,7 @@ impl HostCapabilities {
         match requested {
             GraphicsMode::Auto => self.graphics.recommended,
             GraphicsMode::Venus => GraphicsBackend::Venus,
+            GraphicsMode::NativeContext => GraphicsBackend::NativeContext,
             GraphicsMode::Virgl => GraphicsBackend::Virgl,
             GraphicsMode::Safe2d => GraphicsBackend::Safe2d,
         }
@@ -315,6 +323,21 @@ fn probe_binary_version(path: PathBuf) -> BinaryInfo {
         .filter(|line| !line.is_empty());
 
     BinaryInfo { path, version }
+}
+
+fn probe_passt_vhost_user(passt_path: Option<&Path>) -> bool {
+    let Some(passt) = passt_path else {
+        return false;
+    };
+    Command::new(passt)
+        .arg("--help")
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            stdout.contains("--vhost-user") || stderr.contains("--vhost-user")
+        })
 }
 
 fn probe_graphics(qemu_path: Option<&Path>) -> GraphicsCapabilities {
@@ -655,6 +678,7 @@ mod tests {
             qemu_img: None,
             virtiofsd: None,
             passt: None,
+            passt_vhost_user: false,
             ovmf: None,
             graphics: GraphicsCapabilities::from_qemu_probe(None, None),
         };

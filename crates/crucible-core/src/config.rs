@@ -43,6 +43,11 @@ pub enum GraphicsMode {
     Auto,
     /// Vulkan Venus (`virtio-vga-gl,blob=true,venus=true`).
     Venus,
+    /// DRM native context + Venus (`virtio-vga-gl,blob=true,venus=true,drm_native_context=true`).
+    /// Opt-in: delivers near-native OpenGL/Vulkan via native guest Mesa drivers,
+    /// but can break Wayland DMA-BUF `create_immed` for Flatpak apps inside the
+    /// guest when the Flatpak runtime's Mesa differs from the guest compositor's.
+    NativeContext,
     /// OpenGL Virgl (`virtio-vga-gl`).
     Virgl,
     /// Safe 2D fallback (`virtio-vga`).

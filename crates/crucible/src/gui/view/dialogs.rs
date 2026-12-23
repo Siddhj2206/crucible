@@ -9,7 +9,7 @@ use triton_design::shape::SPACE;
 use triton_engine::{Element, NodeKey, ViewContext, col, row};
 use triton_kit::{
     ActionRow, AlertAction, AlertDialog, Button, ButtonSize, ButtonTone, ComboRow, DialogCard,
-    EntryRow, IconButton, MenuEntry, MenuItem, PillStatus, PreferencesGroup, ScrollArea,
+    EntryRow, IconButton, ListFill, MenuEntry, MenuItem, PillStatus, PreferencesGroup, ScrollArea,
     ScrollAreaOptions, ScrollExtent, SegmentedItem, SegmentedStyle, SpinRow, SwitchRow, TagSize,
     Theme, action_row, button, combo_row, dialog_card, entry_row, icon_button, preferences_group,
     scroll_area, segmented_animated, spin_row, switch_row, tag,
@@ -469,30 +469,28 @@ fn build_prefs_resources(
         .icon(Icon::Memory),
     ));
 
-    let gfx_selected = match vm.config.graphics {
-        GraphicsMode::Auto | GraphicsMode::NativeContext => 0,
-        GraphicsMode::Venus => 1,
-        GraphicsMode::Virgl => 2,
-        GraphicsMode::Safe2d => 3,
-    };
+    const GRAPHICS_CHOICES: &[(GraphicsMode, &str)] = &[
+        (GraphicsMode::Auto, "3D Auto"),
+        (GraphicsMode::Safe2d, "Safe 2D"),
+    ];
+    let gfx_selected = GRAPHICS_CHOICES
+        .iter()
+        .position(|(m, _)| *m == vm.config.graphics)
+        .unwrap_or(0);
     let vm_gfx = vm.config.name.clone();
     let mut gfx_row = ComboRow::new(
         NodeKey::named("prefs-row-graphics"),
         "Graphics",
-        vec![
-            "3D Auto".into(),
-            "Venus (Vulkan)".into(),
-            "Virgl (OpenGL)".into(),
-            "Safe 2D".into(),
-        ],
+        GRAPHICS_CHOICES
+            .iter()
+            .map(|(_, label)| (*label).to_owned())
+            .collect(),
         gfx_selected,
         move |idx| {
-            let mode = match idx {
-                1 => GraphicsMode::Venus,
-                2 => GraphicsMode::Virgl,
-                3 => GraphicsMode::Safe2d,
-                _ => GraphicsMode::Auto,
-            };
+            let mode = GRAPHICS_CHOICES
+                .get(idx)
+                .map(|(m, _)| *m)
+                .unwrap_or(GraphicsMode::Auto);
             Msg::SetGraphicsMode {
                 vm: vm_gfx.clone(),
                 mode,
@@ -502,6 +500,11 @@ fn build_prefs_resources(
     .icon(Icon::Monitor);
     if is_running && let Some(backend) = vm.status.graphics_backend {
         gfx_row = gfx_row.subtitle(format!("Active: {backend:?}"));
+    } else if !GRAPHICS_CHOICES
+        .iter()
+        .any(|(m, _)| *m == vm.config.graphics)
+    {
+        gfx_row = gfx_row.subtitle(format!("Configured: {:?}", vm.config.graphics));
     }
     rows.push(combo_row(theme, ctx, gfx_row));
 
@@ -554,7 +557,7 @@ fn build_prefs_resources(
     );
     let danger = preferences_group(
         theme,
-        PreferencesGroup::new().row(action_row(
+        PreferencesGroup::new().fill(ListFill::Veil).row(action_row(
             theme,
             ctx,
             ActionRow::new(NodeKey::named("prefs-row-delete"), "Delete VM")
@@ -571,6 +574,7 @@ fn build_prefs_resources(
             theme,
             PreferencesGroup::new()
                 .title("Compute & Storage")
+                .fill(ListFill::Veil)
                 .rows(rows),
         ))
         .child(danger)
@@ -612,6 +616,7 @@ fn build_prefs_devices(vm: &VmSnapshot, theme: &Theme, ctx: &mut ViewContext<'_>
         theme,
         PreferencesGroup::new()
             .title("Optical Media")
+            .fill(ListFill::Veil)
             .row(action_row(
                 theme,
                 ctx,
@@ -733,6 +738,7 @@ fn build_prefs_devices(vm: &VmSnapshot, theme: &Theme, ctx: &mut ViewContext<'_>
             theme,
             PreferencesGroup::new()
                 .title("Shared Folders")
+                .fill(ListFill::Veil)
                 .rows(folder_rows),
         ))
 }
@@ -797,6 +803,7 @@ fn build_prefs_network(
         theme,
         PreferencesGroup::new()
             .title("Connectivity")
+            .fill(ListFill::Veil)
             .rows(conn_rows),
     ));
 
@@ -856,6 +863,7 @@ fn build_prefs_network(
             theme,
             PreferencesGroup::new()
                 .title("Port Forwards")
+                .fill(ListFill::Veil)
                 .header_suffix(button(
                     theme,
                     ctx.widgets(),
@@ -994,7 +1002,6 @@ pub(super) fn build_create_dialog(
                 MAX_DISK_GIB as f64,
                 |val| Msg::CreateSetDiskGib(val.round() as u64),
             )
-            .step(4.0)
             .suffix(" GiB")
             .icon(Icon::HardDrive),
         ));
@@ -1046,7 +1053,10 @@ pub(super) fn build_create_dialog(
             width: Some(540.0),
             content: vec![
                 mode_seg,
-                preferences_group(theme, PreferencesGroup::new().rows(form_rows)),
+                preferences_group(
+                    theme,
+                    PreferencesGroup::new().fill(ListFill::Veil).rows(form_rows),
+                ),
             ],
             actions: vec![
                 button(

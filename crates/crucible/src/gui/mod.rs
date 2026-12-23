@@ -241,6 +241,21 @@ mod tests {
         let prefs_json = render_tree_json(&app);
         assert!(prefs_json.contains("mercury"));
         assert!(prefs_json.contains("projects"));
+
+        // Requesting Delete while Preferences is open must place the
+        // destructive confirmation AFTER Preferences in overlay order so it
+        // paints on top and owns the active focus trap.
+        let _ = app.update(Msg::RequestDeleteVm("mercury".into()), now);
+        let confirm_json = render_tree_json(&app);
+        let prefs_pos = confirm_json.find("Shared Folders").expect("prefs visible");
+        let confirm_pos = confirm_json
+            .find("Delete 'mercury'?")
+            .expect("delete confirm visible");
+        assert!(
+            confirm_pos > prefs_pos,
+            "Delete confirmation must mount after Preferences so it paints on top"
+        );
+        let _ = app.update(Msg::CancelConfirm, now);
         let _ = app.update(Msg::ClosePrefs, now);
 
         // Open VM display page and stream serial console drawer.

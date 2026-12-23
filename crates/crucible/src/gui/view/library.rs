@@ -226,6 +226,36 @@ fn build_card_grid(
     )
 }
 
+fn build_vm_overflow_menu(
+    app: &CrucibleApp,
+    vm: &VmSnapshot,
+    theme: &Theme,
+    ctx: &mut ViewContext<'_>,
+) -> Element<Msg> {
+    let menu_vm = vm.config.name.clone();
+    let menu_open = app.active_menu == Some(ActiveMenu::CardActions(vm.config.name.clone()));
+    with_popover_menu(
+        icon_button(
+            theme,
+            ctx.widgets(),
+            IconButton::new(card_menu_trigger_key(&vm.config.name), Icon::MoreHoriz)
+                .toggled(menu_open)
+                .tone(ButtonTone::Text)
+                .size(ButtonSize::S)
+                .on_click(move || Msg::ToggleMenu(ActiveMenu::CardActions(menu_vm.clone()))),
+        ),
+        menu_open,
+        OverlayPlacement::BottomEnd,
+        Menu {
+            key: NodeKey::named("menu-card-actions").child(vm.config.name.as_str()),
+            width: 216.0,
+            entries: build_card_menu_entries(vm),
+        },
+        || Msg::CloseMenu,
+        theme,
+    )
+}
+
 fn build_vm_card(
     app: &CrucibleApp,
     vm: &VmSnapshot,
@@ -362,7 +392,6 @@ fn build_vm_card(
 
     let card_key = NodeKey::named("vm-card").child(vm.config.name.as_str());
     let open_vm_name = vm.config.name.clone();
-    let menu_vm = vm.config.name.clone();
     let prefs_vm = vm.config.name.clone();
     let quick_vm = vm.config.name.clone();
     let menu_open = app.active_menu == Some(ActiveMenu::CardActions(vm.config.name.clone()));
@@ -402,26 +431,7 @@ fn build_vm_card(
             }),
     );
 
-    let overflow_btn = with_popover_menu(
-        icon_button(
-            theme,
-            ctx.widgets(),
-            IconButton::new(card_menu_trigger_key(&vm.config.name), Icon::MoreHoriz)
-                .toggled(menu_open)
-                .tone(ButtonTone::Text)
-                .size(ButtonSize::S)
-                .on_click(move || Msg::ToggleMenu(ActiveMenu::CardActions(menu_vm.clone()))),
-        ),
-        menu_open,
-        OverlayPlacement::BottomEnd,
-        Menu {
-            key: NodeKey::named("menu-card-actions").child(vm.config.name.as_str()),
-            width: 216.0,
-            entries: build_card_menu_entries(vm),
-        },
-        || Msg::CloseMenu,
-        theme,
-    );
+    let overflow_btn = build_vm_overflow_menu(app, vm, theme, ctx);
 
     CollectionCard::new(card_key, &vm.config.name)
         .meta(meta)
@@ -459,29 +469,7 @@ fn build_compact_list(
         );
 
         let open_vm = vm.config.name.clone();
-        let menu_vm = vm.config.name.clone();
-        let menu_open = app.active_menu == Some(ActiveMenu::CardActions(vm.config.name.clone()));
-
-        let overflow_btn = with_popover_menu(
-            icon_button(
-                theme,
-                ctx.widgets(),
-                IconButton::new(card_menu_trigger_key(&vm.config.name), Icon::MoreHoriz)
-                    .toggled(menu_open)
-                    .tone(ButtonTone::Text)
-                    .size(ButtonSize::S)
-                    .on_click(move || Msg::ToggleMenu(ActiveMenu::CardActions(menu_vm.clone()))),
-            ),
-            menu_open,
-            OverlayPlacement::BottomEnd,
-            Menu {
-                key: NodeKey::named("menu-card-actions").child(vm.config.name.as_str()),
-                width: 216.0,
-                entries: build_card_menu_entries(vm),
-            },
-            || Msg::CloseMenu,
-            theme,
-        );
+        let overflow_btn = build_vm_overflow_menu(app, vm, theme, ctx);
 
         let trailing = row()
             .items_center()

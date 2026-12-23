@@ -22,8 +22,11 @@ use std::path::Path;
 
 use crucible_core::CreationMode;
 use triton_design::icon::Icon;
-use triton_engine::{Element, NodeKey, ViewContext};
-use triton_kit::{ApplicationWindow, PillStatus, WindowShortcuts, application_window, with_dialog};
+use triton_engine::{Element, Key, NodeKey, Shortcut, ViewContext};
+use triton_kit::{
+    ApplicationWindow, PillStatus, WindowShortcuts, application_window, with_alert_dialog,
+    with_dialog,
+};
 
 use super::state::{CrucibleApp, Msg, PrefsTab, ViewPage};
 
@@ -100,11 +103,14 @@ pub fn build_view(app: &CrucibleApp, ctx: &mut ViewContext<'_>) -> Element<Msg> 
             tab: PrefsTab::Resources,
         });
     }
-    if let Some(pending) = &app.pending_confirm {
-        win = win.alert(dialogs::build_pending_confirm(pending));
-    }
 
     let mut root = application_window(theme, ctx, win);
+
+    // Bind F11 to Crucible's VM fullscreen toggle when on a Display page (and
+    // input is not grabbed by the guest).
+    if on_vm_page && app.viewports.grabbed_vm.is_none() {
+        root = root.shortcut(Shortcut::plain(Key::F11), || Msg::ToggleFullscreen);
+    }
 
     // Modal: Libadwaita-style VM Preferences sheet (engine modal portal).
     if let Some(prefs) = &app.prefs_dialog
@@ -118,6 +124,19 @@ pub fn build_view(app: &CrucibleApp, ctx: &mut ViewContext<'_>) -> Element<Msg> 
     if let Some(dialog) = &app.create_dialog {
         let card = dialogs::build_create_dialog(dialog, theme, ctx);
         root = with_dialog(root, true, card, Some((|| Msg::CloseCreateDialog).into()));
+    }
+
+    // Modal: Destructive confirmation — mounted AFTER Preferences/Create dialogs
+    // so requesting Delete from inside Preferences always paints on top and owns
+    // the active focus trap.
+    if let Some(pending) = &app.pending_confirm {
+        root = with_alert_dialog(
+            root,
+            true,
+            dialogs::build_pending_confirm(pending),
+            theme,
+            ctx,
+        );
     }
 
     // Drag-and-drop overlay when dragging .iso / .img files over the window.

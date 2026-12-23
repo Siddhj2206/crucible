@@ -1,10 +1,18 @@
 //! Declarative Triton HIG (Material 3 Futura — Calm Utility) view layer for Crucible.
 //!
-//! Modeled after modern Libadwaita GNOME Boxes and UTM:
-//! - [`library`]: VM collection overview (16:10 live-preview Card Grid / List)
-//! - [`display`]: Edge-to-edge VM display workspace with minimal top header bar
-//! - [`dialogs`]: Libadwaita-style tabbed VM Preferences sheet, New VM assistant,
-//!   anchored popover menus, confirmations, drop target, and toasts.
+//! Built on Triton's Libadwaita-class desktop primitives:
+//! - [`triton_kit::ApplicationWindow`]: native CSD corners, resize handles,
+//!   standard desktop shortcuts, managed [`triton_kit::ToastQueue`], and
+//!   [`triton_kit::AlertDialog`] modal portal.
+//! - [`library`]: VM collection overview (`NavigationView` + `CardGrid` /
+//!   `CollectionCard` with concentric previews, progressive-disclosure hover
+//!   actions, and `.tabular()` metadata, or `Clamp` + `PreferencesGroup` list).
+//! - [`display`]: Edge-to-edge VM display workspace (`NavigationView` +
+//!   `ToolbarStyle::FloatingHud` in fullscreen + engine-anchored popover menus
+//!   and `Tooltip`s).
+//! - [`dialogs`]: Tabbed VM Preferences sheet (`PreferencesGroup`, `SpinRow`,
+//!   `SwitchRow`, `ComboRow`, `ActionRow`, `EntryRow`), New VM assistant,
+//!   confirmations, and popover menu entry builders.
 
 mod dialogs;
 mod display;
@@ -14,10 +22,10 @@ use std::path::Path;
 
 use crucible_core::CreationMode;
 use triton_design::icon::Icon;
-use triton_engine::{Element, NodeKey, ViewContext, box_};
-use triton_kit::PillStatus;
+use triton_engine::{Element, NodeKey, ViewContext};
+use triton_kit::{ApplicationWindow, PillStatus, WindowShortcuts, application_window, with_dialog};
 
-use super::state::{CrucibleApp, Msg, ViewPage};
+use super::state::{CrucibleApp, Msg, PrefsTab, ViewPage};
 
 // ── Shared NodeKeys ──────────────────────────────────────────────────────────
 
@@ -26,7 +34,7 @@ pub fn root_key() -> NodeKey {
 }
 
 pub fn create_name_key() -> NodeKey {
-    NodeKey::named("create-vm-name")
+    NodeKey::named("create-name-row").child("input")
 }
 
 pub fn library_search_key() -> NodeKey {
@@ -63,7 +71,7 @@ pub fn card_menu_trigger_key(vm: &str) -> NodeKey {
 pub fn build_view(app: &CrucibleApp, ctx: &mut ViewContext<'_>) -> Element<Msg> {
     let theme = &app.theme;
 
-    let body = match &app.page {
+    let body = match app.page() {
         ViewPage::Library => library::build_library_page(app, theme, ctx),
         ViewPage::Vm(name) => match app.vm_by_name(name) {
             Some(vm) => display::build_vm_display_page(app, vm, theme, ctx),
@@ -71,43 +79,51 @@ pub fn build_view(app: &CrucibleApp, ctx: &mut ViewContext<'_>) -> Element<Msg> 
         },
     };
 
-    let mut root = box_()
-        .id(root_key())
-        .w_full()
-        .h_full()
-        .bg(theme.scheme.surface)
-        .child(body);
+    let on_vm_page = app.active_vm_name().is_some();
+    let mut win = ApplicationWindow::new(root_key(), body)
+        .shortcuts(WindowShortcuts {
+            // Keep F11 under Crucible's control so VM fullscreen also engages
+            // input grab cleanly and doesn't fight captured guest keys.
+            fullscreen_f11: false,
+            quit_ctrl_q: !on_vm_page,
+            close_ctrl_w: !on_vm_page,
+        })
+        .toasts(&app.toasts)
+        .on_toast_dismiss(|| Msg::DismissToast);
 
-    // Anchored popover menu (Display/Resize, Send Keys, Power, or Library Card actions).
-    if let Some(active_menu) = &app.active_menu {
-        root = root.child(dialogs::build_active_menu_overlay(app, active_menu, theme));
+    if app.nav.can_pop() {
+        win = win.on_back(|| Msg::GoLibrary);
+    }
+    if let Some(vm_name) = app.active_vm_name().map(str::to_owned) {
+        win = win.on_preferences(move || Msg::OpenPrefs {
+            vm: vm_name.clone(),
+            tab: PrefsTab::Resources,
+        });
+    }
+    if let Some(pending) = &app.pending_confirm {
+        win = win.alert(dialogs::build_pending_confirm(pending));
     }
 
-    // Floating non-blocking toast (bottom-right).
-    if let Some(toast) = &app.toast {
-        root = root.child(dialogs::build_toast_overlay(toast, theme, ctx));
-    }
+    let mut root = application_window(theme, ctx, win);
 
-    // Modal: Libadwaita-style VM Preferences sheet.
+    // Modal: Libadwaita-style VM Preferences sheet (engine modal portal).
     if let Some(prefs) = &app.prefs_dialog
         && let Some(vm) = app.vm_by_name(&prefs.vm)
     {
-        root = root.child(dialogs::build_prefs_dialog(app, vm, prefs, theme, ctx));
+        let card = dialogs::build_prefs_dialog(app, vm, prefs, theme, ctx);
+        root = with_dialog(root, true, card, Some((|| Msg::ClosePrefs).into()));
     }
 
     // Modal: New VM creation dialog (3 instant flows).
     if let Some(dialog) = &app.create_dialog {
-        root = root.child(dialogs::build_create_dialog(dialog, theme, ctx));
-    }
-
-    // Modal: Destructive confirmation (Delete VM or Discard Ephemeral session).
-    if let Some(pending) = &app.pending_confirm {
-        root = root.child(dialogs::build_pending_confirm(pending, theme, ctx));
+        let card = dialogs::build_create_dialog(dialog, theme, ctx);
+        root = with_dialog(root, true, card, Some((|| Msg::CloseCreateDialog).into()));
     }
 
     // Drag-and-drop overlay when dragging .iso / .img files over the window.
     if app.drop_hover {
-        root = root.child(dialogs::build_drop_overlay(theme));
+        let card = dialogs::build_drop_overlay(theme);
+        root = with_dialog(root, true, card, None);
     }
 
     root

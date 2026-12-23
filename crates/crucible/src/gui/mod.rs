@@ -57,14 +57,21 @@ mod tests {
         let interaction = InteractionState::default();
         let mut text_engine = TextEngine::embedded_only();
         let images = ImageStore::new();
+        let mut widget_state = triton_engine::WidgetStateStore::new();
         let mut ctx = ViewContext {
             now: Instant::now(),
             logical_size: (1160, 760),
             scale: 1.0,
+            window_focused: true,
+            window_maximized: false,
+            window_fullscreen: app.fullscreen,
+            window_tiled: false,
             interaction: &interaction,
             text: &mut text_engine,
             anim: &mut anim,
             images: &images,
+            state: &mut widget_state,
+            scope: None,
         };
         let root = app.view(&mut ctx);
         let mut layout = LayoutTree::new();
@@ -87,7 +94,7 @@ mod tests {
     fn empty_state_renders_three_instant_creation_flows() {
         let (_tmp, layout) = temp_layout();
         let app = CrucibleApp::new(layout, None, None);
-        assert_eq!(app.page, ViewPage::Library);
+        assert_eq!(*app.page(), ViewPage::Library);
         let json = render_tree_json(&app);
         assert!(json.contains("No virtual machines"));
         assert!(json.contains("Install ISO"));
@@ -151,7 +158,7 @@ mod tests {
 
         let mut app = CrucibleApp::new(layout.clone(), None, None);
         let now = Instant::now();
-        assert_eq!(app.page, ViewPage::Library);
+        assert_eq!(*app.page(), ViewPage::Library);
         assert_eq!(app.library_layout, LibraryLayout::Grid);
 
         // Library renders card grid and switches cleanly to List mode.
@@ -234,6 +241,21 @@ mod tests {
         let prefs_json = render_tree_json(&app);
         assert!(prefs_json.contains("mercury"));
         assert!(prefs_json.contains("projects"));
+
+        // Requesting Delete while Preferences is open must place the
+        // destructive confirmation AFTER Preferences in overlay order so it
+        // paints on top and owns the active focus trap.
+        let _ = app.update(Msg::RequestDeleteVm("mercury".into()), now);
+        let confirm_json = render_tree_json(&app);
+        let prefs_pos = confirm_json.find("Shared Folders").expect("prefs visible");
+        let confirm_pos = confirm_json
+            .find("Delete 'mercury'?")
+            .expect("delete confirm visible");
+        assert!(
+            confirm_pos > prefs_pos,
+            "Delete confirmation must mount after Preferences so it paints on top"
+        );
+        let _ = app.update(Msg::CancelConfirm, now);
         let _ = app.update(Msg::ClosePrefs, now);
 
         // Open VM display page and stream serial console drawer.
@@ -244,7 +266,7 @@ mod tests {
             },
             now,
         );
-        assert_eq!(app.page, ViewPage::Vm("mercury".into()));
+        assert_eq!(*app.page(), ViewPage::Vm("mercury".into()));
 
         let _ = app.update(Msg::ToggleSerialDrawer, now);
         let cmds = app.on_background_event(
@@ -382,7 +404,7 @@ mod tests {
 
         // Navigate back to Library cleanly.
         let _ = app.update(Msg::GoLibrary, now);
-        assert_eq!(app.page, ViewPage::Library);
+        assert_eq!(*app.page(), ViewPage::Library);
     }
 
     #[test]

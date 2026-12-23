@@ -1457,12 +1457,12 @@ dependencies = [
 [[package]]
 name = "triton-design"
 version = "0.1.0"
-source = "git+https://github.com/projectsolstice/triton.git?branch=main#4e366a73eee382feaea784e11f1273ee18f588c8"
+source = "git+https://github.com/projectsolstice/triton.git?branch=main#91e43e3b6bd35270403fd55a56aced5db1b3cacf"
 
 [[package]]
 name = "triton-engine"
 version = "0.1.0"
-source = "git+https://github.com/projectsolstice/triton.git?branch=main#4e366a73eee382feaea784e11f1273ee18f588c8"
+source = "git+https://github.com/projectsolstice/triton.git?branch=main#91e43e3b6bd35270403fd55a56aced5db1b3cacf"
 dependencies = [
  "cosmic-text",
  "etagere",
@@ -1487,8 +1487,9 @@ dependencies = [
 [[package]]
 name = "triton-kit"
 version = "0.1.0"
-source = "git+https://github.com/projectsolstice/triton.git?branch=main#4e366a73eee382feaea784e11f1273ee18f588c8"
+source = "git+https://github.com/projectsolstice/triton.git?branch=main#91e43e3b6bd35270403fd55a56aced5db1b3cacf"
 dependencies = [
+ "rustix",
  "serde_json",
  "triton-design",
  "triton-engine",

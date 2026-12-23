@@ -1,12 +1,12 @@
 //! Crucible desktop application state, message handling, and `DesktopApp` impl.
 //!
-//! Structured around a clean two-page navigation model inspired by modern
-//! Libadwaita GNOME Boxes and UTM:
-//! - [`ViewPage::Library`]: calm VM collection overview (Grid or List) with live
-//!   zero-copy GPU thumbnails, instant search, and `+ New` / drag-and-drop creation.
-//! - [`ViewPage::Vm`]: full-window, edge-to-edge VM display workspace with a
-//!   minimal top header bar, anchored popover menus (Display/Resize, Send Keys,
-//!   Power), collapsible serial console drawer, and modal Preferences sheet.
+//! Built on Triton's Libadwaita-class desktop primitives:
+//! - [`NavigationStack<ViewPage>`] for Library → VM Display transitions with
+//!   automatic `HeaderBar` back navigation and directional spring slide/fade.
+//! - [`ToastQueue<Msg>`] managed by [`triton_kit::ApplicationWindow`] (zero
+//!   per-app toast timers or overlay stacking).
+//! - Engine-anchored popover menus, modal portals, and typed `PreferencesGroup`
+//!   rows (`SpinRow`, `SwitchRow`, `ComboRow`, `ActionRow`, `EntryRow`).
 
 use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
@@ -17,14 +17,16 @@ use crucible_core::{
     CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, GraphicsMode, PortForward, PortProtocol,
     SharedFolder, StorageLayout, VmConfig, validate_vm_name,
 };
-use triton_design::motion::Motion;
-use triton_engine::anim::PresenceTrack;
+use triton_design::icon::Icon;
 use triton_engine::{
     AppCommand, BuiltFrame, DesktopApp, DesktopWindow, DragEvent, DragPhase, Element, EventSender,
-    FileDialogRequest, FileDropEvent, FileFilter, ImageStore, InputEvent, InputGrab, NodeKey,
-    PointerButton, PortalError, RawInputEvent, Rect, ViewContext, WindowSpec, spawn_file_dialog,
+    FileDialogRequest, FileDropEvent, FileFilter, ImageStore, InputEvent, InputGrab, PointerButton,
+    PortalError, RawInputEvent, ViewContext, WindowSpec, spawn_file_dialog,
 };
-use triton_kit::{ConsoleLine, ConsoleView, TextInputAction, TextInputState, Theme};
+use triton_kit::{
+    ConsoleLine, ConsoleView, NavigationStack, StatusTone, TextInputAction, TextInputState, Theme,
+    Toast, ToastQueue,
+};
 
 use super::view;
 use super::viewport::{DisplayScaleMode, ViewportManager};
@@ -34,27 +36,10 @@ use super::watcher::{
     spawn_pause_resume, spawn_reset_vm, spawn_set_iso, spawn_stop_vm,
 };
 
-/// Auto-dismiss timeout for non-error toast notifications.
-const TOAST_AUTO_DISMISS: Duration = Duration::from_secs(4);
-
 /// Maximum lines retained in memory for the serial console drawer.
 const MAX_SERIAL_BUFFER: usize = 2000;
-
-/// Timers owned by [`CrucibleApp`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GuiTimer {
-    /// Auto-dismiss the active toast notification.
-    ToastDismiss,
-    /// Dwell delay before revealing the fullscreen top bar (300 ms, matching Triton bar).
-    FullscreenBarReveal,
-    /// Grace delay before retracting the fullscreen top bar (250 ms, matching Triton bar).
-    FullscreenBarHide,
-}
-
-/// Fullscreen top-bar hover dwell before revealing (matches Triton's `BAR_REVEAL_DELAY_FULLSCREEN`).
-const FULLSCREEN_BAR_REVEAL_DELAY: Duration = Duration::from_millis(300);
-/// Fullscreen top-bar leave grace before retracting (matches Triton's `BAR_HIDE_DELAY`).
-const FULLSCREEN_BAR_HIDE_DELAY: Duration = Duration::from_millis(250);
+/// Error toasts stay visible longer than informational notices.
+const ERROR_TOAST_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Top-level navigation page (two-page Libadwaita Boxes pattern).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -96,12 +81,10 @@ pub const MIN_DISK_GIB: u64 = 4;
 pub const MAX_DISK_GIB: u64 = 2048;
 
 /// Modal VM Preferences sheet state (accessible from Library cards or VM header).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefsDialogState {
     pub vm: String,
     pub tab: PrefsTab,
-    pub vcpus_input: TextInputState,
-    pub memory_gib_input: TextInputState,
 }
 
 /// Anchored header/card popover menu currently open.
@@ -168,14 +151,6 @@ pub enum PendingConfirm {
     DiscardEphemeral { vm: String, safe_2d: bool },
 }
 
-/// Active toast notification banner.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToastNotice {
-    pub title: String,
-    pub body: Option<String>,
-    pub is_error: bool,
-}
-
 /// State of the "New Virtual Machine" modal creation assistant (3 instant flows).
 #[derive(Debug, Clone)]
 pub struct CreateDialogState {
@@ -184,11 +159,8 @@ pub struct CreateDialogState {
     pub name_error: Option<String>,
     pub media_path: Option<PathBuf>,
     pub vcpus: u32,
-    pub vcpus_input: TextInputState,
     pub memory_mib: u64,
-    pub memory_gib_input: TextInputState,
     pub disk_gib: u64,
-    pub disk_gib_input: TextInputState,
     pub ephemeral_overlay: bool,
     pub boot_now: bool,
 }
@@ -200,18 +172,14 @@ impl CreateDialogState {
             .map(derive_vm_name)
             .unwrap_or_default();
         let mem_gib = (DEFAULT_MEMORY_MIB / 1024).max(MIN_MEMORY_GIB);
-        let disk_gib = 32;
         Self {
             mode,
             name: TextInputState::new(derived_name),
             name_error: None,
             media_path,
             vcpus: DEFAULT_VCPUS,
-            vcpus_input: TextInputState::new(DEFAULT_VCPUS.to_string()),
             memory_mib: mem_gib * 1024,
-            memory_gib_input: TextInputState::new(mem_gib.to_string()),
-            disk_gib,
-            disk_gib_input: TextInputState::new(disk_gib.to_string()),
+            disk_gib: 32,
             ephemeral_overlay: mode == CreationMode::BootDiskImage,
             boot_now: true,
         }
@@ -278,12 +246,10 @@ pub enum Msg {
         vm: String,
         vcpus: u32,
     },
-    PrefsVcpusInput(InputEvent),
     SetVmMemory {
         vm: String,
         memory_mib: u64,
     },
-    PrefsMemoryInput(InputEvent),
     SetGraphicsMode {
         vm: String,
         mode: GraphicsMode,
@@ -299,11 +265,8 @@ pub enum Msg {
     CreateNameInput(InputEvent),
     CreatePickMedia,
     CreateSetVcpus(u32),
-    CreateVcpusInput(InputEvent),
     CreateSetMemory(u64),
-    CreateMemoryInput(InputEvent),
     CreateSetDiskGib(u64),
-    CreateDiskInput(InputEvent),
     CreateToggleEphemeral,
     CreateToggleBootNow,
     CreateSubmit,
@@ -349,7 +312,6 @@ pub enum Msg {
     ToggleAutoResize,
     SetScaleMode(DisplayScaleMode),
     ToggleFullscreen,
-    SetFullscreenBarRevealed(bool),
     SetFixedResolution(u32, u32),
     SendKeyChord(KeyChordPreset),
     GrabViewport {
@@ -372,8 +334,8 @@ pub struct CrucibleApp {
     pub layout: StorageLayout,
     pub vms: Vec<VmSnapshot>,
 
-    /// Active page (`Library` overview vs edge-to-edge `Vm` display).
-    pub page: ViewPage,
+    /// Navigation stack (`Library` root → `Vm(name)` display workspace).
+    pub nav: NavigationStack<ViewPage>,
     /// Card Grid vs Compact List in Library view.
     pub library_layout: LibraryLayout,
     /// Library filter bar state.
@@ -390,19 +352,14 @@ pub struct CrucibleApp {
     /// refresh so even an immediate guest exit clears the launch guard cleanly.
     launch_awaiting_scan: HashSet<String>,
 
-    // Modals, sheets & anchored menus
+    // Modals, sheets, anchored menus & managed toast queue
     pub active_menu: Option<ActiveMenu>,
-    pub menu_trigger_rects: HashMap<NodeKey, Rect>,
-    pub window_size: (f32, f32),
     pub fullscreen: bool,
-    pub fullscreen_bar_revealed: bool,
-    fullscreen_bar_hovered: bool,
-    pub fullscreen_bar_anim: PresenceTrack,
     pub prefs_dialog: Option<PrefsDialogState>,
     pub create_dialog: Option<CreateDialogState>,
     pub pending_confirm: Option<PendingConfirm>,
     pub drop_hover: bool,
-    pub toast: Option<ToastNotice>,
+    pub toasts: ToastQueue<Msg>,
 
     // Inline port-forward input inside Preferences -> Network
     pub port_input: TextInputState,
@@ -441,7 +398,7 @@ impl CrucibleApp {
             theme,
             layout,
             vms,
-            page: ViewPage::Library,
+            nav: NavigationStack::new(ViewPage::Library),
             library_layout: LibraryLayout::Grid,
             search_open: false,
             search_input: TextInputState::default(),
@@ -449,17 +406,12 @@ impl CrucibleApp {
             launching_vms: HashSet::new(),
             launch_awaiting_scan: HashSet::new(),
             active_menu: None,
-            menu_trigger_rects: HashMap::new(),
-            window_size: (1160.0, 760.0),
             fullscreen: false,
-            fullscreen_bar_revealed: false,
-            fullscreen_bar_hovered: false,
-            fullscreen_bar_anim: PresenceTrack::new(false, Motion::ENTER, Instant::now()),
             prefs_dialog: None,
             create_dialog: None,
             pending_confirm: None,
             drop_hover: false,
-            toast: None,
+            toasts: ToastQueue::new(),
             port_input: TextInputState::default(),
             port_input_error: None,
             serial_open: false,
@@ -472,9 +424,14 @@ impl CrucibleApp {
         }
     }
 
+    /// Currently active top-level page.
+    pub fn page(&self) -> &ViewPage {
+        self.nav.current()
+    }
+
     /// Name of the VM currently open in [`ViewPage::Vm`], if any.
     pub fn active_vm_name(&self) -> Option<&str> {
-        match &self.page {
+        match self.nav.current() {
             ViewPage::Vm(name) => Some(name.as_str()),
             ViewPage::Library => None,
         }
@@ -526,11 +483,11 @@ impl CrucibleApp {
         &mut self,
         event: GuiEvent,
         now: Instant,
-    ) -> Vec<AppCommand<DesktopWindow, GuiTimer>> {
+    ) -> Vec<AppCommand<DesktopWindow, ()>> {
         let mut cmds = vec![AppCommand::Redraw(DesktopWindow)];
         match event {
             GuiEvent::VmsReloaded(vms) => {
-                self.apply_vm_list(vms, now, &mut cmds);
+                self.apply_vm_list(vms, &mut cmds);
                 let vp_out =
                     self.viewports
                         .sync_running_vms(&self.vms, &self.layout, self.events.as_ref());
@@ -590,16 +547,12 @@ impl CrucibleApp {
             GuiEvent::FileDialogResult { purpose, result } => match result {
                 Ok(paths) => {
                     if let Some(path) = paths.into_iter().next() {
-                        cmds.extend(self.handle_picked_path(purpose, path));
+                        cmds.extend(self.handle_picked_path(purpose, path, now));
                     }
                 }
                 Err(PortalError::Cancelled | PortalError::Closed) => {}
                 Err(err) => {
-                    cmds.extend(self.show_toast(
-                        "File picker unavailable".into(),
-                        Some(err.to_string()),
-                        true,
-                    ));
+                    self.push_toast("File picker unavailable", Some(&err.to_string()), true, now);
                 }
             },
             GuiEvent::LaunchCompleted {
@@ -620,11 +573,11 @@ impl CrucibleApp {
                         scanner.request();
                     } else {
                         let vms = scan_vms(&self.layout);
-                        self.apply_vm_list(vms, now, &mut cmds);
+                        self.apply_vm_list(vms, &mut cmds);
                     }
                 }
                 self.sync_serial_stream();
-                cmds.extend(self.show_toast(title, detail, is_error));
+                self.push_toast(&title, detail.as_deref(), is_error, now);
             }
             GuiEvent::ActionCompleted {
                 title,
@@ -634,73 +587,51 @@ impl CrucibleApp {
                 select_vm,
             } => {
                 if let Some(name) = select_vm {
-                    self.page = ViewPage::Vm(name);
+                    self.navigate_to_vm(name);
                 }
                 if refresh_vms {
                     if let Some(ref scanner) = self.scanner {
                         scanner.request();
                     } else {
                         let vms = scan_vms(&self.layout);
-                        self.apply_vm_list(vms, now, &mut cmds);
+                        self.apply_vm_list(vms, &mut cmds);
                     }
                 }
                 self.sync_serial_stream();
-                cmds.extend(self.show_toast(title, detail, is_error));
+                self.push_toast(&title, detail.as_deref(), is_error, now);
             }
         }
         cmds
     }
 
-    fn return_to_library(
-        &mut self,
-        now: Instant,
-        cmds: &mut Vec<AppCommand<DesktopWindow, GuiTimer>>,
-    ) {
+    fn navigate_to_vm(&mut self, name: String) {
+        if self.nav.can_pop() {
+            self.nav.replace_top(ViewPage::Vm(name));
+        } else {
+            self.nav.push(ViewPage::Vm(name));
+        }
+    }
+
+    fn return_to_library(&mut self, cmds: &mut Vec<AppCommand<DesktopWindow, ()>>) {
         self.release_grab_if_active(cmds);
         if self.fullscreen {
             self.fullscreen = false;
-            self.fullscreen_bar_revealed = false;
-            self.fullscreen_bar_hovered = false;
-            self.fullscreen_bar_anim.snap(false, now);
-            cmds.push(AppCommand::CancelTimer(GuiTimer::FullscreenBarReveal));
-            cmds.push(AppCommand::CancelTimer(GuiTimer::FullscreenBarHide));
             cmds.push(AppCommand::SetFullscreen(DesktopWindow, false));
         }
         self.active_menu = None;
-        self.page = ViewPage::Library;
+        self.nav.pop_to_root();
         self.serial_open = false;
         self.serial_lines.clear();
         self.serial_connected = false;
         self.sync_serial_stream();
     }
 
-    fn reconcile_fullscreen_bar_hide(
-        &mut self,
-        cmds: &mut Vec<AppCommand<DesktopWindow, GuiTimer>>,
-    ) {
-        if self.fullscreen
-            && self.fullscreen_bar_revealed
-            && !self.fullscreen_bar_hovered
-            && self.active_menu.is_none()
-            && self.prefs_dialog.is_none()
-        {
-            cmds.push(AppCommand::ScheduleTimer {
-                tag: GuiTimer::FullscreenBarHide,
-                delay: FULLSCREEN_BAR_HIDE_DELAY,
-            });
-        }
-    }
-
     fn apply_vm_list(
         &mut self,
         vms: Vec<VmSnapshot>,
-        now: Instant,
-        cmds: &mut Vec<AppCommand<DesktopWindow, GuiTimer>>,
+        cmds: &mut Vec<AppCommand<DesktopWindow, ()>>,
     ) {
         self.vms = vms;
-        // Clear any VM whose launch finished and has now been observed by a
-        // post-completion scan (even if the guest exited immediately), as well
-        // as any VM the scanner already sees as no longer stopped.
         for done in self.launch_awaiting_scan.drain() {
             self.launching_vms.remove(&done);
         }
@@ -709,11 +640,10 @@ impl CrucibleApp {
                 .iter()
                 .any(|v| v.config.name == *name && v.status.state == "stopped")
         });
-        // If the VM open in Display view or Preferences was deleted, return to Library.
-        if let ViewPage::Vm(ref name) = self.page
-            && !self.vms.iter().any(|v| v.config.name == *name)
+        if let ViewPage::Vm(name) = self.nav.current().clone()
+            && !self.vms.iter().any(|v| v.config.name == name)
         {
-            self.return_to_library(now, cmds);
+            self.return_to_library(cmds);
         }
         if let Some(ref prefs) = self.prefs_dialog
             && !self.vms.iter().any(|v| v.config.name == prefs.vm)
@@ -744,39 +674,41 @@ impl CrucibleApp {
         }
     }
 
-    fn release_grab_if_active(&mut self, cmds: &mut Vec<AppCommand<DesktopWindow, GuiTimer>>) {
+    fn release_grab_if_active(&mut self, cmds: &mut Vec<AppCommand<DesktopWindow, ()>>) {
         if self.viewports.grabbed_vm.is_some() {
             self.viewports.release_grab();
             cmds.push(AppCommand::SetInputGrab(None));
         }
     }
 
-    fn show_toast(
-        &mut self,
-        title: String,
-        body: Option<String>,
-        is_error: bool,
-    ) -> Vec<AppCommand<DesktopWindow, GuiTimer>> {
-        self.toast = Some(ToastNotice {
-            title,
-            body,
-            is_error,
-        });
+    fn push_toast(&mut self, title: &str, detail: Option<&str>, is_error: bool, now: Instant) {
+        let message = match detail {
+            Some(d) if !d.is_empty() => format!("{title}: {d}"),
+            _ => title.to_owned(),
+        };
+        let mut toast = Toast::new(message, now)
+            .icon(if is_error {
+                Icon::Error
+            } else {
+                Icon::CheckCircle
+            })
+            .tone(if is_error {
+                StatusTone::Error
+            } else {
+                StatusTone::Accent
+            });
         if is_error {
-            vec![AppCommand::CancelTimer(GuiTimer::ToastDismiss)]
-        } else {
-            vec![AppCommand::ScheduleTimer {
-                tag: GuiTimer::ToastDismiss,
-                delay: TOAST_AUTO_DISMISS,
-            }]
+            toast = toast.timeout(ERROR_TOAST_TIMEOUT);
         }
+        self.toasts.push(toast);
     }
 
     fn handle_picked_path(
         &mut self,
         purpose: FileDialogPurpose,
         path: PathBuf,
-    ) -> Vec<AppCommand<DesktopWindow, GuiTimer>> {
+        now: Instant,
+    ) -> Vec<AppCommand<DesktopWindow, ()>> {
         match purpose {
             FileDialogPurpose::NewVmMedia => {
                 if let Some(dialog) = self.create_dialog.as_mut() {
@@ -790,7 +722,7 @@ impl CrucibleApp {
                 }
                 Vec::new()
             }
-            FileDialogPurpose::AddSharedFolder { vm } => self.add_shared_folder(&vm, path),
+            FileDialogPurpose::AddSharedFolder { vm } => self.add_shared_folder(&vm, path, now),
         }
     }
 
@@ -816,7 +748,8 @@ impl CrucibleApp {
         &mut self,
         vm: &str,
         host_path: PathBuf,
-    ) -> Vec<AppCommand<DesktopWindow, GuiTimer>> {
+        now: Instant,
+    ) -> Vec<AppCommand<DesktopWindow, ()>> {
         let base_tag = derive_share_tag(&host_path);
         match self.mutate_vm_config(vm, |cfg| {
             let mut tag = base_tag.clone();
@@ -832,13 +765,19 @@ impl CrucibleApp {
             });
             Ok(())
         }) {
-            Ok(_) => self.show_toast(
-                "Shared folder added".into(),
-                Some("Applies on next boot if the VM is currently running.".into()),
-                false,
-            ),
-            Err(err) => self.show_toast("Could not add shared folder".into(), Some(err), true),
+            Ok(_) => {
+                self.push_toast(
+                    "Shared folder added",
+                    Some("Applies on next boot if the VM is currently running."),
+                    false,
+                    now,
+                );
+            }
+            Err(err) => {
+                self.push_toast("Could not add shared folder", Some(&err), true, now);
+            }
         }
+        Vec::new()
     }
 
     fn open_file_picker(&mut self, purpose: FileDialogPurpose, request: FileDialogRequest) {
@@ -854,7 +793,8 @@ impl CrucibleApp {
     fn handle_dropped_paths(
         &mut self,
         paths: Vec<PathBuf>,
-    ) -> Vec<AppCommand<DesktopWindow, GuiTimer>> {
+        now: Instant,
+    ) -> Vec<AppCommand<DesktopWindow, ()>> {
         let Some(path) = paths.into_iter().next() else {
             return Vec::new();
         };
@@ -866,11 +806,13 @@ impl CrucibleApp {
             Some("iso") => CreationMode::InstallFromIso,
             Some("img" | "qcow2" | "qcow" | "raw") => CreationMode::BootDiskImage,
             _ => {
-                return self.show_toast(
-                    "Unsupported file type".into(),
-                    Some("Drop an .iso, .img, or .qcow2 file to create a VM.".into()),
+                self.push_toast(
+                    "Unsupported file type",
+                    Some("Drop an .iso, .img, or .qcow2 file to create a VM."),
                     true,
+                    now,
                 );
+                return Vec::new();
             }
         };
         self.active_menu = None;
@@ -882,7 +824,7 @@ impl CrucibleApp {
 
 impl DesktopApp for CrucibleApp {
     type Message = Msg;
-    type Timer = GuiTimer;
+    type Timer = ();
 
     fn window(&self) -> (WindowSpec, (u32, u32)) {
         (
@@ -908,7 +850,7 @@ impl DesktopApp for CrucibleApp {
         match msg {
             // ── Navigation & Library ────────────────────────────────────────
             Msg::GoLibrary => {
-                self.return_to_library(now, &mut cmds);
+                self.return_to_library(&mut cmds);
             }
             Msg::OpenVm { vm, auto_start } => {
                 self.release_grab_if_active(&mut cmds);
@@ -921,7 +863,7 @@ impl DesktopApp for CrucibleApp {
                 let ephemeral = self
                     .vm_by_name(&vm)
                     .is_some_and(|s| self.ephemeral_enabled(s));
-                self.page = ViewPage::Vm(vm.clone());
+                self.navigate_to_vm(vm.clone());
                 self.serial_lines.clear();
                 self.serial_connected = false;
                 self.sync_serial_stream();
@@ -951,6 +893,12 @@ impl DesktopApp for CrucibleApp {
                     self.search_input.clear();
                     self.search_open = false;
                 }
+                Some(TextInputAction::Copy(s) | TextInputAction::Cut(s)) => {
+                    cmds.push(AppCommand::CopyClipboard(s));
+                }
+                Some(TextInputAction::RequestPaste) => {
+                    cmds.push(AppCommand::RequestClipboardPaste(DesktopWindow));
+                }
                 Some(TextInputAction::Changed | TextInputAction::Submit) | None => {}
             },
 
@@ -958,7 +906,6 @@ impl DesktopApp for CrucibleApp {
             Msg::ToggleMenu(menu) => {
                 if self.active_menu.as_ref() == Some(&menu) {
                     self.active_menu = None;
-                    self.reconcile_fullscreen_bar_hide(&mut cmds);
                 } else {
                     self.release_grab_if_active(&mut cmds);
                     self.active_menu = Some(menu);
@@ -966,7 +913,6 @@ impl DesktopApp for CrucibleApp {
             }
             Msg::CloseMenu => {
                 self.active_menu = None;
-                self.reconcile_fullscreen_bar_hide(&mut cmds);
             }
 
             // ── Preferences modal ───────────────────────────────────────────
@@ -975,21 +921,7 @@ impl DesktopApp for CrucibleApp {
                 self.active_menu = None;
                 self.port_input.clear();
                 self.port_input_error = None;
-                let (vcpus, mem_gib) = self
-                    .vm_by_name(&vm)
-                    .map(|snap| {
-                        (
-                            snap.config.vcpus,
-                            (snap.config.memory_mib / 1024).max(MIN_MEMORY_GIB),
-                        )
-                    })
-                    .unwrap_or((DEFAULT_VCPUS, (DEFAULT_MEMORY_MIB / 1024).max(1)));
-                self.prefs_dialog = Some(PrefsDialogState {
-                    vm,
-                    tab,
-                    vcpus_input: TextInputState::new(vcpus.to_string()),
-                    memory_gib_input: TextInputState::new(mem_gib.to_string()),
-                });
+                self.prefs_dialog = Some(PrefsDialogState { vm, tab });
             }
             Msg::SetPrefsTab(tab) => {
                 if let Some(prefs) = self.prefs_dialog.as_mut() {
@@ -1001,7 +933,6 @@ impl DesktopApp for CrucibleApp {
                 self.prefs_dialog = None;
                 self.port_input.clear();
                 self.port_input_error = None;
-                self.reconcile_fullscreen_bar_hide(&mut cmds);
             }
 
             // ── VM lifecycle ────────────────────────────────────────────────
@@ -1010,8 +941,8 @@ impl DesktopApp for CrucibleApp {
                 let ephemeral = self
                     .vm_by_name(&vm)
                     .is_some_and(|v| self.ephemeral_enabled(v));
-                if self.page == ViewPage::Library {
-                    self.page = ViewPage::Vm(vm.clone());
+                if *self.nav.current() == ViewPage::Library {
+                    self.navigate_to_vm(vm.clone());
                 }
                 let can_start = !self.launching_vms.contains(&vm)
                     && self
@@ -1068,7 +999,7 @@ impl DesktopApp for CrucibleApp {
                                 self.prefs_dialog = None;
                             }
                             if self.active_vm_name() == Some(vm.as_str()) {
-                                self.return_to_library(now, &mut cmds);
+                                self.return_to_library(&mut cmds);
                             }
                             spawn_delete_vm(vm, self.layout.clone(), tx);
                         }
@@ -1082,64 +1013,21 @@ impl DesktopApp for CrucibleApp {
             // ── Hardware & Media settings ───────────────────────────────────
             Msg::SetVmVcpus { vm, vcpus } => {
                 let clamped = vcpus.clamp(MIN_VCPUS, MAX_VCPUS);
-                if let Some(prefs) = self.prefs_dialog.as_mut()
-                    && prefs.vm == vm
-                {
-                    prefs.vcpus_input = TextInputState::new(clamped.to_string());
-                }
                 if let Err(err) = self.mutate_vm_config(&vm, |cfg| {
                     cfg.vcpus = clamped;
                     Ok(())
                 }) {
-                    cmds.extend(self.show_toast("Failed to update vCPUs".into(), Some(err), true));
-                }
-            }
-            Msg::PrefsVcpusInput(event) => {
-                let parsed = self.prefs_dialog.as_mut().and_then(|prefs| {
-                    apply_numeric_input(&mut prefs.vcpus_input, &event, MIN_VCPUS, MAX_VCPUS)
-                        .map(|n| (prefs.vm.clone(), n))
-                });
-                if let Some((vm, vcpus)) = parsed
-                    && let Err(err) = self.mutate_vm_config(&vm, |cfg| {
-                        cfg.vcpus = vcpus;
-                        Ok(())
-                    })
-                {
-                    cmds.extend(self.show_toast("Failed to update vCPUs".into(), Some(err), true));
+                    self.push_toast("Failed to update vCPUs", Some(&err), true, now);
                 }
             }
             Msg::SetVmMemory { vm, memory_mib } => {
                 let gib = (memory_mib / 1024).clamp(MIN_MEMORY_GIB, MAX_MEMORY_GIB);
                 let clamped_mib = gib * 1024;
-                if let Some(prefs) = self.prefs_dialog.as_mut()
-                    && prefs.vm == vm
-                {
-                    prefs.memory_gib_input = TextInputState::new(gib.to_string());
-                }
                 if let Err(err) = self.mutate_vm_config(&vm, |cfg| {
                     cfg.memory_mib = clamped_mib;
                     Ok(())
                 }) {
-                    cmds.extend(self.show_toast("Failed to update memory".into(), Some(err), true));
-                }
-            }
-            Msg::PrefsMemoryInput(event) => {
-                let parsed = self.prefs_dialog.as_mut().and_then(|prefs| {
-                    apply_numeric_input(
-                        &mut prefs.memory_gib_input,
-                        &event,
-                        MIN_MEMORY_GIB,
-                        MAX_MEMORY_GIB,
-                    )
-                    .map(|gib| (prefs.vm.clone(), gib * 1024))
-                });
-                if let Some((vm, memory_mib)) = parsed
-                    && let Err(err) = self.mutate_vm_config(&vm, |cfg| {
-                        cfg.memory_mib = memory_mib;
-                        Ok(())
-                    })
-                {
-                    cmds.extend(self.show_toast("Failed to update memory".into(), Some(err), true));
+                    self.push_toast("Failed to update memory", Some(&err), true, now);
                 }
             }
             Msg::SetGraphicsMode { vm, mode } => {
@@ -1147,11 +1035,7 @@ impl DesktopApp for CrucibleApp {
                     cfg.graphics = mode;
                     Ok(())
                 }) {
-                    cmds.extend(self.show_toast(
-                        "Failed to update graphics".into(),
-                        Some(err),
-                        true,
-                    ));
+                    self.push_toast("Failed to update graphics", Some(&err), true, now);
                 }
             }
             Msg::ToggleEphemeralPref(vm) => {
@@ -1198,6 +1082,12 @@ impl DesktopApp for CrucibleApp {
                         Some(TextInputAction::Submit) => {
                             cmds.extend(self.submit_create_dialog());
                         }
+                        Some(TextInputAction::Copy(s) | TextInputAction::Cut(s)) => {
+                            cmds.push(AppCommand::CopyClipboard(s));
+                        }
+                        Some(TextInputAction::RequestPaste) => {
+                            cmds.push(AppCommand::RequestClipboardPaste(DesktopWindow));
+                        }
                         None => {}
                     }
                 }
@@ -1227,58 +1117,18 @@ impl DesktopApp for CrucibleApp {
             }
             Msg::CreateSetVcpus(vcpus) => {
                 if let Some(dialog) = self.create_dialog.as_mut() {
-                    let clamped = vcpus.clamp(MIN_VCPUS, MAX_VCPUS);
-                    dialog.vcpus = clamped;
-                    dialog.vcpus_input = TextInputState::new(clamped.to_string());
-                }
-            }
-            Msg::CreateVcpusInput(event) => {
-                if let Some(dialog) = self.create_dialog.as_mut()
-                    && let Some(vcpus) =
-                        apply_numeric_input(&mut dialog.vcpus_input, &event, MIN_VCPUS, MAX_VCPUS)
-                {
-                    dialog.vcpus = vcpus;
-                    dialog.name_error = None;
+                    dialog.vcpus = vcpus.clamp(MIN_VCPUS, MAX_VCPUS);
                 }
             }
             Msg::CreateSetMemory(memory_mib) => {
                 if let Some(dialog) = self.create_dialog.as_mut() {
                     let gib = (memory_mib / 1024).clamp(MIN_MEMORY_GIB, MAX_MEMORY_GIB);
                     dialog.memory_mib = gib * 1024;
-                    dialog.memory_gib_input = TextInputState::new(gib.to_string());
-                }
-            }
-            Msg::CreateMemoryInput(event) => {
-                if let Some(dialog) = self.create_dialog.as_mut()
-                    && let Some(gib) = apply_numeric_input(
-                        &mut dialog.memory_gib_input,
-                        &event,
-                        MIN_MEMORY_GIB,
-                        MAX_MEMORY_GIB,
-                    )
-                {
-                    dialog.memory_mib = gib * 1024;
-                    dialog.name_error = None;
                 }
             }
             Msg::CreateSetDiskGib(disk_gib) => {
                 if let Some(dialog) = self.create_dialog.as_mut() {
-                    let clamped = disk_gib.clamp(MIN_DISK_GIB, MAX_DISK_GIB);
-                    dialog.disk_gib = clamped;
-                    dialog.disk_gib_input = TextInputState::new(clamped.to_string());
-                }
-            }
-            Msg::CreateDiskInput(event) => {
-                if let Some(dialog) = self.create_dialog.as_mut()
-                    && let Some(disk_gib) = apply_numeric_input(
-                        &mut dialog.disk_gib_input,
-                        &event,
-                        MIN_DISK_GIB,
-                        MAX_DISK_GIB,
-                    )
-                {
-                    dialog.disk_gib = disk_gib;
-                    dialog.name_error = None;
+                    dialog.disk_gib = disk_gib.clamp(MIN_DISK_GIB, MAX_DISK_GIB);
                 }
             }
             Msg::CreateToggleEphemeral => {
@@ -1307,7 +1157,7 @@ impl DesktopApp for CrucibleApp {
                     }
                     Ok(())
                 }) {
-                    cmds.extend(self.show_toast("Failed to update folder".into(), Some(err), true));
+                    self.push_toast("Failed to update folder", Some(&err), true, now);
                 }
             }
             Msg::RemoveSharedFolder { vm, tag } => {
@@ -1315,7 +1165,7 @@ impl DesktopApp for CrucibleApp {
                     cfg.shared_folders.retain(|f| f.tag != tag);
                     Ok(())
                 }) {
-                    cmds.extend(self.show_toast("Failed to remove folder".into(), Some(err), true));
+                    self.push_toast("Failed to remove folder", Some(&err), true, now);
                 }
             }
             Msg::CopyMountCommand { tag, readonly } => {
@@ -1324,11 +1174,7 @@ impl DesktopApp for CrucibleApp {
                     "sudo mkdir -p /mnt/{tag} && sudo mount -t virtiofs {opts}{tag} /mnt/{tag}"
                 );
                 cmds.push(AppCommand::CopyClipboard(cmd.clone()));
-                cmds.extend(self.show_toast(
-                    format!("Copied mount command for {tag}"),
-                    Some(cmd),
-                    false,
-                ));
+                self.push_toast(&format!("Copied mount command for {tag}"), None, false, now);
             }
             Msg::MountSharedFolderQga { vm, tag, readonly } => {
                 if let Some(tx) = self.events.clone() {
@@ -1342,11 +1188,7 @@ impl DesktopApp for CrucibleApp {
                     cfg.network.online = !cfg.network.online;
                     Ok(())
                 }) {
-                    cmds.extend(self.show_toast(
-                        "Failed to update network".into(),
-                        Some(err),
-                        true,
-                    ));
+                    self.push_toast("Failed to update network", Some(&err), true, now);
                 }
             }
             Msg::ToggleAutoSsh(vm) => {
@@ -1377,17 +1219,13 @@ impl DesktopApp for CrucibleApp {
                     }
                     Ok(())
                 }) {
-                    cmds.extend(self.show_toast(
-                        "Failed to update SSH forward".into(),
-                        Some(err),
-                        true,
-                    ));
+                    self.push_toast("Failed to update SSH forward", Some(&err), true, now);
                 }
             }
             Msg::CopySshCommand(host_port) => {
                 let cmd = format!("ssh -p {host_port} localhost");
-                cmds.push(AppCommand::CopyClipboard(cmd.clone()));
-                cmds.extend(self.show_toast("Copied SSH command".into(), Some(cmd), false));
+                cmds.push(AppCommand::CopyClipboard(cmd));
+                self.push_toast("Copied SSH command", None, false, now);
             }
             Msg::PortInputEvent(event) => match self.port_input.apply_key(&event) {
                 Some(TextInputAction::Changed) => {
@@ -1401,6 +1239,12 @@ impl DesktopApp for CrucibleApp {
                     if let Some(vm) = self.prefs_dialog.as_ref().map(|p| p.vm.clone()) {
                         cmds.extend(self.add_port_forward_from_input(&vm));
                     }
+                }
+                Some(TextInputAction::Copy(s) | TextInputAction::Cut(s)) => {
+                    cmds.push(AppCommand::CopyClipboard(s));
+                }
+                Some(TextInputAction::RequestPaste) => {
+                    cmds.push(AppCommand::RequestClipboardPaste(DesktopWindow));
                 }
                 None => {}
             },
@@ -1418,11 +1262,7 @@ impl DesktopApp for CrucibleApp {
                         .retain(|p| !(p.host_port == host_port && p.protocol == protocol));
                     Ok(())
                 }) {
-                    cmds.extend(self.show_toast(
-                        "Failed to remove port forward".into(),
-                        Some(err),
-                        true,
-                    ));
+                    self.push_toast("Failed to remove port forward", Some(&err), true, now);
                 }
             }
 
@@ -1449,7 +1289,7 @@ impl DesktopApp for CrucibleApp {
                     .collect::<Vec<_>>()
                     .join("\n");
                 cmds.push(AppCommand::CopyClipboard(text));
-                cmds.extend(self.show_toast("Copied serial console log".into(), None, false));
+                self.push_toast("Copied serial console log", None, false, now);
             }
 
             // ── Embedded viewport & display controls ────────────────────────
@@ -1464,11 +1304,6 @@ impl DesktopApp for CrucibleApp {
             Msg::ToggleFullscreen => {
                 self.active_menu = None;
                 self.fullscreen = !self.fullscreen;
-                self.fullscreen_bar_revealed = false;
-                self.fullscreen_bar_hovered = false;
-                self.fullscreen_bar_anim.snap(false, now);
-                cmds.push(AppCommand::CancelTimer(GuiTimer::FullscreenBarReveal));
-                cmds.push(AppCommand::CancelTimer(GuiTimer::FullscreenBarHide));
                 cmds.push(AppCommand::SetFullscreen(DesktopWindow, self.fullscreen));
                 if self.fullscreen
                     && let Some(vm) = self.active_vm()
@@ -1487,26 +1322,6 @@ impl DesktopApp for CrucibleApp {
                     ))));
                 }
             }
-            Msg::SetFullscreenBarRevealed(entered) => {
-                self.fullscreen_bar_hovered = entered;
-                if !self.fullscreen {
-                    return cmds;
-                }
-                if entered {
-                    cmds.push(AppCommand::CancelTimer(GuiTimer::FullscreenBarHide));
-                    if self.fullscreen_bar_revealed {
-                        self.fullscreen_bar_anim.set_visible(true, now);
-                    } else {
-                        cmds.push(AppCommand::ScheduleTimer {
-                            tag: GuiTimer::FullscreenBarReveal,
-                            delay: FULLSCREEN_BAR_REVEAL_DELAY,
-                        });
-                    }
-                } else {
-                    cmds.push(AppCommand::CancelTimer(GuiTimer::FullscreenBarReveal));
-                    self.reconcile_fullscreen_bar_hide(&mut cmds);
-                }
-            }
             Msg::SetFixedResolution(w, h) => {
                 self.active_menu = None;
                 if let Some(vm) = self.active_vm_name().map(str::to_owned) {
@@ -1517,7 +1332,7 @@ impl DesktopApp for CrucibleApp {
                 self.active_menu = None;
                 if let Some(vm) = self.active_vm_name() {
                     self.viewports.send_key_chord(vm, preset.evdev_codes());
-                    cmds.extend(self.show_toast(format!("Sent {}", preset.label()), None, false));
+                    self.push_toast(&format!("Sent {}", preset.label()), None, false, now);
                 }
             }
             Msg::GrabViewport { vm, lock_pointer } => {
@@ -1568,42 +1383,10 @@ impl DesktopApp for CrucibleApp {
 
             // ── Toast ───────────────────────────────────────────────────────
             Msg::DismissToast => {
-                self.toast = None;
-                cmds.push(AppCommand::CancelTimer(GuiTimer::ToastDismiss));
+                self.toasts.dismiss_current_at(now);
             }
         }
         cmds
-    }
-
-    fn on_timer(
-        &mut self,
-        tag: Self::Timer,
-        now: Instant,
-    ) -> Vec<AppCommand<DesktopWindow, Self::Timer>> {
-        match tag {
-            GuiTimer::ToastDismiss => {
-                self.toast = None;
-                vec![AppCommand::Redraw(DesktopWindow)]
-            }
-            GuiTimer::FullscreenBarReveal => {
-                if self.fullscreen {
-                    self.fullscreen_bar_revealed = true;
-                    self.fullscreen_bar_anim.set_visible(true, now);
-                }
-                vec![AppCommand::Redraw(DesktopWindow)]
-            }
-            GuiTimer::FullscreenBarHide => {
-                if self.fullscreen && self.active_menu.is_none() && self.prefs_dialog.is_none() {
-                    self.fullscreen_bar_revealed = false;
-                    self.fullscreen_bar_anim.set_visible(false, now);
-                }
-                vec![AppCommand::Redraw(DesktopWindow)]
-            }
-        }
-    }
-
-    fn is_animating(&self, now: Instant) -> bool {
-        self.fullscreen && !self.fullscreen_bar_anim.is_settled(now)
     }
 
     fn on_raw_input(
@@ -1611,7 +1394,7 @@ impl DesktopApp for CrucibleApp {
         event: RawInputEvent,
         _now: Instant,
     ) -> Vec<AppCommand<DesktopWindow, Self::Timer>> {
-        let active_vm = match &self.page {
+        let active_vm = match self.nav.current() {
             ViewPage::Vm(name) => Some(name.as_str()),
             ViewPage::Library => None,
         };
@@ -1635,7 +1418,7 @@ impl DesktopApp for CrucibleApp {
     fn on_file_drop(
         &mut self,
         event: FileDropEvent,
-        _now: Instant,
+        now: Instant,
     ) -> Vec<AppCommand<DesktopWindow, Self::Timer>> {
         let mut cmds = vec![AppCommand::Redraw(DesktopWindow)];
         match event {
@@ -1647,35 +1430,13 @@ impl DesktopApp for CrucibleApp {
             }
             FileDropEvent::Dropped { paths, .. } => {
                 self.drop_hover = false;
-                cmds.extend(self.handle_dropped_paths(paths));
+                cmds.extend(self.handle_dropped_paths(paths, now));
             }
         }
         cmds
     }
 
     fn on_layout(&mut self, frame: &BuiltFrame<Self::Message>, scale: f32, _now: Instant) {
-        if frame.content_size.0 > 0.0 && frame.content_size.1 > 0.0 {
-            self.window_size = frame.content_size;
-        }
-
-        // Cache trigger rectangles so anchored popover menus align cleanly.
-        self.menu_trigger_rects.clear();
-        for key in [
-            view::display_menu_trigger_key(),
-            view::send_keys_trigger_key(),
-            view::power_menu_trigger_key(),
-        ] {
-            if let Some(rect) = frame.rect_of(key) {
-                self.menu_trigger_rects.insert(key, rect);
-            }
-        }
-        for vm in &self.vms {
-            let key = view::card_menu_trigger_key(&vm.config.name);
-            if let Some(rect) = frame.rect_of(key) {
-                self.menu_trigger_rects.insert(key, rect);
-            }
-        }
-
         if let Some(vm_name) = self.active_vm_name().map(str::to_owned)
             && let Some(rect) = frame.rect_of(view::viewport_surface_key(&vm_name))
         {
@@ -1685,7 +1446,7 @@ impl DesktopApp for CrucibleApp {
 }
 
 impl CrucibleApp {
-    fn submit_create_dialog(&mut self) -> Vec<AppCommand<DesktopWindow, GuiTimer>> {
+    fn submit_create_dialog(&mut self) -> Vec<AppCommand<DesktopWindow, ()>> {
         let Some(dialog) = self.create_dialog.as_mut() else {
             return Vec::new();
         };
@@ -1701,46 +1462,9 @@ impl CrucibleApp {
             return Vec::new();
         };
 
-        let Ok(vcpus) = dialog.vcpus_input.value.parse::<u32>() else {
-            dialog.name_error = Some(format!("CPUs must be between {MIN_VCPUS} and {MAX_VCPUS}."));
-            return Vec::new();
-        };
-        if !(MIN_VCPUS..=MAX_VCPUS).contains(&vcpus) {
-            dialog.name_error = Some(format!("CPUs must be between {MIN_VCPUS} and {MAX_VCPUS}."));
-            return Vec::new();
-        }
-        let Ok(mem_gib) = dialog.memory_gib_input.value.parse::<u64>() else {
-            dialog.name_error = Some(format!(
-                "Memory must be between {MIN_MEMORY_GIB} and {MAX_MEMORY_GIB} GiB."
-            ));
-            return Vec::new();
-        };
-        if !(MIN_MEMORY_GIB..=MAX_MEMORY_GIB).contains(&mem_gib) {
-            dialog.name_error = Some(format!(
-                "Memory must be between {MIN_MEMORY_GIB} and {MAX_MEMORY_GIB} GiB."
-            ));
-            return Vec::new();
-        }
-        let disk_gib = if dialog.mode == CreationMode::InstallFromIso {
-            let Ok(d) = dialog.disk_gib_input.value.parse::<u64>() else {
-                dialog.name_error = Some(format!(
-                    "Disk must be between {MIN_DISK_GIB} and {MAX_DISK_GIB} GiB."
-                ));
-                return Vec::new();
-            };
-            if !(MIN_DISK_GIB..=MAX_DISK_GIB).contains(&d) {
-                dialog.name_error = Some(format!(
-                    "Disk must be between {MIN_DISK_GIB} and {MAX_DISK_GIB} GiB."
-                ));
-                return Vec::new();
-            }
-            d
-        } else {
-            dialog.disk_gib
-        };
-        dialog.vcpus = vcpus;
-        dialog.memory_mib = mem_gib * 1024;
-        dialog.disk_gib = disk_gib;
+        let vcpus = dialog.vcpus.clamp(MIN_VCPUS, MAX_VCPUS);
+        let mem_gib = (dialog.memory_mib / 1024).clamp(MIN_MEMORY_GIB, MAX_MEMORY_GIB);
+        let disk_gib = dialog.disk_gib.clamp(MIN_DISK_GIB, MAX_DISK_GIB);
 
         let params = CreateVmParams {
             name: if name.is_empty() {
@@ -1769,10 +1493,7 @@ impl CrucibleApp {
         Vec::new()
     }
 
-    fn add_port_forward_from_input(
-        &mut self,
-        vm: &str,
-    ) -> Vec<AppCommand<DesktopWindow, GuiTimer>> {
+    fn add_port_forward_from_input(&mut self, vm: &str) -> Vec<AppCommand<DesktopWindow, ()>> {
         let spec = self.port_input.value.trim().to_owned();
         if spec.is_empty() {
             return Vec::new();
@@ -1834,65 +1555,6 @@ pub fn derive_vm_name(path: &Path) -> String {
     };
     out.truncate(48);
     out.trim_end_matches(['-', '_']).to_owned()
-}
-
-/// Apply a key event to a digit-only numeric stepper field, normalizing
-/// values above `max` (or overflowing) immediately and values below `min`
-/// (or empty) on `Submit` so displayed text never diverges from stored values.
-fn apply_numeric_input<T>(
-    input: &mut TextInputState,
-    event: &InputEvent,
-    min: T,
-    max: T,
-) -> Option<T>
-where
-    T: Copy + Ord + std::str::FromStr + ToString,
-{
-    let act = input.apply_key(event);
-    input.value.retain(|c| c.is_ascii_digit());
-    input.cursor = input.cursor.min(input.value.len());
-    let is_submit = matches!(act, Some(TextInputAction::Submit));
-    if !matches!(
-        act,
-        Some(TextInputAction::Changed | TextInputAction::Submit)
-    ) {
-        return None;
-    }
-    if input.value.is_empty() {
-        if is_submit {
-            let s = min.to_string();
-            input.cursor = s.len();
-            input.value = s;
-            return Some(min);
-        }
-        return None;
-    }
-    match input.value.parse::<T>() {
-        Ok(n) if n > max => {
-            let s = max.to_string();
-            input.cursor = s.len();
-            input.value = s;
-            Some(max)
-        }
-        Ok(n) if n < min => {
-            if is_submit {
-                let s = min.to_string();
-                input.cursor = s.len();
-                input.value = s;
-                Some(min)
-            } else {
-                None
-            }
-        }
-        Ok(n) => Some(n),
-        Err(_) => {
-            // Digit-only string failed to parse => integer overflow: clamp to max.
-            let s = max.to_string();
-            input.cursor = s.len();
-            input.value = s;
-            Some(max)
-        }
-    }
 }
 
 /// Derive a valid `virtiofs` mount tag from a host directory path.

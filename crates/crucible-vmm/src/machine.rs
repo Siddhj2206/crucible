@@ -23,6 +23,7 @@ use crate::boot::{
     KVM_IDENTITY_MAP_ADDR, KVM_TSS_ADDR, configure_vcpu_for_linux_64bit, load_linux_bzimage,
 };
 use crate::cua::FrameSurface;
+use crate::display_proto::DisplayServer;
 use crate::error::{Result, VmmError};
 use crate::firmware::{AcpiPm, CMOS_DATA_PORT, CMOS_INDEX_PORT, CmosRtc, FwCfg, OVMF_DEBUG_PORT};
 use crate::kvm::{GuestOsFamily, IrqRouter, build_vcpu_cpuid, map_kvm_err};
@@ -32,7 +33,9 @@ use crate::pflash::CfiPflash01;
 use crate::serial::{COM1_IRQ, COM1_PORT_BASE, COM1_PORT_END, Serial16550};
 use crate::virtio::blk::VirtioBlk;
 use crate::virtio::gpu::VirtioGpu;
+use crate::virtio::input::{VirtioInput, VirtioInputKind, VirtioInputMux};
 use crate::virtio::scsi::VirtioScsiCdrom;
+use crate::virtio::vhost_pci::{VhostPciDevice, derive_vm_mac};
 use crate::virtio::{VirtioMmioBus, VirtioRng};
 
 const FOUR_GIB: u64 = 0x1_0000_0000;
@@ -84,6 +87,13 @@ pub enum BootSource {
     },
 }
 
+/// A `vhost-user` shared folder (`virtiofsd`) endpoint.
+#[derive(Debug, Clone)]
+pub struct SharedFsSpec {
+    pub tag: String,
+    pub socket_path: PathBuf,
+}
+
 /// Configuration for a Crucible native VMM instance.
 #[derive(Debug, Clone)]
 pub struct VmSpec {
@@ -96,6 +106,16 @@ pub struct VmSpec {
     pub display_size: (u32, u32),
     pub disks: Vec<DiskSpec>,
     pub cdrom_iso: Option<PathBuf>,
+    /// Optional `display.sock` path (`AF_UNIX` `SOCK_SEQPACKET`) for Triton GUI.
+    pub display_socket: Option<PathBuf>,
+    /// Optional `passt --vhost-user` socket path (`virtio-net`).
+    pub vhost_net_socket: Option<PathBuf>,
+    /// Optional VM name used to derive a stable guest MAC address.
+    pub vm_name: Option<String>,
+    /// Optional `virtiofsd` vhost-user shared folders (`virtio-fs`).
+    pub shared_fs: Vec<SharedFsSpec>,
+    /// Optional guest CID (>= 3) for kernel `/dev/vhost-vsock`.
+    pub vsock_cid: Option<u64>,
 }
 
 /// Stop condition for deterministic runs and automated tests.
@@ -187,11 +207,29 @@ impl SharedPlatform {
     }
 }
 
+/// Thread-safe handle to request clean VM shutdown/reset from signal handlers or `vmm.sock`.
+#[derive(Clone)]
+pub struct VmmControlHandle {
+    platform: Arc<SharedPlatform>,
+}
+
+impl VmmControlHandle {
+    pub fn request_shutdown(&self) {
+        self.platform.request_stop(StopReason::Shutdown);
+    }
+
+    pub fn request_reset(&self) {
+        self.platform.request_stop(StopReason::Reset);
+    }
+}
+
 /// Crucible's multi-vCPU native Rust KVM Virtual Machine Monitor runtime.
 pub struct VmmMachine {
     _kvm: Kvm,
     _vm: Arc<VmFd>,
     _pflash_code: Option<GuestMemory>,
+    _display_server: Option<DisplayServer>,
+    input_mux: Option<VirtioInputMux>,
     vcpus: Vec<VcpuFd>,
     platform: Arc<SharedPlatform>,
 }
@@ -267,11 +305,65 @@ impl VmmMachine {
             let (slot, _) = pci_bus.add_virtio_device(0x01, 0x00, Box::new(cdrom));
             boot_paths.push(format!("/pci@i0cf8/scsi@{slot:x}/channel@0/disk@0,0"));
         }
+        let mut display_server = None;
+        let mut input_mux = None;
+
         if spec.enable_gpu {
-            let gpu = VirtioGpu::new(disp_w.max(64), disp_h.max(64), Arc::clone(&surface));
+            let (kbd, kbd_h) = VirtioInput::new(VirtioInputKind::Keyboard)?;
+            let (tab, tab_h) = VirtioInput::new(VirtioInputKind::Tablet)?;
+            let (ms, ms_h) = VirtioInput::new(VirtioInputKind::Mouse)?;
+            let mux = VirtioInputMux::new(kbd_h, tab_h, ms_h);
+
+            let (mut gpu, gpu_handle) = VirtioGpu::new_with_handle(
+                disp_w.max(64),
+                disp_h.max(64),
+                Arc::clone(&surface),
+                None,
+            );
+            if let Some(sock_path) = &spec.display_socket {
+                let (srv, sink) = DisplayServer::start(
+                    sock_path.clone(),
+                    (disp_w.max(64), disp_h.max(64)),
+                    mux.clone(),
+                    gpu_handle,
+                )?;
+                gpu.set_event_sink(sink);
+                display_server = Some(srv);
+            }
+
             // Class 0x03 / Subclass 0x80 = non-VGA Display Controller (`virtio-gpu-pci`),
             // so OVMF binds `VirtioGpuDxe` directly instead of legacy `QemuVideoDxe`.
             pci_bus.add_virtio_device(0x03, 0x80, Box::new(gpu));
+            // Class 0x09 / Subclass 0x80 = Input Device Controller (`virtio-input-pci`)
+            pci_bus.add_virtio_device(0x09, 0x80, Box::new(kbd));
+            pci_bus.add_virtio_device(0x09, 0x80, Box::new(tab));
+            pci_bus.add_virtio_device(0x09, 0x80, Box::new(ms));
+            input_mux = Some(mux);
+        }
+
+        if let Some(net_sock) = &spec.vhost_net_socket {
+            let (slot, bar, irq) = pci_bus.alloc_slot_bar_irq();
+            let mac = derive_vm_mac(spec.vm_name.as_deref().unwrap_or("crucible"));
+            let net = VhostPciDevice::new_vhost_user_net(slot, bar, irq, net_sock, mac)?;
+            pci_bus.add_endpoint(Box::new(net));
+        }
+
+        for fs_spec in &spec.shared_fs {
+            let (slot, bar, irq) = pci_bus.alloc_slot_bar_irq();
+            let fs_dev = VhostPciDevice::new_vhost_user_fs(
+                slot,
+                bar,
+                irq,
+                &fs_spec.socket_path,
+                &fs_spec.tag,
+            )?;
+            pci_bus.add_endpoint(Box::new(fs_dev));
+        }
+
+        if let Some(cid) = spec.vsock_cid {
+            let (slot, bar, irq) = pci_bus.alloc_slot_bar_irq();
+            let vsock = VhostPciDevice::new_vhost_vsock(slot, bar, irq, memory.mmap_arc(), cid)?;
+            pci_bus.add_endpoint(Box::new(vsock));
         }
         if spec.enable_rng {
             if matches!(spec.boot, BootSource::LinuxDirect { .. }) {
@@ -445,9 +537,21 @@ impl VmmMachine {
             _kvm: kvm,
             _vm: vm,
             _pflash_code: pflash_code,
+            _display_server: display_server,
+            input_mux,
             vcpus,
             platform,
         })
+    }
+
+    pub fn control_handle(&self) -> VmmControlHandle {
+        VmmControlHandle {
+            platform: Arc::clone(&self.platform),
+        }
+    }
+
+    pub fn input_mux(&self) -> Option<&VirtioInputMux> {
+        self.input_mux.as_ref()
     }
 
     pub fn surface(&self) -> Arc<FrameSurface> {
@@ -830,6 +934,11 @@ mod tests {
             display_size: (1280, 720),
             disks: Vec::new(),
             cdrom_iso: None,
+            display_socket: None,
+            vhost_net_socket: None,
+            vm_name: None,
+            shared_fs: Vec::new(),
+            vsock_cid: None,
         })
         .expect("create KVM VM");
 
@@ -862,6 +971,11 @@ mod tests {
             display_size: (1280, 720),
             disks: Vec::new(),
             cdrom_iso: None,
+            display_socket: None,
+            vhost_net_socket: None,
+            vm_name: None,
+            shared_fs: Vec::new(),
+            vsock_cid: None,
         })
         .expect("create Linux KVM VM");
 
@@ -918,6 +1032,11 @@ mod tests {
             display_size: (1280, 720),
             disks: Vec::new(),
             cdrom_iso: find_host_iso(),
+            display_socket: Some(dir.path().join("display.sock")),
+            vhost_net_socket: None,
+            vm_name: Some("ovmf-test".into()),
+            shared_fs: Vec::new(),
+            vsock_cid: None,
         })
         .expect("create 4-vCPU UEFI KVM VM with pflash, VirtIO-SCSI CD-ROM & VirtIO-GPU");
 

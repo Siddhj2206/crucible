@@ -240,6 +240,16 @@ impl RuntimePaths {
         self.dir.join("qmp.sock")
     }
 
+    /// Crucible native VMM display socket (`display.sock`, `SOCK_SEQPACKET` + `SCM_RIGHTS`).
+    pub fn display_socket(&self) -> PathBuf {
+        self.dir.join("display.sock")
+    }
+
+    /// Crucible native VMM control socket (`vmm.sock`).
+    pub fn vmm_socket(&self) -> PathBuf {
+        self.dir.join("vmm.sock")
+    }
+
     /// Serial console Unix socket (`serial.sock`).
     pub fn serial_socket(&self) -> PathBuf {
         self.dir.join("serial.sock")

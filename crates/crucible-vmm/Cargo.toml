@@ -16,6 +16,7 @@ kvm-ioctls = "0.25"
 libc.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+vhost = { version = "0.18", features = ["vhost-user-frontend", "vhost-kern", "vhost-vsock"] }
 vm-memory = { version = "0.18", features = ["backend-mmap"] }
 vmm-sys-util = "0.15"
 

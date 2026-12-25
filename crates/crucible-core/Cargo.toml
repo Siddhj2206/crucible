@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+crucible-vmm.workspace = true
 libc.workspace = true
 png.workspace = true
 serde.workspace = true

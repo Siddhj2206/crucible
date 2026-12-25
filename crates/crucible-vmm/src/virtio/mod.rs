@@ -1,10 +1,13 @@
 pub mod blk;
 pub mod gpu;
+pub mod input;
 pub mod pci;
 pub mod scsi;
+pub mod vhost_pci;
 
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::RawFd;
 
 use crate::error::Result;
 use crate::memory::GuestMemory;
@@ -25,6 +28,8 @@ pub const VIRTIO_DEVICE_RNG: u32 = 4;
 pub const VIRTIO_DEVICE_SCSI: u32 = 8;
 pub const VIRTIO_DEVICE_GPU: u32 = 16;
 pub const VIRTIO_DEVICE_INPUT: u32 = 18;
+pub const VIRTIO_DEVICE_VSOCK: u32 = 19;
+pub const VIRTIO_DEVICE_FS: u32 = 26;
 
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 pub const VIRTQ_DESC_F_NEXT: u16 = 1;
@@ -121,6 +126,15 @@ impl VirtQueue {
     }
 }
 
+/// Signals returned by [`VirtioDevice::poll_host_events`] after handling a host wake.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HostEventWake {
+    /// Bitmask of virtqueue indices that need an interrupt (`1 << qidx`).
+    pub queue_irqs: u8,
+    /// Set to `true` to bump `config_generation` and fire a config-change IRQ.
+    pub config_changed: bool,
+}
+
 /// Trait implemented by VirtIO 1.1+ devices plugged into MMIO or PCI transports.
 pub trait VirtioDevice: Send {
     fn device_id(&self) -> u32;
@@ -136,6 +150,19 @@ pub trait VirtioDevice: Send {
     fn config_write(&mut self, _offset: u64, _data: &[u8]) {}
     /// Resets device state when the guest writes 0 to `device_status`.
     fn reset(&mut self) {}
+    /// Optional non-blocking `EventFd` raw descriptor that wakes the PCI worker
+    /// thread when host-side events (input, display resize) need guest delivery.
+    fn host_wake_fd(&self) -> Option<RawFd> {
+        None
+    }
+    /// Handles a host-side wake event from [`Self::host_wake_fd`].
+    fn poll_host_events(
+        &mut self,
+        _queues: &mut [VirtQueue],
+        _mem: &GuestMemory,
+    ) -> Result<HostEventWake> {
+        Ok(HostEventWake::default())
+    }
     /// Processes newly queued descriptors on `queue_idx`. Returns `true` if an IRQ should fire.
     fn process_queue(
         &mut self,

@@ -50,6 +50,7 @@ const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 
 const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 const EPOLL_TOKEN_STOP: u64 = u64::MAX;
+const EPOLL_TOKEN_HOST_EVENT: u64 = u64::MAX - 1;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct MsixEntry {
@@ -96,6 +97,32 @@ impl VirtioDeviceState {
         } else if let Ok((gsi, irqfd)) = irqs.allocate_msi_irqfd(addr, entry.msg_data) {
             self.msix_bindings[idx] = Some(MsixBinding { gsi, irqfd });
         }
+    }
+
+    fn signal_config_irq(&mut self, msix_enabled: bool, msix_func_masked: bool, irqs: &IrqRouter) {
+        self.config_generation = self.config_generation.wrapping_add(1);
+        if msix_enabled {
+            let vec = self.msix_config_vector;
+            if vec != VIRTIO_MSI_NO_VECTOR && usize::from(vec) < MSIX_MAX_VECTORS {
+                let idx = usize::from(vec);
+                let entry = self.msix_table[idx];
+                if msix_func_masked || (entry.vector_ctrl & 1) != 0 {
+                    self.msix_pba |= 1u64 << vec;
+                    return;
+                }
+                if let Some(binding) = &self.msix_bindings[idx] {
+                    let _ = binding.irqfd.write(1);
+                    return;
+                }
+                let addr = (u64::from(entry.msg_addr_hi) << 32) | u64::from(entry.msg_addr_lo);
+                if addr != 0 {
+                    let _ = irqs.signal_msi(addr, entry.msg_data);
+                }
+            }
+            return;
+        }
+        self.isr_status |= 0x02;
+        let _ = irqs.pulse_irq(self.irq);
     }
 
     fn signal_queue_irq(
@@ -314,6 +341,23 @@ impl VirtioPciDevice {
             return false;
         }
 
+        let host_wake_fd = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device
+            .host_wake_fd();
+        if let Some(hfd) = host_wake_fd {
+            let mut hev = libc::epoll_event {
+                events: libc::EPOLLIN as u32,
+                u64: EPOLL_TOKEN_HOST_EVENT,
+            };
+            // SAFETY: `epoll_fd` and `hfd` are valid fds owned for the worker's lifetime.
+            let _ = unsafe {
+                libc::epoll_ctl(epoll_fd.as_raw_fd(), libc::EPOLL_CTL_ADD, hfd, &mut hev)
+            };
+        }
+
         let ep_raw = epoll_fd.as_raw_fd();
         let state = Arc::clone(&self.state);
         let mem_clone = Arc::clone(mem);
@@ -341,6 +385,37 @@ impl VirtioPciDevice {
                     for ev in &events[..n as usize] {
                         if ev.u64 == EPOLL_TOKEN_STOP {
                             return;
+                        }
+                        if ev.u64 == EPOLL_TOKEN_HOST_EVENT {
+                            if let Some(hfd) = host_wake_fd {
+                                let mut counter = 0u64;
+                                // SAFETY: `hfd` is a valid non-blocking EventFd; `counter` is 8 bytes.
+                                let _ = unsafe {
+                                    libc::read(
+                                        hfd,
+                                        (&mut counter as *mut u64).cast::<libc::c_void>(),
+                                        8,
+                                    )
+                                };
+                            }
+                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            let wake = {
+                                let VirtioDeviceState { device, queues, .. } = &mut *guard;
+                                device
+                                    .poll_host_events(queues, &mem_clone)
+                                    .unwrap_or_default()
+                            };
+                            let msix_on = msix_enabled.load(Ordering::Acquire);
+                            let msix_masked = msix_func_masked.load(Ordering::Acquire);
+                            if wake.config_changed {
+                                guard.signal_config_irq(msix_on, msix_masked, &irqs_clone);
+                            }
+                            for qidx in 0..8 {
+                                if (wake.queue_irqs & (1 << qidx)) != 0 {
+                                    guard.signal_queue_irq(qidx, msix_on, msix_masked, &irqs_clone);
+                                }
+                            }
+                            continue;
                         }
                         let qidx = (ev.u64 & 0xffff) as usize;
                         let fd = (ev.u64 >> 32) as i32;

@@ -7,6 +7,7 @@
 pub mod acpi;
 pub mod boot;
 pub mod cua;
+pub mod display_proto;
 pub mod error;
 pub mod firmware;
 pub mod kvm;
@@ -24,4 +25,7 @@ pub use cua::{
 };
 pub use error::{Result, VmmError};
 pub use kvm::GuestOsFamily;
-pub use machine::{BootSource, DiskSpec, RunBudget, StopReason, VmRunSummary, VmSpec, VmmMachine};
+pub use machine::{
+    BootSource, DiskSpec, RunBudget, SharedFsSpec, StopReason, VmRunSummary, VmSpec,
+    VmmControlHandle, VmmMachine,
+};

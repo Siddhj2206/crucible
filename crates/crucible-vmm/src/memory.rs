@@ -7,6 +7,7 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
 
 use vm_memory::{
     Address, Bytes, FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryMmap,
@@ -37,7 +38,7 @@ pub const HIGH_RAM_START: u64 = 0x1_0000_0000;
 /// - High RAM: GPA `0x1_0000_0000 .. 0x1_0000_0000 + high_ram_size()` (memfd offset `low_ram_size()`)
 pub struct GuestMemory {
     fd: OwnedFd,
-    mmap: GuestMemoryMmap,
+    mmap: Arc<GuestMemoryMmap>,
     size: usize,
 }
 
@@ -110,12 +111,21 @@ impl GuestMemory {
             }
         }
 
-        Ok(Self { fd, mmap, size })
+        Ok(Self {
+            fd,
+            mmap: Arc::new(mmap),
+            size,
+        })
     }
 
     /// Returns the underlying `rust-vmm` `GuestMemoryMmap` for `virtio-queue` & `vhost`.
     pub fn mmap(&self) -> &GuestMemoryMmap {
         &self.mmap
+    }
+
+    /// Returns a cloned `Arc<GuestMemoryMmap>` for `vhost-kern` backends (`vhost-vsock`).
+    pub fn mmap_arc(&self) -> Arc<GuestMemoryMmap> {
+        Arc::clone(&self.mmap)
     }
 
     pub fn size(&self) -> usize {

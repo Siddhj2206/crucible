@@ -230,6 +230,31 @@ pub enum Command {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
+
+    /// Run Crucible's native Rust KVM VMM worker for a VM (UEFI + VirtIO + display.sock).
+    VmmWorker {
+        /// VM name (used for runtime sockets, NVRAM, and MAC derivation).
+        #[arg(long)]
+        vm: String,
+        /// Bootable ISO image attached as VirtIO-SCSI CD-ROM.
+        #[arg(long)]
+        iso: Option<PathBuf>,
+        /// Primary raw disk image attached as VirtIO-Blk.
+        #[arg(long)]
+        disk: Option<PathBuf>,
+        /// Number of vCPUs.
+        #[arg(long, default_value_t = DEFAULT_VCPUS)]
+        vcpus: u32,
+        /// Guest RAM in MiB.
+        #[arg(long, default_value_t = DEFAULT_MEMORY_MIB as u32)]
+        memory_mib: u32,
+        /// Optional `passt --vhost-user` socket path (`virtio-net`).
+        #[arg(long)]
+        passt_sock: Option<PathBuf>,
+        /// Optional guest CID (>= 3) for kernel `/dev/vhost-vsock`.
+        #[arg(long)]
+        vsock_cid: Option<u64>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -357,6 +382,15 @@ fn run_command(cli: Cli) -> crucible_core::Result<u8> {
         Command::Console { vm, tail, follow } => cmd_console(&vm, tail, follow, as_json),
         Command::Screenshot { vm, output } => cmd_screenshot(&vm, output, as_json),
         Command::Exec { vm, user, cmd } => cmd_exec(&vm, user.as_deref(), &cmd, as_json),
+        Command::VmmWorker {
+            vm,
+            iso,
+            disk,
+            vcpus,
+            memory_mib,
+            passt_sock,
+            vsock_cid,
+        } => cmd_vmm_worker(&vm, iso, disk, vcpus, memory_mib, passt_sock, vsock_cid),
     }
 }
 
@@ -1066,6 +1100,90 @@ fn print_json<T: Serialize>(value: &T) -> crucible_core::Result<()> {
     })?;
     println!("{text}");
     Ok(())
+}
+
+fn cmd_vmm_worker(
+    vm: &str,
+    iso: Option<PathBuf>,
+    disk: Option<PathBuf>,
+    vcpus: u32,
+    memory_mib: u32,
+    passt_sock: Option<PathBuf>,
+    vsock_cid: Option<u64>,
+) -> crucible_core::Result<u8> {
+    let layout = StorageLayout::from_env()?;
+    let runtime = layout.ensure_runtime_dir(vm)?;
+    let _lock = VmLifecycleLock::try_acquire(vm, &runtime)?;
+    let caps = HostCapabilities::probe();
+
+    let ovmf = caps.ovmf.as_ref().ok_or_else(|| {
+        Error::MissingCapability("OVMF UEFI firmware not found (required for native VMM)".into())
+    })?;
+    let vm_paths = layout.vm_paths(vm)?;
+    let vars_path = if vm_paths.dir().is_dir() {
+        vm_paths.ovmf_vars_file()
+    } else {
+        runtime.runtime_ovmf_vars_file()
+    };
+    prepare_ovmf_vars(&ovmf.vars_template, &vars_path, !vm_paths.dir().is_dir())?;
+
+    let mut disks = Vec::new();
+    if let Some(disk_path) = disk {
+        disks.push(crucible_vmm::DiskSpec {
+            path: disk_path,
+            read_only: false,
+            serial: format!("crucible-{vm}"),
+        });
+    }
+
+    let spec = crucible_vmm::VmSpec {
+        vcpus,
+        memory_mib,
+        os_family: crucible_vmm::GuestOsFamily::LinuxKvm,
+        boot: crucible_vmm::BootSource::UefiFirmware {
+            code: ovmf.code.clone(),
+            vars: vars_path,
+            vars_writable: true,
+        },
+        enable_rng: true,
+        enable_gpu: true,
+        display_size: (1280, 800),
+        disks,
+        cdrom_iso: iso,
+        display_socket: Some(runtime.display_socket()),
+        vhost_net_socket: passt_sock,
+        vm_name: Some(vm.to_owned()),
+        shared_fs: Vec::new(),
+        vsock_cid,
+    };
+
+    loop {
+        let mut machine =
+            crucible_vmm::VmmMachine::create(&spec).map_err(|e| Error::CommandFailed {
+                program: "crucible-vmm".into(),
+                message: e.to_string(),
+            })?;
+        let budget = crucible_vmm::RunBudget {
+            max_exits: u64::MAX,
+            timeout: std::time::Duration::from_secs(365 * 24 * 3600),
+            stop_on_serial_contains: None,
+            stop_on_firmware_log_contains: None,
+            stop_on_first_frame: false,
+            trace_firmware_log: false,
+        };
+        let summary = machine.run(&budget).map_err(|e| Error::CommandFailed {
+            program: "crucible-vmm".into(),
+            message: e.to_string(),
+        })?;
+        if summary.stop_reason == crucible_vmm::StopReason::Reset {
+            tracing::info!(vm, "guest requested reset; rebooting native VMM");
+            continue;
+        }
+        break;
+    }
+
+    let _ = fs::remove_file(runtime.display_socket());
+    Ok(exit_code::OK)
 }
 
 fn print_binary(label: &str, info: Option<&crucible_core::BinaryInfo>) {

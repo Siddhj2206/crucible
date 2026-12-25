@@ -292,20 +292,33 @@ impl ViewportManager {
             let Ok(rt) = layout.runtime_paths(name) else {
                 continue;
             };
+            let display_sock = rt.display_socket();
             let qmp_sock = rt.qmp_socket();
-            if !qmp_sock.exists() {
+            let use_native = display_sock.exists();
+            if !use_native && !qmp_sock.exists() {
                 continue;
             }
             let vm_name = name.to_owned();
             let tx_clone = tx.clone();
-            match DbusDisplaySession::connect(qmp_sock, move |event| {
+            let callback = move |event| {
                 let _ = tx_clone.send(GuiEvent::Display {
                     vm: vm_name.clone(),
                     event,
                 });
-            }) {
+            };
+            let session_res = if use_native {
+                DbusDisplaySession::connect_native(display_sock, callback)
+            } else {
+                DbusDisplaySession::connect(qmp_sock, callback)
+            };
+            match session_res {
                 Ok(session) => {
-                    tracing::debug!(vm = name, ?pid, "attached D-Bus display session");
+                    tracing::debug!(
+                        vm = name,
+                        ?pid,
+                        native = use_native,
+                        "attached embedded display session"
+                    );
                     self.sessions.insert(
                         name.to_owned(),
                         VmViewport {

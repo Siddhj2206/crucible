@@ -305,6 +305,20 @@ impl PciBus {
         }
     }
 
+    pub fn alloc_slot_bar_irq(&mut self) -> (u8, u64, u32) {
+        let slot = self.next_slot;
+        self.next_slot = self.next_slot.saturating_add(1);
+        let bar_base = self.next_bar_addr;
+        self.next_bar_addr += VIRTIO_PCI_BAR_SIZE;
+        let irq = self.next_irq;
+        self.next_irq = if self.next_irq >= 15 {
+            10
+        } else {
+            self.next_irq + 1
+        };
+        (slot, bar_base, irq)
+    }
+
     pub fn add_endpoint(&mut self, endpoint: Box<dyn PciEndpoint>) {
         self.endpoints.push(endpoint);
     }

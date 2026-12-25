@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 # internal
 crucible-core = { path = "crates/crucible-core" }
+crucible-vmm = { path = "crates/crucible-vmm" }
 # Triton UI stack (pinned via Cargo.lock)
 triton-design = { git = "https://github.com/projectsolstice/triton.git", branch = "main" }
 triton-engine = { git = "https://github.com/projectsolstice/triton.git", branch = "main" }

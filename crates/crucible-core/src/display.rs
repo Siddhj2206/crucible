@@ -13,14 +13,18 @@
 //! Runs on a dedicated single-threaded `tokio` runtime sleeping on `epoll`
 //! (0% idle CPU when the guest is not drawing or receiving input).
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::PathBuf;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crucible_vmm::display_proto::{
+    DisplayClientMsg, DisplayServerMsg, connect_display_socket, recv_server_msg, send_client_msg,
+};
 use tokio::sync::mpsc;
 use zbus::{Connection, OwnedFd as ZbusOwnedFd, Proxy, interface};
 
@@ -148,9 +152,10 @@ impl RgbaMailbox {
     }
 }
 
-/// Non-blocking handle to an active QEMU D-Bus display session.
+/// Non-blocking handle to an active QEMU D-Bus or Crucible native `display.sock` session.
 pub struct DbusDisplaySession {
     cmd_tx: mpsc::UnboundedSender<DisplayCommand>,
+    native_wake_fd: Option<Arc<OwnedFd>>,
     rgba_mailbox: Arc<RgbaMailbox>,
     thread: Option<JoinHandle<()>>,
 }
@@ -187,6 +192,64 @@ impl DbusDisplaySession {
             })?;
         Ok(Self {
             cmd_tx,
+            native_wake_fd: None,
+            rgba_mailbox,
+            thread: Some(thread),
+        })
+    }
+
+    /// Spawn a background display session attached directly to Crucible native VMM's
+    /// `display.sock` (`AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` `memfd` / `DMA-BUF`).
+    pub fn connect_native<F>(display_socket: PathBuf, on_event: F) -> Result<Self>
+    where
+        F: Fn(DisplayEvent) + Send + Sync + 'static,
+    {
+        #[allow(
+            unsafe_code,
+            reason = "eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) wakes native display poll loop"
+        )]
+        // SAFETY: Standard Linux `eventfd` syscall with valid flags.
+        let raw_wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw_wake < 0 {
+            return Err(Error::Protocol {
+                protocol: "native-display",
+                message: format!("eventfd failed: {}", std::io::Error::last_os_error()),
+            });
+        }
+        #[allow(
+            unsafe_code,
+            reason = "take ownership of newly created eventfd descriptor"
+        )]
+        // SAFETY: `raw_wake` is a valid newly created eventfd.
+        let wake_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_wake) });
+        let wake_worker = Arc::clone(&wake_fd);
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let on_event: Arc<dyn Fn(DisplayEvent) + Send + Sync> = Arc::new(on_event);
+        let rgba_mailbox = Arc::new(RgbaMailbox::default());
+        let mailbox_worker = Arc::clone(&rgba_mailbox);
+
+        let thread = thread::Builder::new()
+            .name("crucible-native-display".into())
+            .spawn(move || {
+                let res = run_native_display_thread(
+                    &display_socket,
+                    wake_worker,
+                    cmd_rx,
+                    Arc::clone(&on_event),
+                    mailbox_worker,
+                );
+                let reason = res.err().map(|e| e.to_string());
+                on_event(DisplayEvent::Disconnected { reason });
+            })
+            .map_err(|e| Error::CommandFailed {
+                program: "crucible-native-display".into(),
+                message: format!("failed to spawn native display thread: {e}"),
+            })?;
+
+        Ok(Self {
+            cmd_tx,
+            native_wake_fd: Some(wake_fd),
             rgba_mailbox,
             thread: Some(thread),
         })
@@ -198,23 +261,281 @@ impl DbusDisplaySession {
         self.rgba_mailbox.take()
     }
 
-    /// Send an input or resize command to QEMU without blocking the GUI thread.
+    /// Send an input or resize command to the VM without blocking the GUI thread.
     pub fn send(&self, cmd: DisplayCommand) {
         let _ = self.cmd_tx.send(cmd);
+        if let Some(wake) = &self.native_wake_fd {
+            let one: u64 = 1;
+            #[allow(unsafe_code, reason = "write 8-byte increment to non-blocking eventfd")]
+            // SAFETY: `wake` is a valid eventfd and `one` is an 8-byte stack integer.
+            let _ = unsafe {
+                libc::write(
+                    wake.as_raw_fd(),
+                    (&one as *const u64).cast::<libc::c_void>(),
+                    8,
+                )
+            };
+        }
     }
 
     /// Ask the background session to disconnect without blocking the caller.
     pub fn disconnect(&self) {
-        let _ = self.cmd_tx.send(DisplayCommand::Disconnect);
+        self.send(DisplayCommand::Disconnect);
     }
 }
 
 impl Drop for DbusDisplaySession {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(DisplayCommand::Disconnect);
+        self.disconnect();
         // Detach rather than blocking the GUI thread on drop; the worker exits
-        // promptly via `tokio::select!` upon seeing `Disconnect` or channel close.
+        // promptly upon seeing `Disconnect` or channel close.
         let _ = self.thread.take();
+    }
+}
+
+/// Read-only `mmap` view over a `memfd` received via `SCM_RIGHTS` from `crucible-vmm`.
+struct MappedMemfdScanout {
+    _fd: OwnedFd,
+    ptr: NonNull<u8>,
+    len: usize,
+    width: u32,
+    height: u32,
+}
+
+impl MappedMemfdScanout {
+    fn map(fd: OwnedFd, width: u32, height: u32, stride: u32) -> Option<Self> {
+        let len = (stride as usize).checked_mul(height as usize)?;
+        if len == 0 {
+            return None;
+        }
+        #[allow(
+            unsafe_code,
+            reason = "mmap(PROT_READ, MAP_SHARED) maps zero-copy VMM scanout memfd"
+        )]
+        // SAFETY: `fd` is a valid memfd of at least `len` bytes.
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return None;
+        }
+        let ptr = NonNull::new(mapped.cast::<u8>())?;
+        Some(Self {
+            _fd: fd,
+            ptr,
+            len,
+            width,
+            height,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        #[allow(unsafe_code, reason = "create shared slice over mapped memfd")]
+        // SAFETY: `self.ptr` points to a valid `MAP_SHARED` mapping of `self.len` bytes.
+        unsafe {
+            std::slice::from_raw_parts(self.ptr.as_ptr(), self.len)
+        }
+    }
+}
+
+impl Drop for MappedMemfdScanout {
+    fn drop(&mut self) {
+        #[allow(unsafe_code, reason = "munmap releases scanout memfd mapping")]
+        // SAFETY: `self.ptr` and `self.len` came from `mmap` in `MappedMemfdScanout::map`.
+        unsafe {
+            let _ = libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
+        }
+    }
+}
+
+fn run_native_display_thread(
+    display_socket: &std::path::Path,
+    wake_fd: Arc<OwnedFd>,
+    mut cmd_rx: mpsc::UnboundedReceiver<DisplayCommand>,
+    on_event: Arc<dyn Fn(DisplayEvent) + Send + Sync>,
+    rgba_mailbox: Arc<RgbaMailbox>,
+) -> Result<()> {
+    let sock = connect_display_socket(display_socket).map_err(|e| Error::Protocol {
+        protocol: "native-display",
+        message: format!("connect {} failed: {e}", display_socket.display()),
+    })?;
+    on_event(DisplayEvent::Connected);
+
+    let mut scanout: Option<MappedMemfdScanout> = None;
+    let mut pfds = [
+        libc::pollfd {
+            fd: sock.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+
+    loop {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        #[allow(
+            unsafe_code,
+            reason = "poll waits with 0% idle CPU on display.sock and command eventfd"
+        )]
+        // SAFETY: `pfds` is a valid 2-element `pollfd` array.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(Error::Protocol {
+                protocol: "native-display",
+                message: format!("poll failed: {err}"),
+            });
+        }
+
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            let mut counter = 0u64;
+            #[allow(unsafe_code, reason = "drain non-blocking command wake eventfd")]
+            // SAFETY: `wake_fd` is a valid non-blocking eventfd.
+            let _ = unsafe {
+                libc::read(
+                    wake_fd.as_raw_fd(),
+                    (&mut counter as *mut u64).cast::<libc::c_void>(),
+                    8,
+                )
+            };
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                let wire = match cmd {
+                    DisplayCommand::Disconnect => return Ok(()),
+                    DisplayCommand::KeyPress(evdev) => DisplayClientMsg::Key {
+                        evdev,
+                        pressed: true,
+                    },
+                    DisplayCommand::KeyRelease(evdev) => DisplayClientMsg::Key {
+                        evdev,
+                        pressed: false,
+                    },
+                    DisplayCommand::MousePress(evdev) => DisplayClientMsg::MouseButton {
+                        evdev,
+                        pressed: true,
+                    },
+                    DisplayCommand::MouseRelease(evdev) => DisplayClientMsg::MouseButton {
+                        evdev,
+                        pressed: false,
+                    },
+                    DisplayCommand::MouseAbs { x, y } => DisplayClientMsg::MouseAbs { x, y },
+                    DisplayCommand::MouseRel { dx, dy } => DisplayClientMsg::MouseRel { dx, dy },
+                    DisplayCommand::Scroll120 {
+                        horizontal_120,
+                        vertical_120,
+                    } => DisplayClientMsg::Scroll120 {
+                        h120: horizontal_120,
+                        v120: vertical_120,
+                    },
+                    DisplayCommand::Resize { width, height } => {
+                        DisplayClientMsg::SetDisplayInfo { width, height }
+                    }
+                };
+                if send_client_msg(sock.as_raw_fd(), wire).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+
+        if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            match recv_server_msg(sock.as_raw_fd()) {
+                Ok(None) => return Ok(()),
+                Ok(Some(msg)) => match msg {
+                    DisplayServerMsg::ScanoutMemfd {
+                        fd,
+                        width,
+                        height,
+                        stride,
+                    } => {
+                        if let Some(mapped) = MappedMemfdScanout::map(fd, width, height, stride) {
+                            let rgba = mapped.as_slice().to_vec();
+                            let published = rgba_mailbox.publish(RgbaFrame {
+                                width,
+                                height,
+                                rgba,
+                            });
+                            scanout = Some(mapped);
+                            if published {
+                                on_event(DisplayEvent::RgbaReady);
+                            }
+                        }
+                    }
+                    DisplayServerMsg::ScanoutDmaBuf {
+                        fd,
+                        width,
+                        height,
+                        stride,
+                        offset,
+                        fourcc,
+                        modifier,
+                        y0_top,
+                    } => {
+                        on_event(DisplayEvent::ScanoutDmaBuf(DisplayDmaBuf {
+                            width,
+                            height,
+                            crop: None,
+                            fourcc,
+                            modifier,
+                            y0_top,
+                            planes: vec![DisplayDmaBufPlane { fd, offset, stride }],
+                        }));
+                    }
+                    DisplayServerMsg::Damage(_rect) => {
+                        if let Some(sc) = &scanout {
+                            let rgba = sc.as_slice().to_vec();
+                            if rgba_mailbox.publish(RgbaFrame {
+                                width: sc.width,
+                                height: sc.height,
+                                rgba,
+                            }) {
+                                on_event(DisplayEvent::RgbaReady);
+                            }
+                        }
+                    }
+                    DisplayServerMsg::CursorDefine {
+                        width,
+                        height,
+                        hot_x,
+                        hot_y,
+                        rgba,
+                    } => {
+                        on_event(DisplayEvent::CursorDefine {
+                            width,
+                            height,
+                            hot_x,
+                            hot_y,
+                            rgba,
+                        });
+                    }
+                    DisplayServerMsg::CursorMove { x, y, visible } => {
+                        on_event(DisplayEvent::MouseSet { x, y, visible });
+                    }
+                    DisplayServerMsg::Disabled => {
+                        on_event(DisplayEvent::Disabled);
+                    }
+                },
+                Err(e) => {
+                    return Err(Error::Protocol {
+                        protocol: "native-display",
+                        message: format!("recv failed: {e}"),
+                    });
+                }
+            }
+        }
     }
 }
 

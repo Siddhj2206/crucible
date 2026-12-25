@@ -3,6 +3,11 @@
 //! Loaded at runtime via `dlopen` so Crucible builds with zero `-devel` packages and
 //! gracefully degrades to 2D scanout when `libvirglrenderer` or a host DRM render node
 //! is unavailable.
+//!
+//! All `virgl_renderer_*` C calls execute exclusively on a single dedicated OS thread
+//! (`crucible-virgl-3d`) so EGL context thread-affinity is strictly preserved regardless
+//! of whether commands arrive from the `VirtioPciDevice` epoll worker, a vCPU thread, or
+//! teardown on the main thread (eliminating `EGL_BAD_ACCESS` / libepoxy aborts).
 
 #![allow(
     unsafe_code,
@@ -12,7 +17,9 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 
 use vmm_sys_util::eventfd::EventFd;
 
@@ -311,8 +318,6 @@ impl VirglLib {
                 candidates.push(c);
             }
         }
-        // Fallback: scan `/nix/store/*-virglrenderer-*/lib/libvirglrenderer.so.1` so
-        // Nix-packaged virglrenderer works out of the box on atomic/immutable Linux hosts.
         if let Ok(entries) = std::fs::read_dir("/nix/store") {
             let mut nix_matches: Vec<PathBuf> = entries
                 .flatten()
@@ -442,7 +447,7 @@ unsafe extern "C" fn cb_write_fence(cookie: *mut c_void, fence: u32) {
     if cookie.is_null() {
         return;
     }
-    // SAFETY: `cookie` points to the heap-pinned `CallbackState` owned by `VirglRenderer`.
+    // SAFETY: `cookie` points to the heap-pinned `CallbackState` owned by the virgl thread.
     let state = unsafe { &*(cookie.cast::<CallbackState>()) };
     state
         .retired_fences
@@ -465,7 +470,7 @@ unsafe extern "C" fn cb_write_context_fence(
     if cookie.is_null() {
         return;
     }
-    // SAFETY: `cookie` points to the heap-pinned `CallbackState` owned by `VirglRenderer`.
+    // SAFETY: `cookie` points to the heap-pinned `CallbackState` owned by the virgl thread.
     let state = unsafe { &*(cookie.cast::<CallbackState>()) };
     state
         .retired_fences
@@ -504,21 +509,6 @@ fn open_drm_render_node() -> c_int {
 
 /// Process-global guard because `virglrenderer` uses C globals internally.
 static VIRGL_ACTIVE_LOCK: Mutex<bool> = Mutex::new(false);
-
-/// Safe Rust wrapper around a live `libvirglrenderer` instance (Virgl2 + Vulkan Venus).
-pub struct VirglRenderer {
-    lib: &'static VirglLib,
-    // Heap-pinned callback state; address stays valid until `virgl_renderer_cleanup` completes.
-    cb_state: Box<CallbackState>,
-    _callbacks: Box<VirglRendererCallbacks>,
-    capsets: Vec<CapsetInfo>,
-    supports_blob: bool,
-    supports_context_init: bool,
-    supports_venus: bool,
-}
-
-// SAFETY: `VirglRenderer` is owned exclusively inside `VirtioGpu` under `VirtioPciDevice`'s mutex.
-unsafe impl Send for VirglRenderer {}
 
 /// Configures host `GBM_BACKENDS_PATH` and `LIBGL_DRIVERS_PATH` when running on a
 /// non-NixOS Linux host (e.g., Fedora/Ubuntu/Arch) with Nix-packaged `virglrenderer`,
@@ -559,25 +549,19 @@ pub fn ensure_host_graphics_env() {
     }
 }
 
-impl VirglRenderer {
-    /// Initializes `libvirglrenderer` with automatic multi-tier probing:
-    /// 1. Virgl2 + Vulkan Venus + Render Server + External Blobs
-    /// 2. Virgl2 + Vulkan Venus + External Blobs (in-process)
-    /// 3. Virgl2 + External Blobs (OpenGL only)
-    /// 4. Virgl2 minimal
-    ///
-    /// Returns `None` if `libvirglrenderer.so.1` or a host DRM render node is unavailable.
-    pub fn try_init(wake_fd: Arc<EventFd>) -> Option<Self> {
-        ensure_host_graphics_env();
-        let lib = VirglLib::load()?;
-        {
-            let mut active = VIRGL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if *active {
-                return None;
-            }
-            *active = true;
-        }
+/// Thread-confined raw `virglrenderer` state owned exclusively by `crucible-virgl-3d`.
+struct VirglInner {
+    lib: &'static VirglLib,
+    cb_state: Box<CallbackState>,
+    _callbacks: Box<VirglRendererCallbacks>,
+    capsets: Vec<CapsetInfo>,
+}
 
+impl VirglInner {
+    fn init(
+        lib: &'static VirglLib,
+        wake_fd: Arc<EventFd>,
+    ) -> Option<(Self, Option<RawFd>, bool, bool, bool)> {
         let mut cb_state = Box::new(CallbackState {
             retired_fences: Mutex::new(Vec::new()),
             wake_fd,
@@ -609,24 +593,24 @@ impl VirglRenderer {
 
         let mut init_flags = None;
         for flags in tiers {
-            // SAFETY: `cookie_ptr` and `callbacks` remain heap-pinned for the lifetime of `VirglRenderer`.
+            // SAFETY: `cookie_ptr` and `callbacks` remain heap-pinned on this thread.
             let rc = unsafe { (lib.init)(cookie_ptr, flags, &mut *callbacks) };
             if rc == 0 {
                 init_flags = Some(flags);
                 break;
             }
+            // Clean up any partial EGL/renderer state before attempting a lower tier.
+            // SAFETY: Cleaning up failed init on the same thread.
+            unsafe { (lib.cleanup)(cookie_ptr) };
         }
 
-        let Some(flags) = init_flags else {
-            *VIRGL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = false;
-            return None;
-        };
+        let flags = init_flags?;
 
         let mut capsets = Vec::new();
         for cap_id in [CAPSET_VIRGL, CAPSET_VIRGL2, CAPSET_VENUS] {
             let mut max_ver = 0u32;
             let mut max_size = 0u32;
-            // SAFETY: `virgl_renderer_init` succeeded; `max_ver` and `max_size` are valid out pointers.
+            // SAFETY: `virgl_renderer_init` succeeded on this thread.
             unsafe {
                 (lib.get_cap_set)(cap_id, &mut max_ver, &mut max_size);
             }
@@ -639,6 +623,9 @@ impl VirglRenderer {
             }
         }
 
+        // SAFETY: `virglrenderer` is initialized on this thread.
+        let raw_poll_fd = unsafe { (lib.get_poll_fd)() };
+        let poll_fd = (raw_poll_fd >= 0).then_some(raw_poll_fd);
         let supports_venus =
             (flags & VIRGL_RENDERER_VENUS) != 0 && capsets.iter().any(|c| c.id == CAPSET_VENUS);
         let supports_blob = lib.resource_create_blob.is_some()
@@ -647,335 +634,21 @@ impl VirglRenderer {
         let supports_context_init =
             lib.context_create_with_flags.is_some() && lib.context_create_fence.is_some();
 
-        Some(Self {
-            lib,
-            cb_state,
-            _callbacks: callbacks,
-            capsets,
+        Some((
+            Self {
+                lib,
+                cb_state,
+                _callbacks: callbacks,
+                capsets,
+            },
+            poll_fd,
             supports_blob,
             supports_context_init,
             supports_venus,
-        })
+        ))
     }
 
-    pub fn capsets(&self) -> &[CapsetInfo] {
-        &self.capsets
-    }
-
-    pub fn supports_blob(&self) -> bool {
-        self.supports_blob
-    }
-
-    pub fn supports_context_init(&self) -> bool {
-        self.supports_context_init
-    }
-
-    pub fn supports_venus(&self) -> bool {
-        self.supports_venus
-    }
-
-    /// Returns the pollable fd from `virglrenderer` (if >= 0) for 0% idle CPU epoll waiting.
-    pub fn poll_fd(&self) -> Option<RawFd> {
-        // SAFETY: `virglrenderer` is initialized.
-        let fd = unsafe { (self.lib.get_poll_fd)() };
-        (fd >= 0).then_some(fd)
-    }
-
-    /// Polls `virglrenderer` for retired GPU fences and drains all newly completed fences.
-    pub fn poll_fences(&self) -> Vec<RetiredFence> {
-        // SAFETY: `virglrenderer` is initialized.
-        unsafe {
-            (self.lib.poll)();
-        }
-        let mut q = self
-            .cb_state
-            .retired_fences
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *q)
-    }
-
-    pub fn reset(&self) {
-        // SAFETY: `virglrenderer` is initialized.
-        unsafe {
-            (self.lib.reset)();
-        }
-        self.cb_state
-            .retired_fences
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-    }
-
-    pub fn fill_caps(&self, capset_id: u32, version: u32) -> Vec<u8> {
-        let max_size = self
-            .capsets
-            .iter()
-            .find(|c| c.id == capset_id)
-            .map_or(0, |c| c.max_size as usize);
-        if max_size == 0 {
-            return Vec::new();
-        }
-        let mut out = vec![0u8; max_size];
-        // SAFETY: `out` has `max_size` bytes as reported by `virgl_renderer_get_cap_set`.
-        unsafe {
-            (self.lib.fill_caps)(capset_id, version, out.as_mut_ptr().cast::<c_void>());
-        }
-        out
-    }
-
-    pub fn resource_create_3d(&self, mut args: VirglResourceCreateArgs) -> Result<(), i32> {
-        // SAFETY: `args` is a valid C struct; passing null iovs with 0 count is valid.
-        let rc = unsafe { (self.lib.resource_create)(&mut args, std::ptr::null_mut(), 0) };
-        if rc == 0 { Ok(()) } else { Err(rc) }
-    }
-
-    pub fn resource_unref(&self, res_id: u32) {
-        // SAFETY: `virglrenderer` is initialized.
-        unsafe {
-            (self.lib.resource_unref)(res_id);
-        }
-    }
-
-    /// Attaches host-mapped guest RAM iovecs to `res_id`.
-    ///
-    /// # Safety
-    /// Caller must ensure `iovecs` and the underlying guest memory remain valid until
-    /// [`Self::resource_detach_iov`] or [`Self::resource_unref`] is called.
-    pub unsafe fn resource_attach_iov(
-        &self,
-        res_id: u32,
-        iovecs: *mut libc::iovec,
-        num_iovs: usize,
-    ) -> Result<(), i32> {
-        // SAFETY: Caller guarantees `iovecs` remains valid until detached.
-        let rc =
-            unsafe { (self.lib.resource_attach_iov)(res_id as c_int, iovecs, num_iovs as c_int) };
-        if rc == 0 { Ok(()) } else { Err(rc) }
-    }
-
-    pub fn resource_detach_iov(&self, res_id: u32) {
-        // SAFETY: Passing null output pointers is explicitly allowed by `virglrenderer`.
-        unsafe {
-            (self.lib.resource_detach_iov)(
-                res_id as c_int,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-        }
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "matches virgl_renderer_transfer_write_iov C ABI"
-    )]
-    pub fn transfer_to_host_3d(
-        &self,
-        res_id: u32,
-        ctx_id: u32,
-        level: u32,
-        stride: u32,
-        layer_stride: u32,
-        mut box_: VirglBox,
-        offset: u64,
-    ) -> Result<(), i32> {
-        // SAFETY: Passing null iovec with 0 count uses the resource's attached backing iovs.
-        let rc = unsafe {
-            (self.lib.transfer_write_iov)(
-                res_id,
-                ctx_id,
-                level as c_int,
-                stride,
-                layer_stride,
-                &mut box_,
-                offset,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 { Ok(()) } else { Err(rc) }
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "matches virgl_renderer_transfer_read_iov C ABI"
-    )]
-    pub fn transfer_from_host_3d(
-        &self,
-        res_id: u32,
-        ctx_id: u32,
-        level: u32,
-        stride: u32,
-        layer_stride: u32,
-        mut box_: VirglBox,
-        offset: u64,
-    ) -> Result<(), i32> {
-        // SAFETY: Passing null iovec with 0 count uses the resource's attached backing iovs.
-        let rc = unsafe {
-            (self.lib.transfer_read_iov)(
-                res_id,
-                ctx_id,
-                level,
-                stride,
-                layer_stride,
-                &mut box_,
-                offset,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 { Ok(()) } else { Err(rc) }
-    }
-
-    pub fn submit_cmd(&self, ctx_id: u32, cmd: &[u8]) -> Result<(), i32> {
-        if cmd.len() < 4 || !cmd.len().is_multiple_of(4) {
-            return Err(-libc::EINVAL);
-        }
-        // Copy into an 8-byte aligned `Vec<u64>` buffer to satisfy virglrenderer's alignment
-        // requirement (4-byte minimum, 8-byte optimal for Venus zero-copy).
-        let qwords = cmd.len().div_ceil(8);
-        let mut aligned = vec![0u64; qwords];
-        // SAFETY: `aligned` has `qwords * 8 >= cmd.len()` bytes of writable memory.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                cmd.as_ptr(),
-                aligned.as_mut_ptr().cast::<u8>(),
-                cmd.len(),
-            );
-        }
-        let ndw = (cmd.len() / 4) as c_int;
-        // SAFETY: `aligned` is 8-byte aligned and contains `ndw` 32-bit words.
-        let rc = unsafe {
-            (self.lib.submit_cmd)(aligned.as_mut_ptr().cast::<c_void>(), ctx_id as c_int, ndw)
-        };
-        if rc == 0 { Ok(()) } else { Err(rc) }
-    }
-
-    pub fn context_create(&self, ctx_id: u32, ctx_init: u32, name: &[u8]) -> Result<(), i32> {
-        let name_ptr = name.as_ptr().cast::<c_char>();
-        let nlen = name.len() as u32;
-        let rc = if let Some(f) = self.lib.context_create_with_flags {
-            // SAFETY: `name_ptr` is valid for `nlen` bytes.
-            unsafe { f(ctx_id, ctx_init, nlen, name_ptr) }
-        } else {
-            // SAFETY: `name_ptr` is valid for `nlen` bytes.
-            unsafe { (self.lib.context_create)(ctx_id, nlen, name_ptr) }
-        };
-        if rc == 0 { Ok(()) } else { Err(rc) }
-    }
-
-    pub fn context_destroy(&self, ctx_id: u32) {
-        // SAFETY: `virglrenderer` is initialized.
-        unsafe {
-            (self.lib.context_destroy)(ctx_id);
-        }
-    }
-
-    pub fn ctx_attach_resource(&self, ctx_id: u32, res_id: u32) {
-        // SAFETY: `virglrenderer` is initialized.
-        unsafe {
-            (self.lib.ctx_attach_resource)(ctx_id as c_int, res_id as c_int);
-        }
-    }
-
-    pub fn ctx_detach_resource(&self, ctx_id: u32, res_id: u32) {
-        // SAFETY: `virglrenderer` is initialized.
-        unsafe {
-            (self.lib.ctx_detach_resource)(ctx_id as c_int, res_id as c_int);
-        }
-    }
-
-    pub fn create_fence(
-        &self,
-        fence_id: u64,
-        ctx_id: u32,
-        ring_idx: Option<u32>,
-    ) -> Result<(), i32> {
-        let rc = if let (Some(ring), Some(f)) = (ring_idx, self.lib.context_create_fence) {
-            // SAFETY: `virglrenderer` is initialized.
-            unsafe { f(ctx_id, VIRGL_RENDERER_FENCE_FLAG_MERGEABLE, ring, fence_id) }
-        } else {
-            // SAFETY: `virglrenderer` is initialized.
-            unsafe { (self.lib.create_fence)(fence_id as c_int, ctx_id) }
-        };
-        if rc == 0 { Ok(()) } else { Err(rc) }
-    }
-
-    /// Creates a VirtIO-GPU `RESOURCE_BLOB` (host-visible Vulkan/Virgl memory or guest-backed blob).
-    ///
-    /// # Safety
-    /// If `args.num_iovs > 0`, `args.iovecs` must remain valid until the resource is unreferenced.
-    pub unsafe fn resource_create_blob(
-        &self,
-        args: &VirglResourceCreateBlobArgs,
-    ) -> Result<(), i32> {
-        let Some(f) = self.lib.resource_create_blob else {
-            return Err(-libc::ENOSYS);
-        };
-        // SAFETY: Caller upholds `args.iovecs` lifetime if non-null.
-        let rc = unsafe { f(args) };
-        if rc == 0 { Ok(()) } else { Err(rc) }
-    }
-
-    /// Maps a mappable host blob resource into this process's virtual address space, returning
-    /// `(host_ptr, size_bytes, map_info)`.
-    pub fn resource_map(&self, res_id: u32) -> Result<(*mut c_void, u64, u32), i32> {
-        let Some(f_map) = self.lib.resource_map else {
-            return Err(-libc::ENOSYS);
-        };
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        let mut size: u64 = 0;
-        // SAFETY: `ptr` and `size` are valid out pointers.
-        let rc = unsafe { f_map(res_id, &mut ptr, &mut size) };
-        if rc != 0 {
-            return Err(rc);
-        }
-        let mut map_info = 1u32; // VIRGL_RENDERER_MAP_CACHE_CACHED default
-        if let Some(f_info) = self.lib.resource_get_map_info {
-            // SAFETY: `map_info` is a valid out pointer.
-            let _ = unsafe { f_info(res_id, &mut map_info) };
-        }
-        Ok((ptr, size, map_info))
-    }
-
-    pub fn resource_unmap(&self, res_id: u32) -> Result<(), i32> {
-        let Some(f) = self.lib.resource_unmap else {
-            return Err(-libc::ENOSYS);
-        };
-        // SAFETY: `virglrenderer` is initialized.
-        let rc = unsafe { f(res_id) };
-        if rc == 0 { Ok(()) } else { Err(rc) }
-    }
-
-    /// Reads tightly packed BGRA/RGBA cursor pixels for a 3D cursor resource.
-    pub fn get_cursor_rgba(&self, res_id: u32) -> Option<(u32, u32, Vec<u8>)> {
-        let mut w = 0u32;
-        let mut h = 0u32;
-        // SAFETY: `w` and `h` are valid out pointers; returned buffer is malloc-allocated.
-        let ptr = unsafe { (self.lib.get_cursor_data)(res_id, &mut w, &mut h) };
-        if ptr.is_null() || w == 0 || h == 0 || w > 1024 || h > 1024 {
-            if !ptr.is_null() {
-                // SAFETY: `ptr` was allocated by `virgl_renderer_get_cursor_data` via `malloc`.
-                unsafe { libc::free(ptr) };
-            }
-            return None;
-        }
-        let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-        // SAFETY: `ptr` points to `len` valid bytes of BGRA8 cursor pixels.
-        let bgra = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-        let mut rgba = vec![0u8; len];
-        let (src_px, _) = bgra.as_chunks::<4>();
-        let (dst_px, _) = rgba.as_chunks_mut::<4>();
-        for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
-            *dst = [src[2], src[1], src[0], src[3]];
-        }
-        // SAFETY: `ptr` was allocated by `virgl_renderer_get_cursor_data` via `malloc`.
-        unsafe { libc::free(ptr) };
-        Some((w, h, rgba))
-    }
-
-    /// Exports a 3D or blob resource as a zero-copy Linux DMA-BUF (`OwnedFd` + DRM metadata).
-    pub fn export_dmabuf(
+    fn export_dmabuf(
         &self,
         res_id: u32,
         fallback_w: u32,
@@ -984,7 +657,6 @@ impl VirglRenderer {
         fallback_stride: u32,
         fallback_offset: u32,
     ) -> Option<ExportedDmaBuf> {
-        // 1. Prefer `virgl_renderer_execute(EXPORT_QUERY)` (works for both Virgl2 and Venus).
         if let Some(exec) = self.lib.execute {
             let mut query = VirglRendererExportQuery {
                 hdr: VirglRendererHdr {
@@ -1006,7 +678,6 @@ impl VirglRenderer {
                 )
             };
             if rc == 0 && query.out_num_fds >= 1 && query.out_fds[0] >= 0 && query.out_fourcc != 0 {
-                // Close any extra unused plane fds so we never leak descriptors.
                 for &extra in &query.out_fds[1..query.out_num_fds.min(4) as usize] {
                     if extra >= 0 && extra != query.out_fds[0] {
                         // SAFETY: `extra` is an owned fd returned by `EXPORT_QUERY`.
@@ -1033,7 +704,6 @@ impl VirglRenderer {
             }
         }
 
-        // 2. Fallback: `virgl_renderer_resource_get_info_ext` + `get_fd_for_texture2` (Virgl2).
         if let Some(get_info) = self.lib.resource_get_info_ext {
             let mut info = VirglRendererResourceInfoExt::default();
             // SAFETY: `info` is properly initialized with `version = 0`.
@@ -1054,7 +724,6 @@ impl VirglRenderer {
                     fallback_fourcc
                 };
                 if info.base.fd >= 0 {
-                    // `info.base.fd` is owned by virglrenderer; duplicate it.
                     // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` duplicates a valid fd.
                     let dup = unsafe { libc::fcntl(info.base.fd, libc::F_DUPFD_CLOEXEC, 0) };
                     if dup >= 0 {
@@ -1101,7 +770,6 @@ impl VirglRenderer {
             }
         }
 
-        // 3. Fallback: `virgl_renderer_resource_export_blob` (Venus / blob scanouts).
         if let Some(export_blob) = self.lib.resource_export_blob {
             let mut fd_type = 0u32;
             let mut raw_fd = -1;
@@ -1127,20 +795,893 @@ impl VirglRenderer {
 
         None
     }
+}
+
+impl Drop for VirglInner {
+    fn drop(&mut self) {
+        let cookie_ptr: *mut c_void = (&mut *self.cb_state as *mut CallbackState).cast::<c_void>();
+        // SAFETY: Runs on the exact `crucible-virgl-3d` thread that initialized `virglrenderer`.
+        unsafe {
+            (self.lib.cleanup)(cookie_ptr);
+        }
+        *VIRGL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+}
+
+enum VirglReq {
+    PollFences(SyncSender<Vec<RetiredFence>>),
+    Reset(SyncSender<()>),
+    FillCaps {
+        capset_id: u32,
+        version: u32,
+        reply: SyncSender<Vec<u8>>,
+    },
+    ResourceCreate3d {
+        args: VirglResourceCreateArgs,
+        reply: SyncSender<Result<(), i32>>,
+    },
+    ResourceUnref {
+        res_id: u32,
+        reply: SyncSender<()>,
+    },
+    ResourceAttachIov {
+        res_id: u32,
+        iovecs_addr: usize,
+        num_iovs: usize,
+        reply: SyncSender<Result<(), i32>>,
+    },
+    ResourceDetachIov {
+        res_id: u32,
+        reply: SyncSender<()>,
+    },
+    TransferWrite {
+        res_id: u32,
+        ctx_id: u32,
+        level: u32,
+        stride: u32,
+        layer_stride: u32,
+        box_: VirglBox,
+        offset: u64,
+        reply: SyncSender<Result<(), i32>>,
+    },
+    TransferRead {
+        res_id: u32,
+        ctx_id: u32,
+        level: u32,
+        stride: u32,
+        layer_stride: u32,
+        box_: VirglBox,
+        offset: u64,
+        reply: SyncSender<Result<(), i32>>,
+    },
+    SubmitCmd {
+        ctx_id: u32,
+        aligned_qwords: Vec<u64>,
+        ndw: c_int,
+        reply: SyncSender<Result<(), i32>>,
+    },
+    ContextCreate {
+        ctx_id: u32,
+        ctx_init: u32,
+        name: Vec<u8>,
+        reply: SyncSender<Result<(), i32>>,
+    },
+    ContextDestroy {
+        ctx_id: u32,
+        reply: SyncSender<()>,
+    },
+    CtxAttachResource {
+        ctx_id: u32,
+        res_id: u32,
+        reply: SyncSender<()>,
+    },
+    CtxDetachResource {
+        ctx_id: u32,
+        res_id: u32,
+        reply: SyncSender<()>,
+    },
+    CreateFence {
+        fence_id: u64,
+        ctx_id: u32,
+        ring_idx: Option<u32>,
+        reply: SyncSender<Result<(), i32>>,
+    },
+    ResourceCreateBlob {
+        res_handle: u32,
+        ctx_id: u32,
+        blob_mem: u32,
+        blob_flags: u32,
+        blob_id: u64,
+        size: u64,
+        iovecs_addr: usize,
+        num_iovs: u32,
+        reply: SyncSender<Result<(), i32>>,
+    },
+    ResourceMap {
+        res_id: u32,
+        reply: SyncSender<Result<(usize, u64, u32), i32>>,
+    },
+    ResourceUnmap {
+        res_id: u32,
+        reply: SyncSender<Result<(), i32>>,
+    },
+    GetCursorRgba {
+        res_id: u32,
+        reply: SyncSender<Option<(u32, u32, Vec<u8>)>>,
+    },
+    ExportDmaBuf {
+        res_id: u32,
+        fallback_w: u32,
+        fallback_h: u32,
+        fallback_fourcc: u32,
+        fallback_stride: u32,
+        fallback_offset: u32,
+        reply: SyncSender<Option<ExportedDmaBuf>>,
+    },
+    Shutdown,
+}
+
+fn run_virgl_thread(inner: VirglInner, rx: mpsc::Receiver<VirglReq>) {
+    while let Ok(req) = rx.recv() {
+        match req {
+            VirglReq::Shutdown => break,
+            VirglReq::PollFences(reply) => {
+                // SAFETY: Running on the dedicated virglrenderer thread.
+                unsafe { (inner.lib.poll)() };
+                let fences = std::mem::take(
+                    &mut *inner
+                        .cb_state
+                        .retired_fences
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+                let _ = reply.send(fences);
+            }
+            VirglReq::Reset(reply) => {
+                // SAFETY: Running on the dedicated virglrenderer thread.
+                unsafe { (inner.lib.reset)() };
+                inner
+                    .cb_state
+                    .retired_fences
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                let _ = reply.send(());
+            }
+            VirglReq::FillCaps {
+                capset_id,
+                version,
+                reply,
+            } => {
+                let max_size = inner
+                    .capsets
+                    .iter()
+                    .find(|c| c.id == capset_id)
+                    .map_or(0, |c| c.max_size as usize);
+                let mut out = vec![0u8; max_size];
+                if max_size > 0 {
+                    // SAFETY: `out` has `max_size` bytes as reported by `virgl_renderer_get_cap_set`.
+                    unsafe {
+                        (inner.lib.fill_caps)(
+                            capset_id,
+                            version,
+                            out.as_mut_ptr().cast::<c_void>(),
+                        );
+                    }
+                }
+                let _ = reply.send(out);
+            }
+            VirglReq::ResourceCreate3d { mut args, reply } => {
+                // SAFETY: `args` is a valid C struct.
+                let rc = unsafe { (inner.lib.resource_create)(&mut args, std::ptr::null_mut(), 0) };
+                let _ = reply.send(if rc == 0 { Ok(()) } else { Err(rc) });
+            }
+            VirglReq::ResourceUnref { res_id, reply } => {
+                // SAFETY: Running on the dedicated virglrenderer thread.
+                unsafe { (inner.lib.resource_unref)(res_id) };
+                let _ = reply.send(());
+            }
+            VirglReq::ResourceAttachIov {
+                res_id,
+                iovecs_addr,
+                num_iovs,
+                reply,
+            } => {
+                // SAFETY: Caller guarantees `iovecs_addr` points to pinned iovecs until detach/unref.
+                let rc = unsafe {
+                    (inner.lib.resource_attach_iov)(
+                        res_id as c_int,
+                        iovecs_addr as *mut libc::iovec,
+                        num_iovs as c_int,
+                    )
+                };
+                let _ = reply.send(if rc == 0 { Ok(()) } else { Err(rc) });
+            }
+            VirglReq::ResourceDetachIov { res_id, reply } => {
+                // SAFETY: Passing null output pointers is allowed by `virglrenderer`.
+                unsafe {
+                    (inner.lib.resource_detach_iov)(
+                        res_id as c_int,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                }
+                let _ = reply.send(());
+            }
+            VirglReq::TransferWrite {
+                res_id,
+                ctx_id,
+                level,
+                stride,
+                layer_stride,
+                mut box_,
+                offset,
+                reply,
+            } => {
+                // SAFETY: Uses attached backing iovs.
+                let rc = unsafe {
+                    (inner.lib.transfer_write_iov)(
+                        res_id,
+                        ctx_id,
+                        level as c_int,
+                        stride,
+                        layer_stride,
+                        &mut box_,
+                        offset,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                let _ = reply.send(if rc == 0 { Ok(()) } else { Err(rc) });
+            }
+            VirglReq::TransferRead {
+                res_id,
+                ctx_id,
+                level,
+                stride,
+                layer_stride,
+                mut box_,
+                offset,
+                reply,
+            } => {
+                // SAFETY: Uses attached backing iovs.
+                let rc = unsafe {
+                    (inner.lib.transfer_read_iov)(
+                        res_id,
+                        ctx_id,
+                        level,
+                        stride,
+                        layer_stride,
+                        &mut box_,
+                        offset,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                let _ = reply.send(if rc == 0 { Ok(()) } else { Err(rc) });
+            }
+            VirglReq::SubmitCmd {
+                ctx_id,
+                mut aligned_qwords,
+                ndw,
+                reply,
+            } => {
+                // SAFETY: `aligned_qwords` is 8-byte aligned and holds `ndw` dwords.
+                let rc = unsafe {
+                    (inner.lib.submit_cmd)(
+                        aligned_qwords.as_mut_ptr().cast::<c_void>(),
+                        ctx_id as c_int,
+                        ndw,
+                    )
+                };
+                let _ = reply.send(if rc == 0 { Ok(()) } else { Err(rc) });
+            }
+            VirglReq::ContextCreate {
+                ctx_id,
+                ctx_init,
+                name,
+                reply,
+            } => {
+                let name_ptr = name.as_ptr().cast::<c_char>();
+                let nlen = name.len() as u32;
+                let rc = if let Some(f) = inner.lib.context_create_with_flags {
+                    // SAFETY: `name_ptr` is valid for `nlen` bytes.
+                    unsafe { f(ctx_id, ctx_init, nlen, name_ptr) }
+                } else {
+                    // SAFETY: `name_ptr` is valid for `nlen` bytes.
+                    unsafe { (inner.lib.context_create)(ctx_id, nlen, name_ptr) }
+                };
+                let _ = reply.send(if rc == 0 { Ok(()) } else { Err(rc) });
+            }
+            VirglReq::ContextDestroy { ctx_id, reply } => {
+                // SAFETY: Running on the dedicated virglrenderer thread.
+                unsafe { (inner.lib.context_destroy)(ctx_id) };
+                let _ = reply.send(());
+            }
+            VirglReq::CtxAttachResource {
+                ctx_id,
+                res_id,
+                reply,
+            } => {
+                // SAFETY: Running on the dedicated virglrenderer thread.
+                unsafe { (inner.lib.ctx_attach_resource)(ctx_id as c_int, res_id as c_int) };
+                let _ = reply.send(());
+            }
+            VirglReq::CtxDetachResource {
+                ctx_id,
+                res_id,
+                reply,
+            } => {
+                // SAFETY: Running on the dedicated virglrenderer thread.
+                unsafe { (inner.lib.ctx_detach_resource)(ctx_id as c_int, res_id as c_int) };
+                let _ = reply.send(());
+            }
+            VirglReq::CreateFence {
+                fence_id,
+                ctx_id,
+                ring_idx,
+                reply,
+            } => {
+                let rc = if let (Some(ring), Some(f)) = (ring_idx, inner.lib.context_create_fence) {
+                    // SAFETY: Running on the dedicated virglrenderer thread.
+                    unsafe { f(ctx_id, VIRGL_RENDERER_FENCE_FLAG_MERGEABLE, ring, fence_id) }
+                } else {
+                    // SAFETY: Running on the dedicated virglrenderer thread.
+                    unsafe { (inner.lib.create_fence)(fence_id as c_int, ctx_id) }
+                };
+                let _ = reply.send(if rc == 0 { Ok(()) } else { Err(rc) });
+            }
+            VirglReq::ResourceCreateBlob {
+                res_handle,
+                ctx_id,
+                blob_mem,
+                blob_flags,
+                blob_id,
+                size,
+                iovecs_addr,
+                num_iovs,
+                reply,
+            } => {
+                let res = if let Some(f) = inner.lib.resource_create_blob {
+                    let args = VirglResourceCreateBlobArgs {
+                        res_handle,
+                        ctx_id,
+                        blob_mem,
+                        blob_flags,
+                        blob_id,
+                        size,
+                        iovecs: iovecs_addr as *const libc::iovec,
+                        num_iovs,
+                    };
+                    // SAFETY: Caller upholds `args.iovecs` lifetime if non-null.
+                    let rc = unsafe { f(&args) };
+                    if rc == 0 { Ok(()) } else { Err(rc) }
+                } else {
+                    Err(-libc::ENOSYS)
+                };
+                let _ = reply.send(res);
+            }
+            VirglReq::ResourceMap { res_id, reply } => {
+                let res = if let Some(f_map) = inner.lib.resource_map {
+                    let mut ptr: *mut c_void = std::ptr::null_mut();
+                    let mut size: u64 = 0;
+                    // SAFETY: `ptr` and `size` are valid out pointers.
+                    let rc = unsafe { f_map(res_id, &mut ptr, &mut size) };
+                    if rc == 0 {
+                        let mut map_info = 1u32;
+                        if let Some(f_info) = inner.lib.resource_get_map_info {
+                            // SAFETY: `map_info` is a valid out pointer.
+                            let _ = unsafe { f_info(res_id, &mut map_info) };
+                        }
+                        Ok((ptr as usize, size, map_info))
+                    } else {
+                        Err(rc)
+                    }
+                } else {
+                    Err(-libc::ENOSYS)
+                };
+                let _ = reply.send(res);
+            }
+            VirglReq::ResourceUnmap { res_id, reply } => {
+                let res = if let Some(f) = inner.lib.resource_unmap {
+                    // SAFETY: Running on the dedicated virglrenderer thread.
+                    let rc = unsafe { f(res_id) };
+                    if rc == 0 { Ok(()) } else { Err(rc) }
+                } else {
+                    Err(-libc::ENOSYS)
+                };
+                let _ = reply.send(res);
+            }
+            VirglReq::GetCursorRgba { res_id, reply } => {
+                let mut w = 0u32;
+                let mut h = 0u32;
+                // SAFETY: `w` and `h` are valid out pointers; returned buffer is malloc-allocated.
+                let ptr = unsafe { (inner.lib.get_cursor_data)(res_id, &mut w, &mut h) };
+                let out = if ptr.is_null() || w == 0 || h == 0 || w > 1024 || h > 1024 {
+                    None
+                } else if let Some(len) = (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|n| n.checked_mul(4))
+                {
+                    // SAFETY: `ptr` points to `len` valid bytes of BGRA8 cursor pixels.
+                    let bgra = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+                    let mut rgba = vec![0u8; len];
+                    let (src_px, _) = bgra.as_chunks::<4>();
+                    let (dst_px, _) = rgba.as_chunks_mut::<4>();
+                    for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+                        *dst = [src[2], src[1], src[0], src[3]];
+                    }
+                    Some((w, h, rgba))
+                } else {
+                    None
+                };
+                if !ptr.is_null() {
+                    // SAFETY: `ptr` was allocated by `virgl_renderer_get_cursor_data` via `malloc`.
+                    unsafe { libc::free(ptr) };
+                }
+                let _ = reply.send(out);
+            }
+            VirglReq::ExportDmaBuf {
+                res_id,
+                fallback_w,
+                fallback_h,
+                fallback_fourcc,
+                fallback_stride,
+                fallback_offset,
+                reply,
+            } => {
+                let out = inner.export_dmabuf(
+                    res_id,
+                    fallback_w,
+                    fallback_h,
+                    fallback_fourcc,
+                    fallback_stride,
+                    fallback_offset,
+                );
+                let _ = reply.send(out);
+            }
+        }
+    }
+    drop(inner);
+}
+
+struct InitResult {
+    capsets: Vec<CapsetInfo>,
+    poll_fd: Option<RawFd>,
+    supports_blob: bool,
+    supports_context_init: bool,
+    supports_venus: bool,
+}
+
+/// Safe, `Send` Rust handle to a live `libvirglrenderer` instance (Virgl2 + Vulkan Venus)
+/// confined to its own dedicated EGL thread (`crucible-virgl-3d`).
+pub struct VirglRenderer {
+    tx: mpsc::Sender<VirglReq>,
+    thread: Option<JoinHandle<()>>,
+    capsets: Vec<CapsetInfo>,
+    poll_fd: Option<RawFd>,
+    wake_fd: Arc<EventFd>,
+    supports_blob: bool,
+    supports_context_init: bool,
+    supports_venus: bool,
+}
+
+impl VirglRenderer {
+    /// Initializes `libvirglrenderer` on a dedicated `crucible-virgl-3d` thread with
+    /// automatic multi-tier probing (Virgl2 + Venus + Render Server → Virgl2 + Venus →
+    /// Virgl2 + Blobs → Virgl2 minimal).
+    ///
+    /// Returns `None` if `libvirglrenderer.so.1` or a host DRM render node is unavailable.
+    pub fn try_init(wake_fd: Arc<EventFd>) -> Option<Self> {
+        ensure_host_graphics_env();
+        let lib = VirglLib::load()?;
+        {
+            let mut active = VIRGL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if *active {
+                return None;
+            }
+            *active = true;
+        }
+
+        let (req_tx, req_rx) = mpsc::channel::<VirglReq>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Option<InitResult>>(1);
+        let wake_clone = Arc::clone(&wake_fd);
+
+        let handle = thread::Builder::new()
+            .name("crucible-virgl-3d".into())
+            .spawn(move || match VirglInner::init(lib, wake_clone) {
+                Some((inner, poll_fd, supports_blob, supports_context_init, supports_venus)) => {
+                    let res = InitResult {
+                        capsets: inner.capsets.clone(),
+                        poll_fd,
+                        supports_blob,
+                        supports_context_init,
+                        supports_venus,
+                    };
+                    let _ = init_tx.send(Some(res));
+                    run_virgl_thread(inner, req_rx);
+                }
+                None => {
+                    *VIRGL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                    let _ = init_tx.send(None);
+                }
+            })
+            .ok()?;
+
+        let Ok(Some(init)) = init_rx.recv() else {
+            let _ = handle.join();
+            return None;
+        };
+
+        Some(Self {
+            tx: req_tx,
+            thread: Some(handle),
+            capsets: init.capsets,
+            poll_fd: init.poll_fd,
+            wake_fd,
+            supports_blob: init.supports_blob,
+            supports_context_init: init.supports_context_init,
+            supports_venus: init.supports_venus,
+        })
+    }
+
+    pub fn capsets(&self) -> &[CapsetInfo] {
+        &self.capsets
+    }
+
+    pub fn supports_blob(&self) -> bool {
+        self.supports_blob
+    }
+
+    pub fn supports_context_init(&self) -> bool {
+        self.supports_context_init
+    }
+
+    pub fn supports_venus(&self) -> bool {
+        self.supports_venus
+    }
+
+    /// Returns the pollable fd from `virglrenderer` (if >= 0) for 0% idle CPU epoll waiting.
+    pub fn poll_fd(&self) -> Option<RawFd> {
+        self.poll_fd
+    }
+
+    /// Polls `virglrenderer` for retired GPU fences and drains all newly completed fences.
+    pub fn poll_fences(&self) -> Vec<RetiredFence> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self.tx.send(VirglReq::PollFences(reply)).is_ok() {
+            rx.recv().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn reset(&self) {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self.tx.send(VirglReq::Reset(reply)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
+    pub fn fill_caps(&self, capset_id: u32, version: u32) -> Vec<u8> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(VirglReq::FillCaps {
+                capset_id,
+                version,
+                reply,
+            })
+            .is_ok()
+        {
+            rx.recv().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn resource_create_3d(&self, args: VirglResourceCreateArgs) -> Result<(), i32> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::ResourceCreate3d { args, reply })
+            .map_err(|_| -libc::EIO)?;
+        rx.recv().unwrap_or(Err(-libc::EIO))
+    }
+
+    pub fn resource_unref(&self, res_id: u32) {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(VirglReq::ResourceUnref { res_id, reply })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+
+    /// Attaches host-mapped guest RAM iovecs to `res_id`.
+    ///
+    /// # Safety
+    /// Caller must ensure `iovecs` and the underlying guest memory remain valid until
+    /// [`Self::resource_detach_iov`] or [`Self::resource_unref`] is called.
+    pub unsafe fn resource_attach_iov(
+        &self,
+        res_id: u32,
+        iovecs: *mut libc::iovec,
+        num_iovs: usize,
+    ) -> Result<(), i32> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::ResourceAttachIov {
+                res_id,
+                iovecs_addr: iovecs as usize,
+                num_iovs,
+                reply,
+            })
+            .map_err(|_| -libc::EIO)?;
+        rx.recv().unwrap_or(Err(-libc::EIO))
+    }
+
+    pub fn resource_detach_iov(&self, res_id: u32) {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(VirglReq::ResourceDetachIov { res_id, reply })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches virgl_renderer_transfer_write_iov C ABI"
+    )]
+    pub fn transfer_to_host_3d(
+        &self,
+        res_id: u32,
+        ctx_id: u32,
+        level: u32,
+        stride: u32,
+        layer_stride: u32,
+        box_: VirglBox,
+        offset: u64,
+    ) -> Result<(), i32> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::TransferWrite {
+                res_id,
+                ctx_id,
+                level,
+                stride,
+                layer_stride,
+                box_,
+                offset,
+                reply,
+            })
+            .map_err(|_| -libc::EIO)?;
+        rx.recv().unwrap_or(Err(-libc::EIO))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches virgl_renderer_transfer_read_iov C ABI"
+    )]
+    pub fn transfer_from_host_3d(
+        &self,
+        res_id: u32,
+        ctx_id: u32,
+        level: u32,
+        stride: u32,
+        layer_stride: u32,
+        box_: VirglBox,
+        offset: u64,
+    ) -> Result<(), i32> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::TransferRead {
+                res_id,
+                ctx_id,
+                level,
+                stride,
+                layer_stride,
+                box_,
+                offset,
+                reply,
+            })
+            .map_err(|_| -libc::EIO)?;
+        rx.recv().unwrap_or(Err(-libc::EIO))
+    }
+
+    pub fn submit_cmd(&self, ctx_id: u32, cmd: &[u8]) -> Result<(), i32> {
+        if cmd.len() < 4 || !cmd.len().is_multiple_of(4) {
+            return Err(-libc::EINVAL);
+        }
+        let qwords = cmd.len().div_ceil(8);
+        let mut aligned = vec![0u64; qwords];
+        // SAFETY: `aligned` has `qwords * 8 >= cmd.len()` bytes of writable memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                cmd.as_ptr(),
+                aligned.as_mut_ptr().cast::<u8>(),
+                cmd.len(),
+            );
+        }
+        let ndw = (cmd.len() / 4) as c_int;
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::SubmitCmd {
+                ctx_id,
+                aligned_qwords: aligned,
+                ndw,
+                reply,
+            })
+            .map_err(|_| -libc::EIO)?;
+        rx.recv().unwrap_or(Err(-libc::EIO))
+    }
+
+    pub fn context_create(&self, ctx_id: u32, ctx_init: u32, name: &[u8]) -> Result<(), i32> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::ContextCreate {
+                ctx_id,
+                ctx_init,
+                name: name.to_vec(),
+                reply,
+            })
+            .map_err(|_| -libc::EIO)?;
+        rx.recv().unwrap_or(Err(-libc::EIO))
+    }
+
+    pub fn context_destroy(&self, ctx_id: u32) {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(VirglReq::ContextDestroy { ctx_id, reply })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+
+    pub fn ctx_attach_resource(&self, ctx_id: u32, res_id: u32) {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(VirglReq::CtxAttachResource {
+                ctx_id,
+                res_id,
+                reply,
+            })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+
+    pub fn ctx_detach_resource(&self, ctx_id: u32, res_id: u32) {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(VirglReq::CtxDetachResource {
+                ctx_id,
+                res_id,
+                reply,
+            })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+
+    pub fn create_fence(
+        &self,
+        fence_id: u64,
+        ctx_id: u32,
+        ring_idx: Option<u32>,
+    ) -> Result<(), i32> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::CreateFence {
+                fence_id,
+                ctx_id,
+                ring_idx,
+                reply,
+            })
+            .map_err(|_| -libc::EIO)?;
+        rx.recv().unwrap_or(Err(-libc::EIO))
+    }
+
+    /// Creates a VirtIO-GPU `RESOURCE_BLOB` (host-visible Vulkan/Virgl memory or guest-backed blob).
+    ///
+    /// # Safety
+    /// If `args.num_iovs > 0`, `args.iovecs` must remain valid until the resource is unreferenced.
+    pub unsafe fn resource_create_blob(
+        &self,
+        args: &VirglResourceCreateBlobArgs,
+    ) -> Result<(), i32> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::ResourceCreateBlob {
+                res_handle: args.res_handle,
+                ctx_id: args.ctx_id,
+                blob_mem: args.blob_mem,
+                blob_flags: args.blob_flags,
+                blob_id: args.blob_id,
+                size: args.size,
+                iovecs_addr: args.iovecs as usize,
+                num_iovs: args.num_iovs,
+                reply,
+            })
+            .map_err(|_| -libc::EIO)?;
+        rx.recv().unwrap_or(Err(-libc::EIO))
+    }
+
+    /// Maps a mappable host blob resource into this process's virtual address space, returning
+    /// `(host_ptr, size_bytes, map_info)`.
+    pub fn resource_map(&self, res_id: u32) -> Result<(*mut c_void, u64, u32), i32> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::ResourceMap { res_id, reply })
+            .map_err(|_| -libc::EIO)?;
+        rx.recv()
+            .unwrap_or(Err(-libc::EIO))
+            .map(|(addr, size, info)| (addr as *mut c_void, size, info))
+    }
+
+    pub fn resource_unmap(&self, res_id: u32) -> Result<(), i32> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::ResourceUnmap { res_id, reply })
+            .map_err(|_| -libc::EIO)?;
+        rx.recv().unwrap_or(Err(-libc::EIO))
+    }
+
+    /// Reads tightly packed BGRA/RGBA cursor pixels for a 3D cursor resource.
+    pub fn get_cursor_rgba(&self, res_id: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::GetCursorRgba { res_id, reply })
+            .ok()?;
+        rx.recv().ok().flatten()
+    }
+
+    /// Exports a 3D or blob resource as a zero-copy Linux DMA-BUF (`OwnedFd` + DRM metadata).
+    pub fn export_dmabuf(
+        &self,
+        res_id: u32,
+        fallback_w: u32,
+        fallback_h: u32,
+        fallback_fourcc: u32,
+        fallback_stride: u32,
+        fallback_offset: u32,
+    ) -> Option<ExportedDmaBuf> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::ExportDmaBuf {
+                res_id,
+                fallback_w,
+                fallback_h,
+                fallback_fourcc,
+                fallback_stride,
+                fallback_offset,
+                reply,
+            })
+            .ok()?;
+        rx.recv().ok().flatten()
+    }
 
     pub fn wake_fd_raw(&self) -> RawFd {
-        self.cb_state.wake_fd.as_raw_fd()
+        self.wake_fd.as_raw_fd()
     }
 }
 
 impl Drop for VirglRenderer {
     fn drop(&mut self) {
-        let cookie_ptr: *mut c_void = (&mut *self.cb_state as *mut CallbackState).cast::<c_void>();
-        // SAFETY: Cleans up virglrenderer before `self.cb_state` is dropped.
-        unsafe {
-            (self.lib.cleanup)(cookie_ptr);
+        let _ = self.tx.send(VirglReq::Shutdown);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
         }
-        *VIRGL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = false;
     }
 }
 
@@ -1160,33 +1701,35 @@ mod tests {
             !caps.is_empty(),
             "expected at least one 3D capset (VIRGL/VIRGL2/VENUS)"
         );
-        // Verify we can fetch capset payload for every advertised capset.
         for cap in caps {
             let data = virgl.fill_caps(cap.id, cap.max_version);
             assert_eq!(data.len(), cap.max_size as usize);
         }
 
-        // Create a real 3D scanout texture and verify zero-copy DMA-BUF export succeeds.
-        let args = VirglResourceCreateArgs {
-            handle: 1,
-            target: 2,                                         // PIPE_TEXTURE_2D
-            format: 2,                                         // VIRGL_FORMAT_B8G8R8X8_UNORM
-            bind: (1 << 1) | (1 << 3) | (1 << 18) | (1 << 20), // RT | SAMPLER | SCANOUT | SHARED
-            width: 256,
-            height: 256,
-            depth: 1,
-            array_size: 1,
-            last_level: 0,
-            nr_samples: 0,
-            flags: 0,
-        };
-        assert!(virgl.resource_create_3d(args).is_ok());
-        let dmabuf = virgl
-            .export_dmabuf(1, 256, 256, u32::from_le_bytes(*b"XR24"), 256 * 4, 0)
-            .expect("export 3D scanout as DMA-BUF");
-        assert_eq!((dmabuf.width, dmabuf.height), (256, 256));
-        assert!(dmabuf.stride >= 256 * 4);
-        assert!(dmabuf.fourcc != 0);
-        virgl.resource_unref(1);
+        // Verify cross-thread safety: send `virgl` to another thread and create/export a 3D DMA-BUF.
+        let handle = thread::spawn(move || {
+            let args = VirglResourceCreateArgs {
+                handle: 1,
+                target: 2, // PIPE_TEXTURE_2D
+                format: 2, // VIRGL_FORMAT_B8G8R8X8_UNORM
+                bind: (1 << 1) | (1 << 3) | (1 << 18) | (1 << 20),
+                width: 256,
+                height: 256,
+                depth: 1,
+                array_size: 1,
+                last_level: 0,
+                nr_samples: 0,
+                flags: 0,
+            };
+            assert!(virgl.resource_create_3d(args).is_ok());
+            let dmabuf = virgl
+                .export_dmabuf(1, 256, 256, u32::from_le_bytes(*b"XR24"), 256 * 4, 0)
+                .expect("export 3D scanout as DMA-BUF from another thread");
+            assert_eq!((dmabuf.width, dmabuf.height), (256, 256));
+            assert!(dmabuf.stride >= 256 * 4);
+            assert!(dmabuf.fourcc != 0);
+            virgl.resource_unref(1);
+        });
+        handle.join().expect("cross-thread virgl test passed");
     }
 }

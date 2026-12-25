@@ -1231,10 +1231,24 @@ mod tests {
                 .firmware_log
                 .contains("InstallQemuFwCfgTables: installed 3 tables")
         );
+        let gpu_lines: Vec<&str> = summary
+            .firmware_log
+            .lines()
+            .filter(|l| {
+                l.contains("Virtio")
+                    || l.contains("BAR[")
+                    || l.contains("PMem64")
+                    || l.contains("Mem64")
+                    || l.contains("00/02/00")
+                    || l.contains("00|02|00")
+            })
+            .collect();
         assert!(
             summary
                 .firmware_log
-                .contains("VirtioGpuDriverBindingStart: produced GOP")
+                .contains("VirtioGpuDriverBindingStart: produced GOP"),
+            "expected VirtioGpuDxe GOP; relevant lines:\n{}",
+            gpu_lines.join("\n")
         );
     }
 

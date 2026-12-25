@@ -257,6 +257,10 @@ impl FwCfg {
         let smbios = build_smbios_bundle(num_cpus, ram_bytes);
         cfg.add_file("etc/smbios/smbios-anchor", smbios.anchor);
         cfg.add_file("etc/smbios/smbios-tables", smbios.tables);
+
+        // Advertise a 16 GiB 64-bit PCIe MMIO aperture to OVMF (matching ACPI DSDT `_CRS`)
+        // so large 64-bit prefetchable BARs (4 GiB `virtio-gpu` RESOURCE_BLOB BAR2) allocate cleanly.
+        cfg.add_file("opt/ovmf/X-PciMmio64Mb", b"16384\0".to_vec());
         cfg
     }
 

@@ -545,10 +545,10 @@ mod tests {
         assert!(bus.ecam_read(ecam, &mut id));
         assert_eq!(u32::from_le_bytes(id), 0x1044_1af4); // VirtIO 1.0+ RNG
 
-        // Probe BAR4 size (64 KiB -> 0xFFFF_0004)
-        assert!(bus.ecam_write(ecam + 0x20, &0xffff_ffffu32.to_le_bytes()));
+        // Probe BAR0 size (64 KiB -> 0xFFFF_0004)
+        assert!(bus.ecam_write(ecam + 0x10, &0xffff_ffffu32.to_le_bytes()));
         let mut bar_sz = [0u8; 4];
-        assert!(bus.ecam_read(ecam + 0x20, &mut bar_sz));
+        assert!(bus.ecam_read(ecam + 0x10, &mut bar_sz));
         assert_eq!(u32::from_le_bytes(bar_sz), 0xffff_0004);
     }
 }

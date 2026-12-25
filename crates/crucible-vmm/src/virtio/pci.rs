@@ -1,7 +1,7 @@
 //! Modern VirtIO 1.1+ PCIe endpoint (`PciEndpoint`) with `KVM_IOEVENTFD` queue kicks
 //! and `KVM_IRQFD` + `KVM_SET_GSI_ROUTING` MSI-X interrupt delivery.
 //!
-//! Layout inside 64 KiB 64-bit MMIO BAR4:
+//! Layout inside 64 KiB 64-bit MMIO BAR0 (leaving BAR2 free for 64-bit prefetchable SHM):
 //! - `0x0000..0x1000`: Common Configuration (`VIRTIO_PCI_CAP_COMMON_CFG`)
 //! - `0x1000..0x2000`: Queue Notify (`VIRTIO_PCI_CAP_NOTIFY_CFG`, multiplier = 4)
 //! - `0x2000..0x3000`: ISR Status (`VIRTIO_PCI_CAP_ISR_CFG`)
@@ -27,7 +27,7 @@ use crate::memory::GuestMemory;
 use crate::pci::{PciEndpoint, PciFunction};
 use crate::virtio::{VirtQueue, VirtioDevice};
 
-pub const VIRTIO_PCI_BAR_INDEX: usize = 4;
+pub const VIRTIO_PCI_BAR_INDEX: usize = 0;
 pub const VIRTIO_PCI_BAR_SIZE: u64 = 0x10000; // 64 KiB
 
 const COMMON_CFG_OFFSET: u32 = 0x0000;

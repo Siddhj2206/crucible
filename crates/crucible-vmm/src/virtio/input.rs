@@ -9,7 +9,9 @@
 use std::collections::{HashSet, VecDeque};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::cua::{InputActuator, MouseButton, VIRTIO_ABS_MAX};
@@ -388,13 +390,42 @@ impl VirtioDevice for VirtioInput {
 }
 
 /// Identifies whether an input stream originates from the human GUI or a CUA agent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InputSource {
     Human,
     Agent,
 }
 
-#[derive(Default)]
+/// Human/agent co-pilot input arbitration policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputArbitrationPolicy {
+    /// Both human and agent may inject input; human interaction automatically
+    /// releases any agent-held keys/buttons to prevent stuck modifiers.
+    #[default]
+    CoPilot,
+    /// Human input temporarily pauses agent input for a quiet window after
+    /// each human event (default 1500 ms) and releases all agent-held keys.
+    HumanPriority,
+    /// Only human input is accepted; agent input is ignored until released.
+    HumanOnly,
+}
+
+/// Snapshot of live human/agent input arbitration state exposed over `cua.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputArbitrationStatus {
+    pub policy: InputArbitrationPolicy,
+    pub active_owner: InputSource,
+    pub held_human_keys: usize,
+    pub held_agent_keys: usize,
+    pub held_human_buttons: usize,
+    pub held_agent_buttons: usize,
+    pub last_human_input_ms_ago: Option<u64>,
+}
+
+const HUMAN_PRIORITY_QUIET_MS: u64 = 1500;
+
 struct HeldState {
     human_keys: HashSet<u16>,
     agent_keys: HashSet<u16>,
@@ -402,6 +433,25 @@ struct HeldState {
     agent_buttons: HashSet<u16>,
     scroll_v_acc: i32,
     scroll_h_acc: i32,
+    policy: InputArbitrationPolicy,
+    active_owner: InputSource,
+    last_human_input: Option<Instant>,
+}
+
+impl Default for HeldState {
+    fn default() -> Self {
+        Self {
+            human_keys: HashSet::new(),
+            agent_keys: HashSet::new(),
+            human_buttons: HashSet::new(),
+            agent_buttons: HashSet::new(),
+            scroll_v_acc: 0,
+            scroll_h_acc: 0,
+            policy: InputArbitrationPolicy::CoPilot,
+            active_owner: InputSource::Human,
+            last_human_input: None,
+        }
+    }
 }
 
 /// Multiplexes human Wayland input and AI agent CUA input onto the three VirtIO
@@ -412,6 +462,7 @@ pub struct VirtioInputMux {
     tablet: VirtioInputHandle,
     mouse: VirtioInputHandle,
     held: Arc<Mutex<HeldState>>,
+    batch_lock: Arc<Mutex<()>>,
 }
 
 impl VirtioInputMux {
@@ -425,12 +476,80 @@ impl VirtioInputMux {
             tablet,
             mouse,
             held: Arc::new(Mutex::new(HeldState::default())),
+            batch_lock: Arc::new(Mutex::new(())),
         }
     }
 
-    pub fn key(&self, source: InputSource, evdev: u32, pressed: bool) {
+    /// Serializes concurrent CUA `ActionBatch` executions on this multiplexer.
+    pub fn lock_batch(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.batch_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns the current human/agent arbitration status.
+    pub fn arbitration_status(&self) -> InputArbitrationStatus {
+        let h = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        InputArbitrationStatus {
+            policy: h.policy,
+            active_owner: h.active_owner,
+            held_human_keys: h.human_keys.len(),
+            held_agent_keys: h.agent_keys.len(),
+            held_human_buttons: h.human_buttons.len(),
+            held_agent_buttons: h.agent_buttons.len(),
+            last_human_input_ms_ago: h.last_human_input.map(|t| t.elapsed().as_millis() as u64),
+        }
+    }
+
+    /// Updates the human/agent co-pilot arbitration policy.
+    pub fn set_policy(&self, policy: InputArbitrationPolicy) {
+        {
+            let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            h.policy = policy;
+        }
+        if policy == InputArbitrationPolicy::HumanOnly {
+            self.release_source(InputSource::Agent);
+        }
+    }
+
+    /// Checks whether `source` is currently permitted to inject input, automatically
+    /// releasing stuck agent keys when a human takes over.
+    fn authorize_source(&self, source: InputSource) -> bool {
+        let release_agent = {
+            let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            match source {
+                InputSource::Human => {
+                    h.last_human_input = Some(Instant::now());
+                    h.active_owner = InputSource::Human;
+                    !h.agent_keys.is_empty() || !h.agent_buttons.is_empty()
+                }
+                InputSource::Agent => {
+                    match h.policy {
+                        InputArbitrationPolicy::HumanOnly => return false,
+                        InputArbitrationPolicy::HumanPriority => {
+                            if h.last_human_input.is_some_and(|t| {
+                                t.elapsed().as_millis() < u128::from(HUMAN_PRIORITY_QUIET_MS)
+                            }) {
+                                return false;
+                            }
+                        }
+                        InputArbitrationPolicy::CoPilot => {}
+                    }
+                    h.active_owner = InputSource::Agent;
+                    false
+                }
+            }
+        };
+        if release_agent {
+            self.release_source(InputSource::Agent);
+        }
+        true
+    }
+
+    pub fn key(&self, source: InputSource, evdev: u32, pressed: bool) -> bool {
+        if !self.authorize_source(source) {
+            return false;
+        }
         let Ok(code) = u16::try_from(evdev) else {
-            return;
+            return false;
         };
         {
             let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -448,11 +567,15 @@ impl VirtioInputMux {
             VirtioInputEvent::new(EV_KEY, code, i32::from(pressed)),
             VirtioInputEvent::syn_report(),
         ]);
+        true
     }
 
-    pub fn mouse_button(&self, source: InputSource, evdev_btn: u32, pressed: bool) {
+    pub fn mouse_button(&self, source: InputSource, evdev_btn: u32, pressed: bool) -> bool {
+        if !self.authorize_source(source) {
+            return false;
+        }
         let Ok(code) = u16::try_from(evdev_btn) else {
-            return;
+            return false;
         };
         {
             let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -470,6 +593,16 @@ impl VirtioInputMux {
             VirtioInputEvent::new(EV_KEY, code, i32::from(pressed)),
             VirtioInputEvent::syn_report(),
         ]);
+        true
+    }
+
+    /// Moves the absolute tablet pointer to `(abs_x, abs_y)` in `0..=32767` with arbitration.
+    pub fn mouse_abs_for(&self, source: InputSource, abs_x: u32, abs_y: u32) -> bool {
+        if !self.authorize_source(source) {
+            return false;
+        }
+        self.mouse_abs(abs_x, abs_y);
+        true
     }
 
     /// Moves the absolute tablet pointer to `(abs_x, abs_y)` in `0..=32767`.
@@ -481,6 +614,22 @@ impl VirtioInputMux {
             VirtioInputEvent::new(EV_ABS, ABS_Y, y),
             VirtioInputEvent::syn_report(),
         ]);
+    }
+
+    /// Moves the absolute tablet pointer using guest framebuffer pixel coordinates with arbitration.
+    pub fn mouse_abs_pixel_for(
+        &self,
+        source: InputSource,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if !self.authorize_source(source) {
+            return false;
+        }
+        self.mouse_abs_pixel(x, y, width, height);
+        true
     }
 
     /// Moves the absolute tablet pointer using guest framebuffer pixel coordinates.
@@ -500,6 +649,15 @@ impl VirtioInputMux {
         self.mouse_abs(ax, ay);
     }
 
+    /// Injects relative pointer motion with human/agent arbitration.
+    pub fn mouse_rel_for(&self, source: InputSource, dx: i32, dy: i32) -> bool {
+        if !self.authorize_source(source) {
+            return false;
+        }
+        self.mouse_rel(dx, dy);
+        true
+    }
+
     pub fn mouse_rel(&self, dx: i32, dy: i32) {
         if dx == 0 && dy == 0 {
             return;
@@ -513,6 +671,20 @@ impl VirtioInputMux {
         }
         evs.push(VirtioInputEvent::syn_report());
         self.mouse.push_events(&evs);
+    }
+
+    /// Injects high-resolution scroll with human/agent arbitration.
+    pub fn scroll_120_for(
+        &self,
+        source: InputSource,
+        horizontal_120: i32,
+        vertical_120: i32,
+    ) -> bool {
+        if !self.authorize_source(source) {
+            return false;
+        }
+        self.scroll_120(horizontal_120, vertical_120);
+        true
     }
 
     /// Injects high-resolution scroll (`120` = 1 wheel detent; positive vertical = scroll down).
@@ -585,50 +757,71 @@ impl VirtioInputMux {
 }
 
 impl InputActuator for VirtioInputMux {
-    fn pointer_move_abs(&mut self, abs_x: u32, abs_y: u32) {
-        self.mouse_abs(abs_x, abs_y);
+    fn pointer_move_abs(&mut self, abs_x: u32, abs_y: u32) -> bool {
+        self.mouse_abs_for(InputSource::Agent, abs_x, abs_y)
     }
 
-    fn pointer_button(&mut self, button: MouseButton, pressed: bool) {
+    fn pointer_button(&mut self, button: MouseButton, pressed: bool) -> bool {
         let code = match button {
             MouseButton::Left => u32::from(BTN_LEFT),
             MouseButton::Middle => u32::from(BTN_MIDDLE),
             MouseButton::Right => u32::from(BTN_RIGHT),
         };
-        self.mouse_button(InputSource::Agent, code, pressed);
+        self.mouse_button(InputSource::Agent, code, pressed)
     }
 
-    fn pointer_scroll(&mut self, dx: i32, dy: i32) {
-        self.scroll_120(dx.saturating_mul(120), dy.saturating_mul(120));
+    fn pointer_scroll(&mut self, dx: i32, dy: i32) -> bool {
+        self.scroll_120_for(
+            InputSource::Agent,
+            dx.saturating_mul(120),
+            dy.saturating_mul(120),
+        )
     }
 
-    fn type_text(&mut self, text: &str) {
+    fn type_text(&mut self, text: &str) -> bool {
+        let mut all_ok = true;
         for ch in text.chars() {
             if let Some((code, shift)) = ascii_to_evdev(ch) {
-                if shift {
-                    self.key(InputSource::Agent, 42, true); // KEY_LEFTSHIFT
+                if shift && !self.key(InputSource::Agent, 42, true) {
+                    all_ok = false;
+                    break;
                 }
-                self.key(InputSource::Agent, u32::from(code), true);
-                self.key(InputSource::Agent, u32::from(code), false);
+                if !self.key(InputSource::Agent, u32::from(code), true) {
+                    if shift {
+                        let _ = self.key(InputSource::Agent, 42, false);
+                    }
+                    all_ok = false;
+                    break;
+                }
+                let _ = self.key(InputSource::Agent, u32::from(code), false);
                 if shift {
-                    self.key(InputSource::Agent, 42, false);
+                    let _ = self.key(InputSource::Agent, 42, false);
                 }
             }
         }
+        all_ok
     }
 
-    fn hotkey(&mut self, keys: &[String]) {
+    fn hotkey(&mut self, keys: &[String]) -> bool {
         let codes: Vec<u32> = keys
             .iter()
             .filter_map(|k| key_name_to_evdev(k))
             .map(u32::from)
             .collect();
+        let mut pressed = Vec::with_capacity(codes.len());
         for &c in &codes {
-            self.key(InputSource::Agent, c, true);
+            if !self.key(InputSource::Agent, c, true) {
+                for &p in pressed.iter().rev() {
+                    let _ = self.key(InputSource::Agent, p, false);
+                }
+                return false;
+            }
+            pressed.push(c);
         }
-        for &c in codes.iter().rev() {
-            self.key(InputSource::Agent, c, false);
+        for &c in pressed.iter().rev() {
+            let _ = self.key(InputSource::Agent, c, false);
         }
+        true
     }
 }
 

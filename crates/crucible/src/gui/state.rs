@@ -32,8 +32,10 @@ use super::view;
 use super::viewport::{DisplayScaleMode, ViewportManager};
 use super::watcher::{
     CreateVmParams, FileDialogPurpose, GuiEvent, ScanWorker, SerialStreamHandle, VmSnapshot,
-    scan_vms, spawn_create_vm, spawn_delete_vm, spawn_launch_vm, spawn_mount_shared_folder,
-    spawn_pause_resume, spawn_reset_vm, spawn_set_iso, spawn_stop_vm,
+    scan_vms, spawn_create_vm, spawn_delete_checkpoint, spawn_delete_vm, spawn_launch_vm,
+    spawn_mount_shared_folder, spawn_pause_resume, spawn_release_agent_input, spawn_reset_vm,
+    spawn_rewind_checkpoint, spawn_save_checkpoint, spawn_set_input_policy, spawn_set_iso,
+    spawn_stop_vm, spawn_take_screenshot,
 };
 
 /// Maximum lines retained in memory for the serial console drawer.
@@ -94,6 +96,8 @@ pub enum ActiveMenu {
     Display,
     /// Send host-intercepted key chords (`Ctrl+Alt+Del`, `Ctrl+Alt+F1..F7`, `Super`).
     SendKeys,
+    /// Sub-50ms CoW checkpoints, rewind, screenshot, and CUA agent input controls.
+    Checkpoints,
     /// VM power & lifecycle actions (Pause, Shut Down, Reset, Restart Fresh, Safe 2D).
     Power,
     /// Overflow actions (`⋯`) for a VM card/row in the Library view.
@@ -149,6 +153,8 @@ pub enum PendingConfirm {
     DeleteVm(String),
     /// Stop and discard a running ephemeral session (fresh restart or Safe 2D reboot).
     DiscardEphemeral { vm: String, safe_2d: bool },
+    /// Rewind a running VM to a saved CoW checkpoint (discards unsaved RAM/disk state).
+    RewindCheckpoint { vm: String, name: String },
 }
 
 /// State of the "New Virtual Machine" modal creation assistant (3 instant flows).
@@ -252,6 +258,21 @@ pub enum Msg {
         safe_2d: bool,
     },
     TogglePauseVm(String),
+    SaveCheckpoint(String),
+    RewindCheckpoint {
+        vm: String,
+        name: String,
+    },
+    DeleteCheckpoint {
+        vm: String,
+        name: String,
+    },
+    SetInputPolicy {
+        vm: String,
+        policy: crucible_vmm::virtio::input::InputArbitrationPolicy,
+    },
+    TakeScreenshot(String),
+    ReleaseAgentInput(String),
     ShutdownVm(String),
     ResetVm {
         vm: String,
@@ -997,6 +1018,50 @@ impl DesktopApp for CrucibleApp {
                     spawn_pause_resume(vm, !is_paused, self.layout.clone(), tx);
                 }
             }
+            Msg::SaveCheckpoint(vm) => {
+                self.active_menu = None;
+                let existing: HashSet<String> = self
+                    .vm_by_name(&vm)
+                    .map(|v| v.checkpoints.iter().map(|c| c.name.clone()).collect())
+                    .unwrap_or_default();
+                let mut idx = existing.len() + 1;
+                let mut name = format!("cp-{idx}");
+                while existing.contains(&name) {
+                    idx += 1;
+                    name = format!("cp-{idx}");
+                }
+                if let Some(tx) = self.events.clone() {
+                    spawn_save_checkpoint(vm, name, self.layout.clone(), tx);
+                }
+            }
+            Msg::RewindCheckpoint { vm, name } => {
+                self.active_menu = None;
+                self.pending_confirm = Some(PendingConfirm::RewindCheckpoint { vm, name });
+            }
+            Msg::DeleteCheckpoint { vm, name } => {
+                self.active_menu = None;
+                if let Some(tx) = self.events.clone() {
+                    spawn_delete_checkpoint(vm, name, self.layout.clone(), tx);
+                }
+            }
+            Msg::SetInputPolicy { vm, policy } => {
+                self.active_menu = None;
+                if let Some(tx) = self.events.clone() {
+                    spawn_set_input_policy(vm, policy, self.layout.clone(), tx);
+                }
+            }
+            Msg::TakeScreenshot(vm) => {
+                self.active_menu = None;
+                if let Some(tx) = self.events.clone() {
+                    spawn_take_screenshot(vm, self.layout.clone(), tx);
+                }
+            }
+            Msg::ReleaseAgentInput(vm) => {
+                self.active_menu = None;
+                if let Some(tx) = self.events.clone() {
+                    spawn_release_agent_input(vm, self.layout.clone(), tx);
+                }
+            }
             Msg::ShutdownVm(vm) => {
                 self.active_menu = None;
                 if let Some(tx) = self.events.clone() {
@@ -1040,6 +1105,9 @@ impl DesktopApp for CrucibleApp {
                         }
                         PendingConfirm::DiscardEphemeral { vm, safe_2d } => {
                             spawn_reset_vm(vm, true, safe_2d, self.layout.clone(), tx);
+                        }
+                        PendingConfirm::RewindCheckpoint { vm, name } => {
+                            spawn_rewind_checkpoint(vm, name, self.layout.clone(), tx);
                         }
                     }
                 }

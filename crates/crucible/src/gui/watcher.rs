@@ -33,6 +33,12 @@ pub struct VmSnapshot {
     pub stale_overlay: bool,
     /// Shared folder tags that have an active `virtiofsd` socket for this running VM.
     pub active_shares: HashSet<String>,
+    /// Whether native `cua.sock` is active on this running VM.
+    pub cua_ready: bool,
+    /// Active human/agent input arbitration policy on this running VM.
+    pub input_policy: Option<crucible_vmm::virtio::input::InputArbitrationPolicy>,
+    /// Active sub-50ms CoW checkpoints on this running VM.
+    pub checkpoints: Vec<crucible_vmm::CheckpointInfo>,
 }
 
 /// Purpose for an asynchronous XDG Desktop Portal `FileChooser` request.
@@ -168,11 +174,31 @@ pub fn scan_vms(layout: &StorageLayout) -> Vec<VmSnapshot> {
             HashSet::new()
         };
 
+        let (cua_ready, input_policy, checkpoints) = if is_running && rt_paths.cua_socket().exists()
+        {
+            match crucible_vmm::cua_server::send_cua_request(
+                &rt_paths.cua_socket(),
+                &crucible_vmm::CuaRequest::Status,
+            ) {
+                Ok(resp) if resp.ok => (
+                    true,
+                    resp.input.map(|i| i.policy),
+                    resp.checkpoints.unwrap_or_default(),
+                ),
+                _ => (false, None, Vec::new()),
+            }
+        } else {
+            (false, None, Vec::new())
+        };
+
         out.push(VmSnapshot {
             config,
             status,
             stale_overlay,
             active_shares,
+            cua_ready,
+            input_policy,
+            checkpoints,
         });
     }
     out
@@ -621,7 +647,31 @@ pub fn spawn_launch_vm(
     });
 }
 
-/// Pause or resume a running VM via QMP (`stop` / `cont`).
+/// Shared checked CUA socket RPC helper for GUI background workers.
+fn call_cua(
+    layout: &StorageLayout,
+    vm: &str,
+    req: &crucible_vmm::CuaRequest,
+) -> crucible_core::Result<crucible_vmm::CuaResponse> {
+    let rt = layout.runtime_paths(vm)?;
+    let resp = crucible_vmm::cua_server::send_cua_request(&rt.cua_socket(), req).map_err(|e| {
+        Error::Protocol {
+            protocol: "cua",
+            message: e.to_string(),
+        }
+    })?;
+    if !resp.ok {
+        return Err(Error::Protocol {
+            protocol: "cua",
+            message: resp
+                .error
+                .unwrap_or_else(|| "CUA request returned error".into()),
+        });
+    }
+    Ok(resp)
+}
+
+/// Pause or resume a running VM via `cua.sock` / `vmm.sock` (native) or QMP (`stop` / `cont`).
 pub fn spawn_pause_resume(
     vm: String,
     pause: bool,
@@ -631,8 +681,30 @@ pub fn spawn_pause_resume(
     spawn_action("pause", sender, move || {
         let res = (|| -> crucible_core::Result<()> {
             let rt = layout.runtime_paths(&vm)?;
-            let mut qmp = QmpClient::connect(&rt.qmp_socket())?;
-            if pause { qmp.pause() } else { qmp.resume() }
+            if rt.cua_socket().exists() {
+                let req = if pause {
+                    crucible_vmm::CuaRequest::Pause
+                } else {
+                    crucible_vmm::CuaRequest::Resume
+                };
+                let _ = call_cua(&layout, &vm, &req)?;
+                Ok(())
+            } else if rt.vmm_socket().exists() {
+                let cmd = if pause { "pause" } else { "resume" };
+                crucible_core::vmm_control_command(
+                    &rt.vmm_socket(),
+                    cmd,
+                    std::time::Duration::from_secs(2),
+                )
+                .map(|_| ())
+                .map_err(|e| Error::Protocol {
+                    protocol: "vmm",
+                    message: e.to_string(),
+                })
+            } else {
+                let mut qmp = QmpClient::connect(&rt.qmp_socket())?;
+                if pause { qmp.pause() } else { qmp.resume() }
+            }
         })();
         match res {
             Ok(()) => GuiEvent::ActionCompleted {
@@ -647,10 +719,227 @@ pub fn spawn_pause_resume(
                 select_vm: None,
             },
             Err(err) => GuiEvent::ActionCompleted {
-                title: format!("QMP error on {vm}"),
+                title: format!("Pause/resume failed on {vm}"),
                 detail: Some(err.to_string()),
                 is_error: true,
                 refresh_vms: true,
+                select_vm: None,
+            },
+        }
+    });
+}
+
+/// Save a sub-50ms CoW checkpoint via `cua.sock`.
+pub fn spawn_save_checkpoint(
+    vm: String,
+    name: String,
+    layout: StorageLayout,
+    sender: EventSender<GuiEvent>,
+) {
+    spawn_action("checkpoint", sender, move || {
+        let res = call_cua(&layout, &vm, &crucible_vmm::CuaRequest::Checkpoint { name }).and_then(
+            |resp| {
+                resp.checkpoint.ok_or_else(|| Error::Protocol {
+                    protocol: "cua",
+                    message: "missing checkpoint metadata".into(),
+                })
+            },
+        );
+        match res {
+            Ok(cp) => GuiEvent::ActionCompleted {
+                title: format!("Saved checkpoint '{}'", cp.name),
+                detail: Some(format!(
+                    "{} pages, {} disks in {:.2} ms",
+                    cp.saved_pages,
+                    cp.disk_snapshots,
+                    cp.elapsed_us as f64 / 1000.0
+                )),
+                is_error: false,
+                refresh_vms: true,
+                select_vm: None,
+            },
+            Err(err) => GuiEvent::ActionCompleted {
+                title: format!("Checkpoint failed on {vm}"),
+                detail: Some(err.to_string()),
+                is_error: true,
+                refresh_vms: false,
+                select_vm: None,
+            },
+        }
+    });
+}
+
+/// Rewind a running VM to a named CoW checkpoint (<50 ms) via `cua.sock`.
+pub fn spawn_rewind_checkpoint(
+    vm: String,
+    name: String,
+    layout: StorageLayout,
+    sender: EventSender<GuiEvent>,
+) {
+    spawn_action("rewind", sender, move || {
+        let res =
+            call_cua(&layout, &vm, &crucible_vmm::CuaRequest::Rewind { name }).and_then(|resp| {
+                resp.rewind.ok_or_else(|| Error::Protocol {
+                    protocol: "cua",
+                    message: "missing rewind report".into(),
+                })
+            });
+        match res {
+            Ok(rw) => GuiEvent::ActionCompleted {
+                title: format!("Rewound {vm} to '{}'", rw.name),
+                detail: Some(format!(
+                    "{} pages, {} disks in {:.2} ms",
+                    rw.restored_pages,
+                    rw.restored_disks,
+                    rw.elapsed_us as f64 / 1000.0
+                )),
+                is_error: false,
+                refresh_vms: true,
+                select_vm: None,
+            },
+            Err(err) => GuiEvent::ActionCompleted {
+                title: format!("Rewind failed on {vm}"),
+                detail: Some(err.to_string()),
+                is_error: true,
+                refresh_vms: false,
+                select_vm: None,
+            },
+        }
+    });
+}
+
+/// Delete a named CoW checkpoint via `cua.sock`.
+pub fn spawn_delete_checkpoint(
+    vm: String,
+    name: String,
+    layout: StorageLayout,
+    sender: EventSender<GuiEvent>,
+) {
+    spawn_action("del-checkpoint", sender, move || {
+        match call_cua(
+            &layout,
+            &vm,
+            &crucible_vmm::CuaRequest::DeleteCheckpoint { name: name.clone() },
+        ) {
+            Ok(_) => GuiEvent::ActionCompleted {
+                title: format!("Deleted checkpoint '{name}'"),
+                detail: None,
+                is_error: false,
+                refresh_vms: true,
+                select_vm: None,
+            },
+            Err(err) => GuiEvent::ActionCompleted {
+                title: format!("Failed to delete checkpoint '{name}'"),
+                detail: Some(err.to_string()),
+                is_error: true,
+                refresh_vms: false,
+                select_vm: None,
+            },
+        }
+    });
+}
+
+/// Update human/agent input arbitration policy via `cua.sock`.
+pub fn spawn_set_input_policy(
+    vm: String,
+    policy: crucible_vmm::virtio::input::InputArbitrationPolicy,
+    layout: StorageLayout,
+    sender: EventSender<GuiEvent>,
+) {
+    spawn_action("input-policy", sender, move || {
+        match call_cua(
+            &layout,
+            &vm,
+            &crucible_vmm::CuaRequest::SetInputPolicy { policy },
+        ) {
+            Ok(_) => GuiEvent::ActionCompleted {
+                title: format!("Updated input policy on {vm}"),
+                detail: None,
+                is_error: false,
+                refresh_vms: true,
+                select_vm: None,
+            },
+            Err(err) => GuiEvent::ActionCompleted {
+                title: format!("Failed to set input policy on {vm}"),
+                detail: Some(err.to_string()),
+                is_error: true,
+                refresh_vms: false,
+                select_vm: None,
+            },
+        }
+    });
+}
+
+/// Capture a PNG screenshot of a running VM via `cua.sock` (or QMP fallback).
+pub fn spawn_take_screenshot(vm: String, layout: StorageLayout, sender: EventSender<GuiEvent>) {
+    spawn_action("screenshot", sender, move || {
+        let res = (|| -> crucible_core::Result<(PathBuf, u32, u32)> {
+            let rt = layout.runtime_paths(&vm)?;
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let dest = rt.dir().join(format!("screenshot-{ts}.png"));
+            if rt.cua_socket().exists() {
+                let resp = call_cua(
+                    &layout,
+                    &vm,
+                    &crucible_vmm::CuaRequest::Capture { path: dest.clone() },
+                )?;
+                let f = resp.frame.unwrap_or(crucible_vmm::FrameMeta {
+                    generation: 0,
+                    width: 0,
+                    height: 0,
+                    dirty_rects: Vec::new(),
+                });
+                Ok((dest, f.width, f.height))
+            } else {
+                let mut qmp = QmpClient::connect(&rt.qmp_socket())?;
+                let info = qmp.screendump_png(&dest)?;
+                Ok((info.path, info.width, info.height))
+            }
+        })();
+        match res {
+            Ok((path, w, h)) => GuiEvent::ActionCompleted {
+                title: format!("Saved screenshot ({w}×{h})"),
+                detail: Some(path.display().to_string()),
+                is_error: false,
+                refresh_vms: false,
+                select_vm: None,
+            },
+            Err(err) => GuiEvent::ActionCompleted {
+                title: format!("Screenshot failed on {vm}"),
+                detail: Some(err.to_string()),
+                is_error: true,
+                refresh_vms: false,
+                select_vm: None,
+            },
+        }
+    });
+}
+
+/// Release any agent-held keys/buttons on a running VM via `cua.sock`.
+pub fn spawn_release_agent_input(vm: String, layout: StorageLayout, sender: EventSender<GuiEvent>) {
+    spawn_action("release-input", sender, move || {
+        match call_cua(
+            &layout,
+            &vm,
+            &crucible_vmm::CuaRequest::ReleaseInput {
+                source: crucible_vmm::ReleaseInputSource::Agent,
+            },
+        ) {
+            Ok(_) => GuiEvent::ActionCompleted {
+                title: format!("Released agent input on {vm}"),
+                detail: None,
+                is_error: false,
+                refresh_vms: false,
+                select_vm: None,
+            },
+            Err(err) => GuiEvent::ActionCompleted {
+                title: format!("Failed to release input on {vm}"),
+                detail: Some(err.to_string()),
+                is_error: true,
+                refresh_vms: false,
                 select_vm: None,
             },
         }

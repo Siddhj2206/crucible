@@ -14,7 +14,8 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::error::Result;
 use crate::memory::GuestMemory;
@@ -62,9 +63,74 @@ pub fn clone_disk_reflink(src: &Path, dst: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Restores `dst_file` in-place from a snapshot at `snap_path` using Linux `FICLONE`
+/// (O(1) extent replacement on Btrfs/XFS), falling back to positional byte copy.
+pub fn restore_disk_reflink(snap_path: &Path, dst_file: &File) -> Result<bool> {
+    let snap_file = File::open(snap_path)?;
+    // SAFETY: `dst_file` and `snap_file` are valid open file descriptors; `FICLONE`
+    // atomically replaces `dst_file`'s extents with `snap_file`'s on CoW filesystems.
+    let ret = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, snap_file.as_raw_fd()) };
+    if ret == 0 {
+        let _ = dst_file.sync_data();
+        return Ok(true);
+    }
+    let len = snap_file.metadata()?.len();
+    dst_file.set_len(len)?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut off = 0u64;
+    while off < len {
+        let to_read = ((len - off) as usize).min(buf.len());
+        snap_file.read_exact_at(&mut buf[..to_read], off)?;
+        dst_file.write_all_at(&buf[..to_read], off)?;
+        off += to_read as u64;
+    }
+    let _ = dst_file.sync_data();
+    Ok(false)
+}
+
+/// Thread-safe handle to a writable `VirtioBlk` backing file for instant CoW checkpoints.
+#[derive(Clone)]
+pub struct DiskCheckpointHandle {
+    path: PathBuf,
+    file: Arc<Mutex<File>>,
+}
+
+impl DiskCheckpointHandle {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Flushes pending writes and creates an instant `FICLONE` reflink snapshot at `dst`.
+    pub fn snapshot_to(&self, dst: &Path) -> Result<bool> {
+        let guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = guard.sync_data();
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(dst);
+        let dst_file = OpenOptions::new().write(true).create_new(true).open(dst)?;
+        // SAFETY: Both `dst_file` and `guard` are valid open file descriptors.
+        let ret = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, guard.as_raw_fd()) };
+        if ret == 0 {
+            return Ok(true);
+        }
+        drop(dst_file);
+        drop(guard);
+        std::fs::copy(&self.path, dst)?;
+        Ok(false)
+    }
+
+    /// Restores the active disk file in-place from a previously taken snapshot at `snap`.
+    pub fn restore_from(&self, snap: &Path) -> Result<bool> {
+        let guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        restore_disk_reflink(snap, &guard)
+    }
+}
+
 /// VirtIO Block device backed by a host file (sparse raw disk image or ISO).
 pub struct VirtioBlk {
-    file: File,
+    path: PathBuf,
+    file: Arc<Mutex<File>>,
     capacity_sectors: u64,
     read_only: bool,
     serial_id: String,
@@ -77,10 +143,19 @@ impl VirtioBlk {
         let len = file.metadata()?.len();
         let capacity_sectors = len / SECTOR_SIZE;
         Ok(Self {
-            file,
+            path: path.to_path_buf(),
+            file: Arc::new(Mutex::new(file)),
             capacity_sectors,
             read_only,
             serial_id: serial_id.into(),
+        })
+    }
+
+    /// Returns a checkpoint handle if this block device is writable.
+    pub fn checkpoint_handle(&self) -> Option<DiskCheckpointHandle> {
+        (!self.read_only).then(|| DiskCheckpointHandle {
+            path: self.path.clone(),
+            file: Arc::clone(&self.file),
         })
     }
 
@@ -92,11 +167,12 @@ impl VirtioBlk {
         if len == 0 {
             return Ok(());
         }
-        // SAFETY: `self.file` is a valid writable fd; `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`
+        let guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `guard` is a valid writable fd; `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`
         // zeroes the range and releases backing blocks on sparse/CoW filesystems.
         let ret = unsafe {
             libc::fallocate(
-                self.file.as_raw_fd(),
+                guard.as_raw_fd(),
                 libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
                 offset as libc::off_t,
                 len as libc::off_t,
@@ -219,8 +295,9 @@ impl VirtioDevice for VirtioBlk {
                         while rem > 0 {
                             let chunk_len = rem.min(MAX_CHUNK_BYTES);
                             buf.resize(chunk_len, 0);
-                            if self.file.read_exact_at(&mut buf, file_offset).is_err() {
-                                match self.file.read_at(&mut buf, file_offset) {
+                            let file_guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+                            if file_guard.read_exact_at(&mut buf, file_offset).is_err() {
+                                match file_guard.read_at(&mut buf, file_offset) {
                                     Ok(n) => buf[n..].fill(0),
                                     Err(_) => {
                                         status = VIRTIO_BLK_S_IOERR;
@@ -228,6 +305,7 @@ impl VirtioDevice for VirtioBlk {
                                     }
                                 }
                             }
+                            drop(file_guard);
                             if mem.write_slice(gpa, &buf).is_err() {
                                 status = VIRTIO_BLK_S_IOERR;
                                 break;
@@ -264,9 +342,14 @@ impl VirtioDevice for VirtioBlk {
                             while rem > 0 {
                                 let chunk_len = rem.min(MAX_CHUNK_BYTES);
                                 buf.resize(chunk_len, 0);
-                                if mem.read_slice(gpa, &mut buf).is_err()
-                                    || self.file.write_all_at(&buf, file_offset).is_err()
-                                {
+                                let write_ok = mem.read_slice(gpa, &mut buf).is_ok()
+                                    && self
+                                        .file
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .write_all_at(&buf, file_offset)
+                                        .is_ok();
+                                if !write_ok {
                                     status = VIRTIO_BLK_S_IOERR;
                                     break;
                                 }
@@ -283,7 +366,14 @@ impl VirtioDevice for VirtioBlk {
                     }
                 }
                 VIRTIO_BLK_T_FLUSH => {
-                    if !self.read_only && self.file.sync_data().is_err() {
+                    if !self.read_only
+                        && self
+                            .file
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .sync_data()
+                            .is_err()
+                    {
                         status = VIRTIO_BLK_S_IOERR;
                     }
                 }
@@ -339,7 +429,13 @@ impl VirtioDevice for VirtioBlk {
                                 let mut cur = off;
                                 while rem > 0 {
                                     let n = (rem as usize).min(chunk.len());
-                                    if self.file.write_all_at(&chunk[..n], cur).is_err() {
+                                    if self
+                                        .file
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .write_all_at(&chunk[..n], cur)
+                                        .is_err()
+                                    {
                                         status = VIRTIO_BLK_S_IOERR;
                                         break;
                                     }

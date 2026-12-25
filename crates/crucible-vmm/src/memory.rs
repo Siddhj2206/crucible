@@ -3,11 +3,13 @@
     reason = "Audited memfd_create + ftruncate + madvise(MADV_HUGEPAGE) for guest RAM"
 )]
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use vm_memory::{
     Address, Bytes, FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryMmap,
@@ -40,6 +42,8 @@ pub struct GuestMemory {
     fd: OwnedFd,
     mmap: Arc<GuestMemoryMmap>,
     size: usize,
+    track_userspace_dirty: AtomicBool,
+    userspace_dirty_pages: Mutex<HashSet<u64>>,
 }
 
 impl GuestMemory {
@@ -115,7 +119,39 @@ impl GuestMemory {
             fd,
             mmap: Arc::new(mmap),
             size,
+            track_userspace_dirty: AtomicBool::new(false),
+            userspace_dirty_pages: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Enables or disables tracking of host userspace writes (e.g. VirtIO DMA)
+    /// into guest RAM so CoW checkpoints/rewinds never miss device-written pages.
+    pub fn set_userspace_dirty_tracking(&self, enabled: bool) {
+        self.track_userspace_dirty.store(enabled, Ordering::Release);
+        if !enabled {
+            self.userspace_dirty_pages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+    }
+
+    /// Drains all 4 KiB-aligned GPAs dirtied by host userspace writes since the last drain.
+    pub fn take_userspace_dirty_pages(&self) -> Vec<u64> {
+        let mut set = self
+            .userspace_dirty_pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.drain().collect()
+    }
+
+    /// Writes `data` directly without recording a userspace dirty page (used by rewind).
+    pub fn write_slice_untracked(&self, gpa: u64, data: &[u8]) -> Result<()> {
+        self.mmap
+            .write_slice(data, GuestAddress(gpa))
+            .map_err(|err| {
+                VmmError::Memory(format!("write_slice({gpa:#x}, {}): {err}", data.len()))
+            })
     }
 
     /// Returns the underlying `rust-vmm` `GuestMemoryMmap` for `virtio-queue` & `vhost`.
@@ -164,7 +200,24 @@ impl GuestMemory {
             .write_slice(data, GuestAddress(gpa))
             .map_err(|err| {
                 VmmError::Memory(format!("write_slice({gpa:#x}, {}): {err}", data.len()))
-            })
+            })?;
+        if self.track_userspace_dirty.load(Ordering::Acquire) && !data.is_empty() {
+            let start_page = gpa & !0xfff;
+            let end_page = gpa.saturating_add(data.len() as u64 - 1) & !0xfff;
+            let mut set = self
+                .userspace_dirty_pages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut p = start_page;
+            loop {
+                set.insert(p);
+                if p >= end_page {
+                    break;
+                }
+                p = p.saturating_add(4096);
+            }
+        }
+        Ok(())
     }
 
     /// Reads `buf.len()` bytes from guest physical memory starting at `gpa`.

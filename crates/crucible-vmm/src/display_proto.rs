@@ -659,13 +659,14 @@ fn handle_client_msg(
             input.mouse_button(InputSource::Human, evdev, pressed);
         }
         DisplayClientMsg::MouseAbs { x, y } => {
-            input.mouse_abs_pixel(x, y, scanout_size.0, scanout_size.1);
+            let _ =
+                input.mouse_abs_pixel_for(InputSource::Human, x, y, scanout_size.0, scanout_size.1);
         }
         DisplayClientMsg::MouseRel { dx, dy } => {
-            input.mouse_rel(dx, dy);
+            let _ = input.mouse_rel_for(InputSource::Human, dx, dy);
         }
         DisplayClientMsg::Scroll120 { h120, v120 } => {
-            input.scroll_120(h120, v120);
+            let _ = input.scroll_120_for(InputSource::Human, h120, v120);
         }
         DisplayClientMsg::SetDisplayInfo { width, height } => {
             gpu.request_resize(width, height);

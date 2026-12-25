@@ -133,6 +133,129 @@ pub(super) fn build_send_keys_menu_entries() -> Vec<MenuEntry<Msg>> {
     ]
 }
 
+pub(super) fn build_checkpoints_menu_entries(vm: &VmSnapshot) -> Vec<MenuEntry<Msg>> {
+    use crucible_vmm::virtio::input::InputArbitrationPolicy;
+
+    let vm_save = vm.config.name.clone();
+    let vm_shot = vm.config.name.clone();
+    let vm_rel = vm.config.name.clone();
+    let cur_policy = vm.input_policy.unwrap_or(InputArbitrationPolicy::CoPilot);
+    let vm_p1 = vm.config.name.clone();
+    let vm_p2 = vm.config.name.clone();
+    let vm_p3 = vm.config.name.clone();
+
+    let mut entries = vec![
+        MenuEntry::Item(MenuItem {
+            key: NodeKey::named("mi-cp-save"),
+            icon: Some(Icon::Add),
+            label: "Save Checkpoint".into(),
+            on_click: Some((move || Msg::SaveCheckpoint(vm_save.clone())).into()),
+            ..MenuItem::default()
+        }),
+        MenuEntry::Item(MenuItem {
+            key: NodeKey::named("mi-cp-screenshot"),
+            icon: Some(Icon::Crop),
+            label: "Take Screenshot".into(),
+            on_click: Some((move || Msg::TakeScreenshot(vm_shot.clone())).into()),
+            ..MenuItem::default()
+        }),
+        MenuEntry::Item(MenuItem {
+            key: NodeKey::named("mi-cp-release-agent"),
+            icon: Some(Icon::Keyboard),
+            label: "Release Agent Input".into(),
+            on_click: Some((move || Msg::ReleaseAgentInput(vm_rel.clone())).into()),
+            ..MenuItem::default()
+        }),
+        MenuEntry::Separator,
+        MenuEntry::Item(MenuItem {
+            key: NodeKey::named("mi-policy-copilot"),
+            label: "Input: Co-Pilot".into(),
+            checked: Some(cur_policy == InputArbitrationPolicy::CoPilot),
+            on_click: Some(
+                (move || Msg::SetInputPolicy {
+                    vm: vm_p1.clone(),
+                    policy: InputArbitrationPolicy::CoPilot,
+                })
+                .into(),
+            ),
+            ..MenuItem::default()
+        }),
+        MenuEntry::Item(MenuItem {
+            key: NodeKey::named("mi-policy-human-priority"),
+            label: "Input: Human Priority".into(),
+            checked: Some(cur_policy == InputArbitrationPolicy::HumanPriority),
+            on_click: Some(
+                (move || Msg::SetInputPolicy {
+                    vm: vm_p2.clone(),
+                    policy: InputArbitrationPolicy::HumanPriority,
+                })
+                .into(),
+            ),
+            ..MenuItem::default()
+        }),
+        MenuEntry::Item(MenuItem {
+            key: NodeKey::named("mi-policy-human-only"),
+            label: "Input: Human Only".into(),
+            checked: Some(cur_policy == InputArbitrationPolicy::HumanOnly),
+            on_click: Some(
+                (move || Msg::SetInputPolicy {
+                    vm: vm_p3.clone(),
+                    policy: InputArbitrationPolicy::HumanOnly,
+                })
+                .into(),
+            ),
+            ..MenuItem::default()
+        }),
+    ];
+
+    if !vm.checkpoints.is_empty() {
+        entries.push(MenuEntry::Separator);
+        for cp in vm.checkpoints.iter().rev() {
+            let vm_rw = vm.config.name.clone();
+            let cp_name = cp.name.clone();
+            let label = format!(
+                "Rewind: {} ({:.1} ms)",
+                cp.name,
+                cp.elapsed_us as f64 / 1000.0
+            );
+            entries.push(MenuEntry::Item(MenuItem {
+                key: NodeKey::named("mi-cp-rewind").child(&cp.name),
+                icon: Some(Icon::RestartAlt),
+                label,
+                on_click: Some(
+                    (move || Msg::RewindCheckpoint {
+                        vm: vm_rw.clone(),
+                        name: cp_name.clone(),
+                    })
+                    .into(),
+                ),
+                ..MenuItem::default()
+            }));
+        }
+        if let Some(latest) = vm.checkpoints.last() {
+            let vm_del = vm.config.name.clone();
+            let del_name = latest.name.clone();
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::Item(MenuItem {
+                key: NodeKey::named("mi-cp-delete-latest"),
+                icon: Some(Icon::Delete),
+                label: format!("Delete '{}'", latest.name),
+                danger: true,
+                on_click: Some(
+                    (move || Msg::DeleteCheckpoint {
+                        vm: vm_del.clone(),
+                        name: del_name.clone(),
+                    })
+                    .into(),
+                ),
+                ..MenuItem::default()
+            }));
+        }
+    }
+
+    entries
+}
+
 pub(super) fn build_power_menu_entries(vm: &VmSnapshot) -> Vec<MenuEntry<Msg>> {
     let is_running = vm.status.state == "running" || vm.status.state == "paused";
     let is_paused = vm.status.state == "paused";
@@ -1263,6 +1386,14 @@ pub(super) fn build_pending_confirm(pending: &PendingConfirm) -> AlertDialog<Msg
             } else {
                 "Restart".to_owned()
             },
+        ),
+        PendingConfirm::RewindCheckpoint { vm, name } => (
+            NodeKey::named("rewind-checkpoint-confirm"),
+            Icon::RestartAlt,
+            format!("Rewind '{vm}' to '{name}'?"),
+            "Current unsaved RAM and disk changes since this checkpoint will be discarded."
+                .to_owned(),
+            "Rewind".to_owned(),
         ),
     };
 

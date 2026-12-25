@@ -327,6 +327,9 @@ mod tests {
             },
             stale_overlay: false,
             active_shares: HashSet::new(),
+            cua_ready: true,
+            checkpoints: Vec::new(),
+            input_policy: None,
         };
         let _ = app.on_background_event(GuiEvent::VmsReloaded(vec![snap]), now);
         app.viewports
@@ -495,6 +498,9 @@ mod tests {
                     },
                     stale_overlay: false,
                     active_shares,
+                    cua_ready: true,
+                    checkpoints: Vec::new(),
+                    input_policy: None,
                 },
                 super::watcher::VmSnapshot {
                     config: fedora.clone(),
@@ -514,6 +520,9 @@ mod tests {
                     },
                     stale_overlay: false,
                     active_shares: HashSet::new(),
+                    cua_ready: false,
+                    checkpoints: Vec::new(),
+                    input_policy: None,
                 },
                 super::watcher::VmSnapshot {
                     config: arch_live.clone(),
@@ -533,6 +542,9 @@ mod tests {
                     },
                     stale_overlay: false,
                     active_shares: HashSet::new(),
+                    cua_ready: false,
+                    checkpoints: Vec::new(),
+                    input_policy: None,
                 },
             ];
 
@@ -702,6 +714,9 @@ mod tests {
                 },
                 stale_overlay: false,
                 active_shares,
+                cua_ready: true,
+                checkpoints: Vec::new(),
+                input_policy: None,
             },
             super::watcher::VmSnapshot {
                 config: fedora,
@@ -721,6 +736,9 @@ mod tests {
                 },
                 stale_overlay: false,
                 active_shares: HashSet::new(),
+                cua_ready: false,
+                checkpoints: Vec::new(),
+                input_policy: None,
             },
             super::watcher::VmSnapshot {
                 config: arch_live,
@@ -740,6 +758,9 @@ mod tests {
                 },
                 stale_overlay: false,
                 active_shares: HashSet::new(),
+                cua_ready: false,
+                checkpoints: Vec::new(),
+                input_policy: None,
             },
         ];
 

@@ -10,6 +10,7 @@ pub mod disk;
 pub mod display;
 pub mod error;
 pub mod guest;
+pub mod guestd;
 pub mod ops;
 pub mod paths;
 pub mod probe;
@@ -38,6 +39,9 @@ pub use error::{Error, Result};
 pub use guest::{
     GuestExecOutput, GuestExecStatus, QgaClient, VmStatus, build_ssh_remote_command, exec_in_guest,
     exec_via_ssh, query_vm_status, validate_ssh_user,
+};
+pub use guestd::{
+    CRUCIBLE_GUESTD_PORT, GuestdClient, GuestdRequest, GuestdResponse, derive_vsock_cid,
 };
 pub use ops::{create_vm, delete_vm, mount_shared_folder, set_vm_iso};
 pub use paths::{MAX_VM_NAME_LEN, RuntimePaths, StorageLayout, VmPaths, validate_vm_name};

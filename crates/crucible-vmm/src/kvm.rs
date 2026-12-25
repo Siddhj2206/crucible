@@ -445,6 +445,15 @@ impl SmmController {
             .smi_locked
     }
 
+    /// Returns the current AS0 Slot 0 byte length (reduced when TSEG is split off).
+    pub fn as0_slot0_size(&self) -> u64 {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.split_tseg_size {
+            Some(tseg) => self.low_ram_size.saturating_sub(tseg),
+            None => self.low_ram_size,
+        }
+    }
+
     /// Updates KVM Address Space 0 (non-SMM) TSEG visibility when Q35 MCH `SMRAMC` / `ESMRAMC`
     /// changes. Address Space 1 (SMM) always maps the full Low RAM including TSEG.
     pub fn update_tseg(&self, tseg_size: u64, tseg_open_in_as0: bool) {

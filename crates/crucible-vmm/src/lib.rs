@@ -6,7 +6,9 @@
 
 pub mod acpi;
 pub mod boot;
+pub mod checkpoint;
 pub mod cua;
+pub mod cua_server;
 pub mod display_proto;
 pub mod error;
 pub mod firmware;
@@ -20,10 +22,12 @@ pub mod smbios;
 pub mod tpm;
 pub mod virtio;
 
+pub use checkpoint::{CheckpointInfo, RewindReport};
 pub use cua::{
     ActionBatch, BatchReport, CuaAction, DamageRect, FrameMeta, FrameSurface, InputActuator,
     MouseButton, PointerCoord, execute_batch,
 };
+pub use cua_server::{CuaRequest, CuaResponse, CuaServer, ReleaseInputSource};
 pub use error::{Result, VmmError};
 pub use kvm::GuestOsFamily;
 pub use machine::{

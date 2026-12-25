@@ -22,11 +22,13 @@ use triton_kit::{
 };
 
 use super::dialogs::{
-    build_display_menu_entries, build_power_menu_entries, build_send_keys_menu_entries,
+    build_checkpoints_menu_entries, build_display_menu_entries, build_power_menu_entries,
+    build_send_keys_menu_entries,
 };
 use super::{
-    display_menu_trigger_key, format_gib, power_menu_trigger_key, send_keys_trigger_key,
-    serial_console_key, viewport_surface_key, vm_mode_icon, vm_mode_label, vm_status_badge,
+    checkpoints_menu_trigger_key, display_menu_trigger_key, format_gib, power_menu_trigger_key,
+    send_keys_trigger_key, serial_console_key, viewport_surface_key, vm_mode_icon, vm_mode_label,
+    vm_status_badge,
 };
 use crate::gui::state::{ActiveMenu, CrucibleApp, Msg, PrefsTab};
 use crate::gui::viewport::DisplayScaleMode;
@@ -209,6 +211,37 @@ pub(super) fn build_vm_display_page(
             theme,
         );
         nav = nav.header_end(keys_btn);
+    }
+
+    if is_active && vm.cua_ready {
+        let cp_open = app.active_menu == Some(ActiveMenu::Checkpoints);
+        let cp_btn = with_popover_menu(
+            with_tooltip(
+                icon_button(
+                    theme,
+                    ctx.widgets(),
+                    IconButton::new(checkpoints_menu_trigger_key(), Icon::Sync)
+                        .toggled(cp_open)
+                        .tone(ButtonTone::Text)
+                        .size(ButtonSize::S)
+                        .on_click(|| Msg::ToggleMenu(ActiveMenu::Checkpoints)),
+                ),
+                checkpoints_menu_trigger_key(),
+                Tooltip::new("Checkpoints & CUA").placement(OverlayPlacement::BottomCenter),
+                theme,
+                ctx,
+            ),
+            cp_open,
+            OverlayPlacement::BottomEnd,
+            Menu {
+                key: NodeKey::named("menu-checkpoints"),
+                width: 256.0,
+                entries: build_checkpoints_menu_entries(vm),
+            },
+            || Msg::CloseMenu,
+            theme,
+        );
+        nav = nav.header_end(cp_btn);
     }
 
     let serial_key = NodeKey::named("display-serial-toggle");

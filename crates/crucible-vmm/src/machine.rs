@@ -8,7 +8,7 @@ use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,9 @@ use crate::acpi::{PCI_RESET_PORT, high_pci_mmio_base};
 use crate::boot::{
     KVM_IDENTITY_MAP_ADDR, KVM_TSS_ADDR, configure_vcpu_for_linux_64bit, load_linux_bzimage,
 };
+use crate::checkpoint::{CheckpointEngine, CheckpointInfo, QuiescedVm, RewindReport, VcpuSnapshot};
 use crate::cua::FrameSurface;
+use crate::cua_server::CuaServer;
 use crate::display_proto::DisplayServer;
 use crate::error::{Result, VmmError};
 use crate::firmware::{AcpiPm, CMOS_DATA_PORT, CMOS_INDEX_PORT, CmosRtc, FwCfg, OVMF_DEBUG_PORT};
@@ -36,7 +38,7 @@ use crate::pci::PciBus;
 use crate::pflash::CfiPflash01;
 use crate::serial::{COM1_IRQ, COM1_PORT_BASE, COM1_PORT_END, Serial16550};
 use crate::tpm::TpmCrb;
-use crate::virtio::blk::VirtioBlk;
+use crate::virtio::blk::{DiskCheckpointHandle, VirtioBlk};
 use crate::virtio::gpu::{GPU_SHM_BAR_SIZE, Gpu3dConfig, VirtioGpu};
 use crate::virtio::input::{VirtioInput, VirtioInputKind, VirtioInputMux};
 use crate::virtio::scsi::VirtioScsiCdrom;
@@ -139,6 +141,10 @@ pub struct VmSpec {
     pub cdrom_iso: Option<PathBuf>,
     /// Optional `display.sock` path (`AF_UNIX` `SOCK_SEQPACKET`) for Triton GUI.
     pub display_socket: Option<PathBuf>,
+    /// Optional `cua.sock` path (`AF_UNIX` `SOCK_STREAM` JSON-lines) for Skydive CUA & checkpoints.
+    pub cua_socket: Option<PathBuf>,
+    /// Optional directory for CoW disk checkpoint snapshots (defaults to a temp dir).
+    pub checkpoint_dir: Option<PathBuf>,
     /// Optional `serial.log` path to tee COM1 guest console output to disk.
     pub serial_log: Option<PathBuf>,
     /// Optional `passt --vhost-user` socket path (`virtio-net`).
@@ -203,9 +209,147 @@ pub enum StopReason {
     TimedOut,
 }
 
+#[derive(Default)]
+enum PauseCommand {
+    #[default]
+    None,
+    Capture {
+        op_gen: u64,
+    },
+    Restore {
+        op_gen: u64,
+        snaps: Vec<VcpuSnapshot>,
+    },
+}
+
+#[derive(Default)]
+struct PauseState {
+    active_vcpus: u32,
+    paused_vcpus: u32,
+    next_op_gen: u64,
+    command: PauseCommand,
+    acked_count: u32,
+    captured: Vec<VcpuSnapshot>,
+    op_error: Option<String>,
+}
+
+/// Microsecond generation-acked vCPU pause/quiesce barrier for CoW checkpoints,
+/// rewinds, and GUI pause/resume.
+struct PauseBarrier {
+    pause_requested: AtomicBool,
+    user_paused: AtomicBool,
+    op_lock: Mutex<()>,
+    state: Mutex<PauseState>,
+    all_paused_cv: Condvar,
+    resume_cv: Condvar,
+}
+
+impl PauseBarrier {
+    fn new() -> Self {
+        Self {
+            pause_requested: AtomicBool::new(false),
+            user_paused: AtomicBool::new(false),
+            op_lock: Mutex::new(()),
+            state: Mutex::new(PauseState::default()),
+            all_paused_cv: Condvar::new(),
+            resume_cv: Condvar::new(),
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.pause_requested.load(Ordering::Acquire)
+    }
+
+    fn is_user_paused(&self) -> bool {
+        self.user_paused.load(Ordering::Acquire)
+    }
+
+    fn register_vcpu(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_vcpus = st.active_vcpus.saturating_add(1);
+    }
+
+    fn unregister_vcpu(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_vcpus = st.active_vcpus.saturating_sub(1);
+        self.all_paused_cv.notify_all();
+    }
+
+    fn wake_on_stop(&self) {
+        let _st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.pause_requested.store(false, Ordering::Release);
+        self.resume_cv.notify_all();
+        self.all_paused_cv.notify_all();
+    }
+
+    fn park_vcpu(&self, vcpu_id: u32, vcpu: &VcpuFd, stop_requested: &AtomicBool) {
+        let mut handled_gen = 0u64;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.paused_vcpus = st.paused_vcpus.saturating_add(1);
+        if st.paused_vcpus >= st.active_vcpus {
+            self.all_paused_cv.notify_all();
+        }
+
+        while self.pause_requested.load(Ordering::Acquire)
+            && !stop_requested.load(Ordering::Acquire)
+        {
+            match &st.command {
+                PauseCommand::Capture { op_gen } if *op_gen != handled_gen => {
+                    let g = *op_gen;
+                    drop(st);
+                    let cap_res = VcpuSnapshot::capture(vcpu, vcpu_id);
+                    st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    match cap_res {
+                        Ok(snap) => st.captured.push(snap),
+                        Err(err) => {
+                            if st.op_error.is_none() {
+                                st.op_error = Some(err.to_string());
+                            }
+                        }
+                    }
+                    handled_gen = g;
+                    st.acked_count = st.acked_count.saturating_add(1);
+                    if st.acked_count >= st.active_vcpus {
+                        self.all_paused_cv.notify_all();
+                    }
+                    continue;
+                }
+                PauseCommand::Restore { op_gen, snaps } if *op_gen != handled_gen => {
+                    let g = *op_gen;
+                    let my_snap = snaps.iter().find(|s| s.id == vcpu_id).cloned();
+                    drop(st);
+                    let res = match my_snap {
+                        Some(snap) => snap.restore(vcpu),
+                        None => Err(VmmError::Config(format!(
+                            "missing vCPU {vcpu_id} snapshot during rewind"
+                        ))),
+                    };
+                    st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(err) = res
+                        && st.op_error.is_none()
+                    {
+                        st.op_error = Some(err.to_string());
+                    }
+                    handled_gen = g;
+                    st.acked_count = st.acked_count.saturating_add(1);
+                    if st.acked_count >= st.active_vcpus {
+                        self.all_paused_cv.notify_all();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            st = self.resume_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+
+        st.paused_vcpus = st.paused_vcpus.saturating_sub(1);
+    }
+}
+
 /// Shared platform state accessed by all vCPU threads via fine-grained per-device locks
 /// (zero global BQL; hot VirtIO data path bypasses vCPU exits via `ioeventfd`/`irqfd`).
 struct SharedPlatform {
+    vm: Arc<VmFd>,
     memory: Arc<GuestMemory>,
     irqs: Arc<IrqRouter>,
     serial: Mutex<Serial16550>,
@@ -219,6 +363,9 @@ struct SharedPlatform {
     virtio_bus: Mutex<VirtioMmioBus>,
     firmware_log: Mutex<Vec<u8>>,
     surface: Arc<FrameSurface>,
+    disks: Vec<DiskCheckpointHandle>,
+    checkpoints: Mutex<CheckpointEngine>,
+    pause: PauseBarrier,
     stop_requested: AtomicBool,
     stop_reason: Mutex<Option<StopReason>>,
     total_exits: AtomicU64,
@@ -228,16 +375,7 @@ struct SharedPlatform {
 }
 
 impl SharedPlatform {
-    fn request_stop(&self, reason: StopReason) {
-        {
-            let mut slot = self.stop_reason.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.is_none() {
-                *slot = Some(reason);
-            }
-        }
-        self.stop_requested.store(true, Ordering::Release);
-        let _ = self.stop_evt.write(1);
-        self.surface.wake_waiters();
+    fn kick_all_vcpus(&self) {
         let tids = self.vcpu_tids.lock().unwrap_or_else(|e| e.into_inner());
         for &(_, tid) in tids.iter() {
             // SAFETY: `tid` is an active vCPU thread registered by `VcpuThreadGuard`
@@ -246,6 +384,137 @@ impl SharedPlatform {
                 let _ = libc::pthread_kill(tid, VCPU_KICK_SIGNAL);
             }
         }
+    }
+
+    fn request_stop(&self, reason: StopReason) {
+        {
+            let mut slot = self.stop_reason.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(reason);
+            }
+        }
+        self.stop_requested.store(true, Ordering::Release);
+        self.pause.wake_on_stop();
+        let _ = self.stop_evt.write(1);
+        self.surface.wake_waiters();
+        self.kick_all_vcpus();
+    }
+
+    /// Quiesces all active vCPU threads, runs `f` with captured vCPU states (if requested),
+    /// waits for synchronous vCPU acknowledgment of any restored state, and resumes execution.
+    fn with_vcpus_paused<R>(
+        &self,
+        capture_vcpus: bool,
+        f: impl FnOnce(Vec<VcpuSnapshot>) -> Result<(R, Option<Vec<VcpuSnapshot>>)>,
+    ) -> Result<R> {
+        let _op_guard = self.pause.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        if self.stop_requested.load(Ordering::Acquire) {
+            return Err(VmmError::Config("VM is stopping".into()));
+        }
+
+        let was_user_paused = self.pause.is_user_paused();
+        {
+            let mut st = self.pause.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.command = PauseCommand::None;
+            st.acked_count = 0;
+            st.captured.clear();
+            st.op_error = None;
+            if capture_vcpus {
+                st.next_op_gen = st.next_op_gen.wrapping_add(1).max(1);
+                st.command = PauseCommand::Capture {
+                    op_gen: st.next_op_gen,
+                };
+            }
+            self.pause.pause_requested.store(true, Ordering::Release);
+            self.pause.resume_cv.notify_all();
+        }
+        self.kick_all_vcpus();
+
+        let captured = {
+            let mut st = self.pause.state.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while (st.paused_vcpus < st.active_vcpus
+                || (capture_vcpus && st.acked_count < st.active_vcpus))
+                && !self.stop_requested.load(Ordering::Acquire)
+            {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = self
+                    .pause
+                    .all_paused_cv
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
+            }
+            let quiesced = st.paused_vcpus >= st.active_vcpus
+                && (!capture_vcpus || st.acked_count >= st.active_vcpus)
+                && !self.stop_requested.load(Ordering::Acquire);
+            let cap_err = st.op_error.take();
+            let snaps = std::mem::take(&mut st.captured);
+            st.command = PauseCommand::None;
+            if !quiesced || cap_err.is_some() {
+                if !was_user_paused {
+                    self.pause.pause_requested.store(false, Ordering::Release);
+                    self.pause.resume_cv.notify_all();
+                }
+                return Err(VmmError::Config(cap_err.unwrap_or_else(|| {
+                    "timed out waiting for all vCPUs to quiesce".into()
+                })));
+            }
+            snaps
+        };
+
+        let result = f(captured);
+
+        let (ret, restore_vcpus) = match result {
+            Ok((r, restore)) => (Ok(r), restore),
+            Err(e) => (Err(e), None),
+        };
+
+        if let Some(snaps) = restore_vcpus {
+            let mut st = self.pause.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.acked_count = 0;
+            st.op_error = None;
+            st.next_op_gen = st.next_op_gen.wrapping_add(1).max(1);
+            st.command = PauseCommand::Restore {
+                op_gen: st.next_op_gen,
+                snaps,
+            };
+            self.pause.resume_cv.notify_all();
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while st.acked_count < st.active_vcpus && !self.stop_requested.load(Ordering::Acquire) {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = self
+                    .pause
+                    .all_paused_cv
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
+            }
+            let restore_err = st.op_error.take();
+            let all_acked = st.acked_count >= st.active_vcpus;
+            st.command = PauseCommand::None;
+            if !all_acked || restore_err.is_some() {
+                self.pause.user_paused.store(true, Ordering::Release);
+                return Err(VmmError::Config(restore_err.unwrap_or_else(|| {
+                    "timed out waiting for vCPUs to restore checkpoint state".into()
+                })));
+            }
+        }
+
+        if !was_user_paused {
+            let _st = self.pause.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.pause.pause_requested.store(false, Ordering::Release);
+            self.pause.resume_cv.notify_all();
+        }
+        ret
     }
 
     /// Marks all other vCPUs for SMI injection and kicks them out of `KVM_RUN` immediately.
@@ -311,6 +580,111 @@ impl VmmControlHandle {
     pub fn snapshot_rgba(&self) -> (u32, u32, u64, Vec<u8>) {
         self.platform.surface.snapshot_rgba()
     }
+
+    /// Pauses all vCPU threads immediately via `SIGUSR1` + `PauseBarrier`.
+    pub fn pause(&self) {
+        let _op = self
+            .platform
+            .pause
+            .op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.platform
+            .pause
+            .user_paused
+            .store(true, Ordering::Release);
+        self.platform
+            .pause
+            .pause_requested
+            .store(true, Ordering::Release);
+        self.platform.kick_all_vcpus();
+    }
+
+    /// Resumes all paused vCPU threads.
+    pub fn resume(&self) {
+        let _op = self
+            .platform
+            .pause
+            .op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.platform
+            .pause
+            .user_paused
+            .store(false, Ordering::Release);
+        let _st = self
+            .platform
+            .pause
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.platform
+            .pause
+            .pause_requested
+            .store(false, Ordering::Release);
+        self.platform.pause.resume_cv.notify_all();
+    }
+
+    /// Returns `true` if the VM is currently paused by the user.
+    pub fn is_paused(&self) -> bool {
+        self.platform.pause.is_user_paused()
+    }
+
+    fn quiesced_ctx(&self) -> QuiescedVm<'_> {
+        QuiescedVm {
+            vm: &self.platform.vm,
+            mem: &self.platform.memory,
+            smm: self.platform.smm.as_deref(),
+            disks: &self.platform.disks,
+        }
+    }
+
+    /// Creates a named CoW memory + disk checkpoint (<50 ms after base epoch).
+    pub fn checkpoint(&self, name: &str) -> Result<CheckpointInfo> {
+        let ctx = self.quiesced_ctx();
+        self.platform.with_vcpus_paused(true, |vcpus| {
+            let mut engine = self
+                .platform
+                .checkpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let info = engine.create_checkpoint(name, vcpus, &ctx)?;
+            Ok((info, None))
+        })
+    }
+
+    /// Rewinds guest RAM, disks, and vCPU/device state back to a named checkpoint (<50 ms).
+    pub fn rewind(&self, name: &str) -> Result<RewindReport> {
+        let ctx = self.quiesced_ctx();
+        self.platform.with_vcpus_paused(false, |_| {
+            let mut engine = self
+                .platform
+                .checkpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (report, vcpus) = engine.rewind_to(name, &ctx)?;
+            Ok((report, Some(vcpus)))
+        })
+    }
+
+    /// Lists all active CoW checkpoints.
+    pub fn list_checkpoints(&self) -> Vec<CheckpointInfo> {
+        self.platform
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list()
+    }
+
+    /// Deletes a named checkpoint and releases its disk snapshots.
+    pub fn delete_checkpoint(&self, name: &str) -> Result<bool> {
+        let ctx = self.quiesced_ctx();
+        self.platform
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delete(name, &ctx)
+    }
 }
 
 /// Crucible's multi-vCPU native Rust KVM Virtual Machine Monitor runtime.
@@ -319,6 +693,7 @@ pub struct VmmMachine {
     _vm: Arc<VmFd>,
     _pflash_code: Option<GuestMemory>,
     _display_server: Option<DisplayServer>,
+    _cua_server: Option<CuaServer>,
     input_mux: Option<VirtioInputMux>,
     gpu_3d_active: bool,
     gpu_venus_active: bool,
@@ -416,9 +791,13 @@ impl VmmMachine {
         let mut virtio_bus = VirtioMmioBus::new();
         let mut pci_bus = PciBus::new_q35_modern_with_smm(smm_ctrl.clone());
         let mut boot_paths = Vec::new();
+        let mut disk_checkpoint_handles = Vec::new();
 
         for disk in &spec.disks {
             let blk = VirtioBlk::open(&disk.path, disk.read_only, &disk.serial)?;
+            if let Some(h) = blk.checkpoint_handle() {
+                disk_checkpoint_handles.push(h);
+            }
             let (slot, _) = pci_bus.add_virtio_device(0x01, 0x00, Box::new(blk));
             boot_paths.push(format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0"));
         }
@@ -721,9 +1100,17 @@ impl VmmMachine {
         } else {
             Serial16550::new()
         };
+        let checkpoint_dir = spec.checkpoint_dir.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "crucible-checkpoints-{}-{}",
+                spec.vm_name.as_deref().unwrap_or("vm"),
+                std::process::id()
+            ))
+        });
         let stop_evt = EventFd::new(libc::EFD_NONBLOCK)?;
         let vcpu_smi_pending = (0..num_vcpus).map(|_| AtomicBool::new(false)).collect();
         let platform = Arc::new(SharedPlatform {
+            vm: Arc::clone(&vm),
             memory,
             irqs,
             serial: Mutex::new(serial),
@@ -736,7 +1123,10 @@ impl VmmMachine {
             fw_cfg: Mutex::new(fw_cfg),
             virtio_bus: Mutex::new(virtio_bus),
             firmware_log: Mutex::new(Vec::new()),
-            surface,
+            surface: Arc::clone(&surface),
+            disks: disk_checkpoint_handles,
+            checkpoints: Mutex::new(CheckpointEngine::new(checkpoint_dir)),
+            pause: PauseBarrier::new(),
             stop_requested: AtomicBool::new(false),
             stop_reason: Mutex::new(None),
             total_exits: AtomicU64::new(0),
@@ -745,11 +1135,26 @@ impl VmmMachine {
             stop_evt,
         });
 
+        let cua_server = if let Some(cua_path) = &spec.cua_socket {
+            let ctl = VmmControlHandle {
+                platform: Arc::clone(&platform),
+            };
+            Some(CuaServer::start(
+                cua_path.clone(),
+                ctl,
+                surface,
+                input_mux.clone(),
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             _kvm: kvm,
             _vm: vm,
             _pflash_code: pflash_code,
             _display_server: display_server,
+            _cua_server: cua_server,
             input_mux,
             gpu_3d_active,
             gpu_venus_active,
@@ -959,12 +1364,14 @@ impl<'a> VcpuThreadGuard<'a> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((vcpu_id, tid));
+        platform.pause.register_vcpu();
         Self { platform, tid }
     }
 }
 
 impl Drop for VcpuThreadGuard<'_> {
     fn drop(&mut self) {
+        self.platform.pause.unregister_vcpu();
         let mut tids = self
             .platform
             .vcpu_tids
@@ -984,6 +1391,13 @@ fn run_vcpu_loop(
     let _guard = VcpuThreadGuard::register(platform, vcpu_id, vcpu);
 
     while !platform.stop_requested.load(Ordering::Acquire) {
+        if platform.pause.is_paused() {
+            vcpu.set_kvm_immediate_exit(0);
+            platform
+                .pause
+                .park_vcpu(vcpu_id, vcpu, &platform.stop_requested);
+            continue;
+        }
         if platform
             .vcpu_smi_pending
             .get(vcpu_id as usize)
@@ -1295,6 +1709,8 @@ mod tests {
             disks: Vec::new(),
             cdrom_iso: None,
             display_socket: None,
+            cua_socket: None,
+            checkpoint_dir: None,
             serial_log: None,
             vhost_net_socket: None,
             vm_name: None,
@@ -1308,6 +1724,140 @@ mod tests {
         let summary = vm.run(&RunBudget::default()).expect("run VM");
         assert_eq!(summary.stop_reason, StopReason::Shutdown);
         assert_eq!(summary.serial_output, "OK\n");
+    }
+
+    #[test]
+    fn kvm_cow_checkpoint_and_rewind_over_cua_sock_is_sub_50ms() {
+        if !Path::new("/dev/kvm").exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cua_sock = dir.path().join("cua.sock");
+
+        // Real-mode x86 loop:
+        //   0x1000: mov dx, 0x3f8
+        //   0x1003: mov al, 'R'
+        //   0x1005: out dx, al        (signal ready on serial)
+        //   0x1006: inc dword ptr [0x2000]   (66 ff 06 00 20)
+        //   0x100b: jmp short 0x1006         (eb f9)
+        let code: Vec<u8> = vec![
+            0xba, 0xf8, 0x03, // mov dx, 0x3f8
+            0xb0, b'R', // mov al, 'R'
+            0xee, // out dx, al
+            0x66, 0xff, 0x06, 0x00, 0x20, // inc dword ptr [0x2000]
+            0xeb, 0xf9, // jmp -7
+        ];
+
+        let mut vm = VmmMachine::create(&VmSpec {
+            vcpus: 1,
+            memory_mib: 16,
+            os_family: GuestOsFamily::LinuxKvm,
+            boot: BootSource::RealModePayload {
+                load_addr: 0x1000,
+                code,
+            },
+            enable_rng: false,
+            enable_gpu: false,
+            enable_3d: false,
+            allow_venus: false,
+            enable_audio: false,
+            display_size: (640, 480),
+            disks: Vec::new(),
+            cdrom_iso: None,
+            display_socket: None,
+            cua_socket: Some(cua_sock.clone()),
+            checkpoint_dir: Some(dir.path().join("checkpoints")),
+            serial_log: None,
+            vhost_net_socket: None,
+            vm_name: Some("cp-test".into()),
+            shared_fs: Vec::new(),
+            vsock_cid: None,
+            enable_smm: false,
+            tpm_socket: None,
+        })
+        .expect("create KVM VM");
+
+        let ctl = vm.control_handle();
+        let mem = Arc::clone(&vm.platform.memory);
+        let cua_sock_bg = cua_sock.clone();
+
+        let client = thread::spawn(move || {
+            use crate::cua_server::{CuaRequest, send_cua_request};
+
+            // 1. Pause VM via cua.sock once it has started executing.
+            let resp = send_cua_request(&cua_sock_bg, &CuaRequest::Pause).expect("pause");
+            assert!(resp.ok);
+            assert_eq!(resp.paused, Some(true));
+
+            // Write a known sentinel into guest RAM at 0x3000 and take checkpoint "cp1".
+            mem.write_u32(0x3000, 0x1122_3344).expect("write sentinel");
+            let cp = send_cua_request(&cua_sock_bg, &CuaRequest::Checkpoint { name: "cp1".into() })
+                .expect("checkpoint cp1");
+            assert!(cp.ok, "cp1 error: {:?}", cp.error);
+            let cp_info = cp.checkpoint.expect("checkpoint info");
+            assert!(cp_info.dirty_tracked);
+            assert!(cp_info.saved_pages >= 1);
+
+            // Resume briefly so the guest runs and dirties page 0x2000.
+            let res = send_cua_request(&cua_sock_bg, &CuaRequest::Resume).expect("resume");
+            assert!(res.ok);
+            assert_eq!(res.paused, Some(false));
+
+            // Take a second incremental checkpoint "cp2" (should be tiny & fast).
+            let cp2 =
+                send_cua_request(&cua_sock_bg, &CuaRequest::Checkpoint { name: "cp2".into() })
+                    .expect("checkpoint cp2");
+            assert!(cp2.ok, "cp2 error: {:?}", cp2.error);
+
+            // Mutate page 0x3000 directly after pausing and rewind to "cp1".
+            let _ = send_cua_request(&cua_sock_bg, &CuaRequest::Pause).expect("pause2");
+            mem.write_u32(0x3000, 0xdead_beef).expect("mutate sentinel");
+            assert_eq!(mem.read_u32(0x3000).expect("read mutated"), 0xdead_beef);
+            let rewind_start = Instant::now();
+            let rw = send_cua_request(&cua_sock_bg, &CuaRequest::Rewind { name: "cp1".into() })
+                .expect("rewind cp1");
+            let wall_ms = rewind_start.elapsed().as_millis();
+            assert!(rw.ok, "rewind error: {:?}", rw.error);
+            let report = rw.rewind.expect("rewind report");
+            assert!(
+                report.elapsed_us < 50_000 && wall_ms < 50,
+                "expected sub-50ms end-to-end rewind, engine={} us, wall={} ms",
+                report.elapsed_us,
+                wall_ms
+            );
+            assert_eq!(
+                mem.read_u32(0x3000).expect("read restored sentinel"),
+                0x1122_3344,
+                "expected userspace-mutated sentinel to be restored by rewind"
+            );
+            let _ = send_cua_request(&cua_sock_bg, &CuaRequest::Resume).expect("resume2");
+
+            // List and delete checkpoints.
+            let list = send_cua_request(&cua_sock_bg, &CuaRequest::ListCheckpoints).expect("list");
+            assert_eq!(list.checkpoints.as_ref().map(Vec::len), Some(2));
+            let del = send_cua_request(
+                &cua_sock_bg,
+                &CuaRequest::DeleteCheckpoint { name: "cp2".into() },
+            )
+            .expect("delete");
+            assert!(del.ok);
+            assert_eq!(del.checkpoints.as_ref().map(Vec::len), Some(1));
+
+            ctl.request_shutdown();
+        });
+
+        let summary = vm
+            .run(&RunBudget {
+                max_exits: 5_000_000,
+                timeout: Some(Duration::from_secs(10)),
+                stop_on_serial_contains: None,
+                stop_on_firmware_log_contains: None,
+                stop_on_first_frame: false,
+                trace_firmware_log: false,
+            })
+            .expect("run VM");
+        client.join().expect("client thread joins");
+        assert_eq!(summary.stop_reason, StopReason::Shutdown);
     }
 
     #[test]
@@ -1338,6 +1888,8 @@ mod tests {
             disks: Vec::new(),
             cdrom_iso: None,
             display_socket: None,
+            cua_socket: None,
+            checkpoint_dir: None,
             serial_log: None,
             vhost_net_socket: None,
             vm_name: None,
@@ -1405,6 +1957,8 @@ mod tests {
             disks: Vec::new(),
             cdrom_iso: find_host_iso(),
             display_socket: Some(dir.path().join("display.sock")),
+            cua_socket: Some(dir.path().join("cua.sock")),
+            checkpoint_dir: Some(dir.path().join("checkpoints")),
             serial_log: None,
             vhost_net_socket: None,
             vm_name: Some("ovmf-test".into()),
@@ -1519,6 +2073,8 @@ mod tests {
             disks: Vec::new(),
             cdrom_iso: None,
             display_socket: None,
+            cua_socket: None,
+            checkpoint_dir: None,
             serial_log: None,
             vhost_net_socket: None,
             vm_name: Some("ovmf-secboot-test".into()),

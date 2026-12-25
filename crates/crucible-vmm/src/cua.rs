@@ -325,17 +325,22 @@ pub struct ActionBatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchReport {
     pub executed: usize,
+    #[serde(default)]
+    pub suppressed: usize,
     pub frame: FrameMeta,
     pub timed_out: bool,
 }
 
 /// Low-level input actuator implemented by the VMM's `virtio-input` backend.
+///
+/// Each method returns `true` if the event was delivered to the guest, or `false`
+/// if it was suppressed by human/agent input arbitration.
 pub trait InputActuator {
-    fn pointer_move_abs(&mut self, abs_x: u32, abs_y: u32);
-    fn pointer_button(&mut self, button: MouseButton, pressed: bool);
-    fn pointer_scroll(&mut self, dx: i32, dy: i32);
-    fn type_text(&mut self, text: &str);
-    fn hotkey(&mut self, keys: &[String]);
+    fn pointer_move_abs(&mut self, abs_x: u32, abs_y: u32) -> bool;
+    fn pointer_button(&mut self, button: MouseButton, pressed: bool) -> bool;
+    fn pointer_scroll(&mut self, dx: i32, dy: i32) -> bool;
+    fn type_text(&mut self, text: &str) -> bool;
+    fn hotkey(&mut self, keys: &[String]) -> bool;
 }
 
 /// Executes an `ActionBatch` atomically against `actuator` and `surface`.
@@ -345,49 +350,47 @@ pub fn execute_batch(
     actuator: &mut dyn InputActuator,
 ) -> BatchReport {
     let mut executed = 0usize;
+    let mut suppressed = 0usize;
     let mut timed_out = false;
     let mut last_gen = surface.snapshot_meta().generation;
 
     for action in &batch.actions {
         let meta = surface.snapshot_meta();
-        match action {
+        let accepted = match action {
             CuaAction::Move { to } => {
                 let (ax, ay) = to.to_virtio_abs(meta.width, meta.height);
-                actuator.pointer_move_abs(ax, ay);
+                actuator.pointer_move_abs(ax, ay)
             }
             CuaAction::Click { at, button } => {
                 let (ax, ay) = at.to_virtio_abs(meta.width, meta.height);
-                actuator.pointer_move_abs(ax, ay);
-                actuator.pointer_button(*button, true);
-                actuator.pointer_button(*button, false);
+                actuator.pointer_move_abs(ax, ay)
+                    && actuator.pointer_button(*button, true)
+                    && actuator.pointer_button(*button, false)
             }
             CuaAction::DoubleClick { at } => {
                 let (ax, ay) = at.to_virtio_abs(meta.width, meta.height);
-                actuator.pointer_move_abs(ax, ay);
+                let mut ok = actuator.pointer_move_abs(ax, ay);
                 for _ in 0..2 {
-                    actuator.pointer_button(MouseButton::Left, true);
-                    actuator.pointer_button(MouseButton::Left, false);
+                    ok = ok
+                        && actuator.pointer_button(MouseButton::Left, true)
+                        && actuator.pointer_button(MouseButton::Left, false);
                 }
+                ok
             }
             CuaAction::Drag { from, to, button } => {
                 let (fx, fy) = from.to_virtio_abs(meta.width, meta.height);
                 let (tx, ty) = to.to_virtio_abs(meta.width, meta.height);
-                actuator.pointer_move_abs(fx, fy);
-                actuator.pointer_button(*button, true);
-                actuator.pointer_move_abs(tx, ty);
-                actuator.pointer_button(*button, false);
+                actuator.pointer_move_abs(fx, fy)
+                    && actuator.pointer_button(*button, true)
+                    && actuator.pointer_move_abs(tx, ty)
+                    && actuator.pointer_button(*button, false)
             }
             CuaAction::Scroll { at, dx, dy } => {
                 let (ax, ay) = at.to_virtio_abs(meta.width, meta.height);
-                actuator.pointer_move_abs(ax, ay);
-                actuator.pointer_scroll(*dx, *dy);
+                actuator.pointer_move_abs(ax, ay) && actuator.pointer_scroll(*dx, *dy)
             }
-            CuaAction::TypeText { text } => {
-                actuator.type_text(text);
-            }
-            CuaAction::Hotkey { keys } => {
-                actuator.hotkey(keys);
-            }
+            CuaAction::TypeText { text } => actuator.type_text(text),
+            CuaAction::Hotkey { keys } => actuator.hotkey(keys),
             CuaAction::WaitForChange { timeout_ms } => {
                 if let Some(updated) =
                     surface.wait_for_change(last_gen, Duration::from_millis(*timeout_ms))
@@ -396,6 +399,7 @@ pub fn execute_batch(
                 } else {
                     timed_out = true;
                 }
+                true
             }
             CuaAction::WaitForIdle {
                 quiet_ms,
@@ -409,16 +413,23 @@ pub fn execute_batch(
                 } else {
                     timed_out = true;
                 }
+                true
             }
             CuaAction::Capture => {
                 last_gen = meta.generation;
+                true
             }
+        };
+        if accepted {
+            executed += 1;
+        } else {
+            suppressed += 1;
         }
-        executed += 1;
     }
 
     BatchReport {
         executed,
+        suppressed,
         frame: surface.snapshot_meta(),
         timed_out,
     }
@@ -437,20 +448,25 @@ mod tests {
     }
 
     impl InputActuator for RecordingActuator {
-        fn pointer_move_abs(&mut self, abs_x: u32, abs_y: u32) {
+        fn pointer_move_abs(&mut self, abs_x: u32, abs_y: u32) -> bool {
             self.events.push(format!("move:{abs_x},{abs_y}"));
+            true
         }
-        fn pointer_button(&mut self, button: MouseButton, pressed: bool) {
+        fn pointer_button(&mut self, button: MouseButton, pressed: bool) -> bool {
             self.events.push(format!("btn:{button:?}:{pressed}"));
+            true
         }
-        fn pointer_scroll(&mut self, dx: i32, dy: i32) {
+        fn pointer_scroll(&mut self, dx: i32, dy: i32) -> bool {
             self.events.push(format!("scroll:{dx},{dy}"));
+            true
         }
-        fn type_text(&mut self, text: &str) {
+        fn type_text(&mut self, text: &str) -> bool {
             self.events.push(format!("type:{text}"));
+            true
         }
-        fn hotkey(&mut self, keys: &[String]) {
+        fn hotkey(&mut self, keys: &[String]) -> bool {
             self.events.push(format!("hotkey:{}", keys.join("+")));
+            true
         }
     }
 
@@ -492,23 +508,24 @@ mod tests {
         }
 
         impl InputActuator for TriggeringActuator {
-            fn pointer_move_abs(&mut self, abs_x: u32, abs_y: u32) {
-                self.inner.pointer_move_abs(abs_x, abs_y);
+            fn pointer_move_abs(&mut self, abs_x: u32, abs_y: u32) -> bool {
+                self.inner.pointer_move_abs(abs_x, abs_y)
             }
-            fn pointer_button(&mut self, button: MouseButton, pressed: bool) {
-                self.inner.pointer_button(button, pressed);
+            fn pointer_button(&mut self, button: MouseButton, pressed: bool) -> bool {
+                self.inner.pointer_button(button, pressed)
             }
-            fn pointer_scroll(&mut self, dx: i32, dy: i32) {
-                self.inner.pointer_scroll(dx, dy);
+            fn pointer_scroll(&mut self, dx: i32, dy: i32) -> bool {
+                self.inner.pointer_scroll(dx, dy)
             }
-            fn type_text(&mut self, text: &str) {
-                self.inner.type_text(text);
+            fn type_text(&mut self, text: &str) -> bool {
+                self.inner.type_text(text)
             }
-            fn hotkey(&mut self, keys: &[String]) {
-                self.inner.hotkey(keys);
+            fn hotkey(&mut self, keys: &[String]) -> bool {
+                let ok = self.inner.hotkey(keys);
                 if let Some(tx) = self.trigger.take() {
                     let _ = tx.send(());
                 }
+                ok
             }
         }
 

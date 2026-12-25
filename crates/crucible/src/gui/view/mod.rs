@@ -60,6 +60,10 @@ pub fn send_keys_trigger_key() -> NodeKey {
     NodeKey::named("send-keys-trigger")
 }
 
+pub fn checkpoints_menu_trigger_key() -> NodeKey {
+    NodeKey::named("checkpoints-menu-trigger")
+}
+
 pub fn power_menu_trigger_key() -> NodeKey {
     NodeKey::named("power-menu-trigger")
 }

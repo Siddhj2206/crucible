@@ -321,7 +321,19 @@ pub fn exec_in_guest(
         .split_first()
         .ok_or_else(|| Error::Validation("exec command must not be empty".into()))?;
 
-    // 1. Try qemu-guest-agent first.
+    // 0. Try native `crucible-guestd` over `virtio-vsock` first (only for running native VMs).
+    if (runtime.cua_socket().exists() || runtime.vmm_socket().exists())
+        && Path::new("/dev/vhost-vsock").exists()
+    {
+        let cid = crate::guestd::derive_vsock_cid(&config.name) as u32;
+        if let Ok(mut guestd) =
+            crate::guestd::GuestdClient::connect_vsock(cid, crate::guestd::CRUCIBLE_GUESTD_PORT)
+        {
+            return guestd.exec(program, args);
+        }
+    }
+
+    // 1. Try qemu-guest-agent next.
     let qga_sock = runtime.qga_socket();
     if qga_sock.exists()
         && let Ok(mut qga) = QgaClient::connect(&qga_sock)
@@ -479,9 +491,27 @@ pub fn query_vm_status(name: &str, runtime: &RuntimePaths) -> Result<VmStatus> {
             (st, size)
         }
         Err(_) => {
-            // Native `crucible-vmm` exposes `vmm.sock` (and `display.sock` when graphical)
-            // instead of QEMU's `qmp.sock`. `rt_state` was already verified alive above.
-            if runtime.vmm_socket().exists() || runtime.display_socket().exists() {
+            // Native `crucible-vmm` exposes `cua.sock` + `vmm.sock` (and `display.sock` when
+            // graphical) instead of QEMU's `qmp.sock`. Query `cua.sock` for live paused state
+            // and display dimensions when available.
+            if runtime.cua_socket().exists()
+                && let Ok(resp) = crucible_vmm::cua_server::send_cua_request(
+                    &runtime.cua_socket(),
+                    &crucible_vmm::CuaRequest::Status,
+                )
+                && resp.ok
+            {
+                let st = if resp.paused == Some(true) {
+                    "paused".into()
+                } else {
+                    "running".into()
+                };
+                let size = resp
+                    .frame
+                    .filter(|f| f.width > 0 && f.height > 0)
+                    .map(|f| (f.width, f.height));
+                (st, size)
+            } else if runtime.vmm_socket().exists() || runtime.display_socket().exists() {
                 ("running".into(), None)
             } else {
                 ("starting".into(), None)

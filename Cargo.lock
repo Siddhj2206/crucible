@@ -355,13 +355,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-guestd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crucible-vmm"
 version = "0.1.0"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
+ "png",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "vhost",

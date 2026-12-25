@@ -260,6 +260,16 @@ impl RuntimePaths {
         self.dir.join("vmm.sock")
     }
 
+    /// Crucible native Skydive Computer-Use socket (`cua.sock`).
+    pub fn cua_socket(&self) -> PathBuf {
+        self.dir.join("cua.sock")
+    }
+
+    /// Runtime CoW disk checkpoint snapshot directory (`checkpoints/`).
+    pub fn checkpoints_dir(&self) -> PathBuf {
+        self.dir.join("checkpoints")
+    }
+
     /// Serial console Unix socket (`serial.sock`).
     pub fn serial_socket(&self) -> PathBuf {
         self.dir.join("serial.sock")

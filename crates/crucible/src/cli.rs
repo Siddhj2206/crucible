@@ -219,7 +219,7 @@ pub enum Command {
         output: Option<PathBuf>,
     },
 
-    /// Execute a command inside a running VM (QGA first, SSH-over-passt fallback).
+    /// Execute a command inside a running VM (vsock guestd first, QGA, then SSH-over-passt).
     Exec {
         /// VM name.
         vm: String,
@@ -229,6 +229,39 @@ pub enum Command {
         /// Command and arguments to run inside the guest.
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
+    },
+
+    /// Save a sub-50ms CoW memory + disk checkpoint of a running VM.
+    Checkpoint {
+        /// VM name.
+        vm: String,
+        /// Checkpoint name (alphanumeric, '-', '_').
+        name: String,
+    },
+
+    /// Rewind a running VM back to a named CoW checkpoint (<50 ms).
+    Rewind {
+        /// VM name.
+        vm: String,
+        /// Checkpoint name to restore.
+        name: String,
+    },
+
+    /// List or delete active CoW checkpoints for a running VM.
+    Checkpoints {
+        /// VM name.
+        vm: String,
+        /// Delete the named checkpoint instead of listing.
+        #[arg(long)]
+        delete: Option<String>,
+    },
+
+    /// Native Skydive Computer-Use (CUA) actions, perception, and guestd RPC.
+    Cua {
+        /// VM name.
+        vm: String,
+        #[command(subcommand)]
+        action: CuaSubcommand,
     },
 
     /// Run Crucible's native Rust KVM VMM worker for a VM (UEFI + VirtIO + display.sock).
@@ -282,6 +315,53 @@ pub enum Command {
         #[arg(long, hide = true)]
         supervised: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CuaSubcommand {
+    /// Show CUA frame metadata, input arbitration state, and active checkpoints.
+    Status,
+    /// Execute a JSON `ActionBatch` array (e.g. `[{"type":"click","at":{"space":"pixel","x":100,"y":200}}]`).
+    Batch {
+        /// JSON array of `CuaAction` objects.
+        actions_json: String,
+    },
+    /// Wait event-driven (0% CPU) until the guest display flushes a new frame.
+    WaitChange {
+        /// Last seen frame generation.
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        /// Maximum wait time in milliseconds.
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+    },
+    /// Wait event-driven until the guest display is idle for `quiet_ms`.
+    WaitIdle {
+        /// Quiet window in milliseconds.
+        #[arg(long, default_value_t = 250)]
+        quiet_ms: u64,
+        /// Maximum wait time in milliseconds.
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+    },
+    /// Release any held keys/buttons for `agent`, `human`, or `all`.
+    ReleaseInput {
+        #[arg(default_value = "agent")]
+        source: String,
+    },
+    /// Query the guest desktop AT-SPI2 accessibility tree via `crucible-guestd` (vsock).
+    A11y {
+        #[arg(long, default_value_t = 8)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 256)]
+        max_nodes: usize,
+    },
+    /// Read the guest clipboard via `crucible-guestd` (vsock).
+    ClipboardGet,
+    /// Write text to the guest clipboard via `crucible-guestd` (vsock).
+    ClipboardSet { text: String },
+    /// Inject arbitrary Unicode text inside the guest via `crucible-guestd` (vsock).
+    TypeUnicode { text: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -409,6 +489,10 @@ fn run_command(cli: Cli) -> crucible_core::Result<u8> {
         Command::Console { vm, tail, follow } => cmd_console(&vm, tail, follow, as_json),
         Command::Screenshot { vm, output } => cmd_screenshot(&vm, output, as_json),
         Command::Exec { vm, user, cmd } => cmd_exec(&vm, user.as_deref(), &cmd, as_json),
+        Command::Checkpoint { vm, name } => cmd_checkpoint(&vm, &name, as_json),
+        Command::Rewind { vm, name } => cmd_rewind(&vm, &name, as_json),
+        Command::Checkpoints { vm, delete } => cmd_checkpoints(&vm, delete.as_deref(), as_json),
+        Command::Cua { vm, action } => cmd_cua(&vm, action, as_json),
         Command::VmmWorker {
             vm,
             iso,
@@ -1074,7 +1158,45 @@ fn cmd_screenshot(vm: &str, output: Option<PathBuf>, as_json: bool) -> crucible_
         });
     }
 
-    let dest = output.unwrap_or_else(|| rt_paths.dir().join("screenshot.png"));
+    let dest = match output {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p),
+        None => rt_paths.dir().join("screenshot.png"),
+    };
+    if rt_paths.cua_socket().exists() {
+        let resp = crucible_vmm::cua_server::send_cua_request(
+            &rt_paths.cua_socket(),
+            &crucible_vmm::CuaRequest::Capture { path: dest.clone() },
+        )
+        .map_err(|e| Error::Protocol {
+            protocol: "cua",
+            message: e.to_string(),
+        })?;
+        if !resp.ok {
+            return Err(Error::Protocol {
+                protocol: "cua",
+                message: resp.error.unwrap_or_else(|| "screenshot failed".into()),
+            });
+        }
+        let frame = resp.frame.unwrap_or(crucible_vmm::FrameMeta {
+            generation: 0,
+            width: 0,
+            height: 0,
+            dirty_rects: Vec::new(),
+        });
+        let info = crucible_core::ScreenshotInfo {
+            path: dest,
+            width: frame.width,
+            height: frame.height,
+        };
+        if as_json {
+            print_json(&info)?;
+        } else {
+            println!("{} ({}x{})", info.path.display(), info.width, info.height);
+        }
+        return Ok(exit_code::OK);
+    }
+
     let mut qmp = QmpClient::connect(&rt_paths.qmp_socket())?;
     let info = qmp.screendump_png(&dest)?;
 
@@ -1084,6 +1206,263 @@ fn cmd_screenshot(vm: &str, output: Option<PathBuf>, as_json: bool) -> crucible_
         println!("{} ({}x{})", info.path.display(), info.width, info.height);
     }
     Ok(exit_code::OK)
+}
+
+fn call_vm_cua(
+    vm: &str,
+    req: &crucible_vmm::CuaRequest,
+) -> crucible_core::Result<crucible_vmm::CuaResponse> {
+    let layout = StorageLayout::from_env()?;
+    let (_, rt_paths) = lookup_existing_vm(&layout, vm)?;
+    if !is_vm_running(&rt_paths) {
+        return Err(Error::VmState {
+            name: vm.to_owned(),
+            message: "VM is not running".into(),
+        });
+    }
+    let sock = rt_paths.cua_socket();
+    if !sock.exists() {
+        return Err(Error::VmState {
+            name: vm.to_owned(),
+            message: "VM does not expose cua.sock (native crucible-vmm required)".into(),
+        });
+    }
+    let resp =
+        crucible_vmm::cua_server::send_cua_request(&sock, req).map_err(|e| Error::Protocol {
+            protocol: "cua",
+            message: e.to_string(),
+        })?;
+    if !resp.ok {
+        return Err(Error::Protocol {
+            protocol: "cua",
+            message: resp
+                .error
+                .unwrap_or_else(|| "CUA request returned error".into()),
+        });
+    }
+    Ok(resp)
+}
+
+fn cmd_checkpoint(vm: &str, name: &str, as_json: bool) -> crucible_core::Result<u8> {
+    let resp = call_vm_cua(
+        vm,
+        &crucible_vmm::CuaRequest::Checkpoint {
+            name: name.to_owned(),
+        },
+    )?;
+    if as_json {
+        print_json(&resp)?;
+    } else if let Some(cp) = resp.checkpoint {
+        println!(
+            "Saved checkpoint '{}' ({} pages, {} disks, {:.2} ms)",
+            cp.name,
+            cp.saved_pages,
+            cp.disk_snapshots,
+            cp.elapsed_us as f64 / 1000.0
+        );
+    }
+    Ok(exit_code::OK)
+}
+
+fn cmd_rewind(vm: &str, name: &str, as_json: bool) -> crucible_core::Result<u8> {
+    let resp = call_vm_cua(
+        vm,
+        &crucible_vmm::CuaRequest::Rewind {
+            name: name.to_owned(),
+        },
+    )?;
+    if as_json {
+        print_json(&resp)?;
+    } else if let Some(rw) = resp.rewind {
+        println!(
+            "Rewound '{}' to '{}' ({} pages, {} disks, {:.2} ms)",
+            vm,
+            rw.name,
+            rw.restored_pages,
+            rw.restored_disks,
+            rw.elapsed_us as f64 / 1000.0
+        );
+    }
+    Ok(exit_code::OK)
+}
+
+fn cmd_checkpoints(vm: &str, delete: Option<&str>, as_json: bool) -> crucible_core::Result<u8> {
+    let req = match delete {
+        Some(name) => crucible_vmm::CuaRequest::DeleteCheckpoint {
+            name: name.to_owned(),
+        },
+        None => crucible_vmm::CuaRequest::ListCheckpoints,
+    };
+    let resp = call_vm_cua(vm, &req)?;
+    if as_json {
+        print_json(&resp)?;
+    } else {
+        let list = resp.checkpoints.unwrap_or_default();
+        if list.is_empty() {
+            println!("No active checkpoints for '{vm}'.");
+        } else {
+            for cp in list {
+                println!(
+                    "{:<20} {:>6} pages  {:>2} disks  {:>6.2} ms",
+                    cp.name,
+                    cp.saved_pages,
+                    cp.disk_snapshots,
+                    cp.elapsed_us as f64 / 1000.0
+                );
+            }
+        }
+    }
+    Ok(exit_code::OK)
+}
+
+fn cmd_cua(vm: &str, action: CuaSubcommand, as_json: bool) -> crucible_core::Result<u8> {
+    match action {
+        CuaSubcommand::Status => {
+            let resp = call_vm_cua(vm, &crucible_vmm::CuaRequest::Status)?;
+            if as_json {
+                print_json(&resp)?;
+            } else {
+                let f = resp.frame.as_ref();
+                println!(
+                    "vm={vm} paused={} frame={}x{} gen={} checkpoints={}",
+                    resp.paused.unwrap_or(false),
+                    f.map_or(0, |m| m.width),
+                    f.map_or(0, |m| m.height),
+                    f.map_or(0, |m| m.generation),
+                    resp.checkpoints.as_ref().map_or(0, Vec::len),
+                );
+            }
+        }
+        CuaSubcommand::Batch { actions_json } => {
+            let actions: Vec<crucible_vmm::CuaAction> = serde_json::from_str(&actions_json)
+                .map_err(|e| Error::Validation(format!("invalid CUA actions JSON array: {e}")))?;
+            let resp = call_vm_cua(vm, &crucible_vmm::CuaRequest::Batch { actions })?;
+            if as_json {
+                print_json(&resp)?;
+            } else if let Some(b) = resp.batch {
+                println!(
+                    "Executed {} actions (gen={}, timed_out={})",
+                    b.executed, b.frame.generation, b.timed_out
+                );
+            }
+        }
+        CuaSubcommand::WaitChange { since, timeout_ms } => {
+            let resp = call_vm_cua(
+                vm,
+                &crucible_vmm::CuaRequest::WaitChange {
+                    since_generation: since,
+                    timeout_ms,
+                },
+            )?;
+            if as_json {
+                print_json(&resp)?;
+            } else {
+                println!(
+                    "changed={} gen={}",
+                    resp.changed.unwrap_or(false),
+                    resp.frame.as_ref().map_or(0, |m| m.generation)
+                );
+            }
+        }
+        CuaSubcommand::WaitIdle {
+            quiet_ms,
+            timeout_ms,
+        } => {
+            let resp = call_vm_cua(
+                vm,
+                &crucible_vmm::CuaRequest::WaitIdle {
+                    quiet_ms,
+                    timeout_ms,
+                },
+            )?;
+            if as_json {
+                print_json(&resp)?;
+            } else {
+                println!(
+                    "settled={} gen={}",
+                    resp.settled.unwrap_or(false),
+                    resp.frame.as_ref().map_or(0, |m| m.generation)
+                );
+            }
+        }
+        CuaSubcommand::ReleaseInput { source } => {
+            let parsed = match source.as_str() {
+                "agent" => crucible_vmm::ReleaseInputSource::Agent,
+                "human" => crucible_vmm::ReleaseInputSource::Human,
+                "all" => crucible_vmm::ReleaseInputSource::All,
+                other => {
+                    return Err(Error::Validation(format!(
+                        "invalid input source '{other}' (expected agent, human, or all)"
+                    )));
+                }
+            };
+            let resp = call_vm_cua(
+                vm,
+                &crucible_vmm::CuaRequest::ReleaseInput { source: parsed },
+            )?;
+            if as_json {
+                print_json(&resp)?;
+            } else {
+                println!("Released held input.");
+            }
+        }
+        CuaSubcommand::A11y {
+            max_depth,
+            max_nodes,
+        } => {
+            let mut client = connect_vm_guestd(vm)?;
+            let tree = client.atspi_tree(max_depth, max_nodes)?;
+            print_json(&tree)?;
+        }
+        CuaSubcommand::ClipboardGet => {
+            let mut client = connect_vm_guestd(vm)?;
+            let text = client.clipboard_get()?;
+            if as_json {
+                print_json(&serde_json::json!({ "text": text }))?;
+            } else {
+                print!("{text}");
+            }
+        }
+        CuaSubcommand::ClipboardSet { text } => {
+            let mut client = connect_vm_guestd(vm)?;
+            client.clipboard_set(text)?;
+            if as_json {
+                print_json(&serde_json::json!({ "ok": true }))?;
+            } else {
+                println!("Clipboard updated.");
+            }
+        }
+        CuaSubcommand::TypeUnicode { text } => {
+            let mut client = connect_vm_guestd(vm)?;
+            let method = client.type_unicode(text)?;
+            if as_json {
+                print_json(&serde_json::json!({ "ok": true, "method": method }))?;
+            } else {
+                println!("Injected Unicode text via {method}.");
+            }
+        }
+    }
+    Ok(exit_code::OK)
+}
+
+fn connect_vm_guestd(vm: &str) -> crucible_core::Result<crucible_core::GuestdClient> {
+    let layout = StorageLayout::from_env()?;
+    let (_, rt_paths) = lookup_existing_vm(&layout, vm)?;
+    if !is_vm_running(&rt_paths) {
+        return Err(Error::VmState {
+            name: vm.to_owned(),
+            message: "VM is not running".into(),
+        });
+    }
+    if !rt_paths.cua_socket().exists() && !rt_paths.vmm_socket().exists() {
+        return Err(Error::VmState {
+            name: vm.to_owned(),
+            message: "VM is not running on native crucible-vmm (virtio-vsock guestd unavailable)"
+                .into(),
+        });
+    }
+    let cid = crucible_core::derive_vsock_cid(vm) as u32;
+    crucible_core::GuestdClient::connect_vsock(cid, crucible_core::CRUCIBLE_GUESTD_PORT)
 }
 
 fn cmd_exec(
@@ -1275,6 +1654,8 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
         disks,
         cdrom_iso: args.iso,
         display_socket: (!args.headless).then(|| runtime.display_socket()),
+        cua_socket: Some(runtime.cua_socket()),
+        checkpoint_dir: Some(runtime.checkpoints_dir()),
         serial_log: Some(runtime.serial_log_file()),
         vhost_net_socket: args.passt_sock,
         vm_name: Some(args.vm.clone()),
@@ -1419,6 +1800,22 @@ fn spawn_vmm_control_server(
                                 active_ctl.lock().unwrap_or_else(|e| e.into_inner()).clone()
                             {
                                 ctl.request_shutdown();
+                            }
+                            "ok\n"
+                        }
+                        "pause" => {
+                            if let Some(ctl) =
+                                active_ctl.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                            {
+                                ctl.pause();
+                            }
+                            "ok\n"
+                        }
+                        "resume" => {
+                            if let Some(ctl) =
+                                active_ctl.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                            {
+                                ctl.resume();
                             }
                             "ok\n"
                         }

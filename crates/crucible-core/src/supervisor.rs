@@ -410,6 +410,7 @@ impl VmSupervisor {
                 std::env::current_exe().map_err(|e| Error::io(PathBuf::from("crucible"), e))?;
             let _ = fs::remove_file(runtime.display_socket());
             let _ = fs::remove_file(runtime.vmm_socket());
+            let _ = fs::remove_file(runtime.cua_socket());
 
             if let Some(disk) = &options.effective_disk
                 && crate::disk::is_qcow2_file(disk)
@@ -463,6 +464,15 @@ impl VmSupervisor {
             }
             if options.headless {
                 args.push("--headless".to_owned());
+            }
+            if std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/vhost-vsock")
+                .is_ok()
+            {
+                args.push("--vsock-cid".to_owned());
+                args.push(crate::guestd::derive_vsock_cid(&config.name).to_string());
             }
             if graphics_backend == GraphicsBackend::Safe2d {
                 args.push("--safe-2d".to_owned());
@@ -764,10 +774,11 @@ pub fn cleanup_runtime_files(runtime: &RuntimePaths) {
                 || name_str == "state.json"
                 || name_str == "ovmf_vars.fd"
                 || name_str == "ephemeral-overlay.qcow2"
+                || name_str == "ephemeral-overlay.img"
                 || name_str == "ephemeral.json"
             {
                 let _ = fs::remove_file(path);
-            } else if name_str == "tpm" && path.is_dir() {
+            } else if (name_str == "tpm" || name_str == "checkpoints") && path.is_dir() {
                 let _ = fs::remove_dir_all(path);
             }
         }

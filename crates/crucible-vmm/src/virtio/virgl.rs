@@ -309,6 +309,7 @@ impl VirglLib {
         for name in [
             "libvirglrenderer.so.1",
             "libvirglrenderer.so",
+            "/app/lib/libvirglrenderer.so.1",
             "/usr/lib64/libvirglrenderer.so.1",
             "/lib64/libvirglrenderer.so.1",
             "/usr/lib/x86_64-linux-gnu/libvirglrenderer.so.1",
@@ -527,7 +528,9 @@ static VIRGL_ACTIVE_LOCK: Mutex<bool> = Mutex::new(false);
 ///
 /// Safe to call early at process startup (e.g., `vmm-worker` entry) before spawning threads.
 pub fn ensure_host_graphics_env() {
-    if std::path::Path::new("/run/opengl-driver/lib/gbm").exists() {
+    if std::path::Path::new("/.flatpak-info").exists()
+        || std::path::Path::new("/run/opengl-driver/lib/gbm").exists()
+    {
         return;
     }
     if std::env::var_os("GBM_BACKENDS_PATH").is_none() {

@@ -1157,6 +1157,24 @@ fn cmd_vmm_worker(
         vsock_cid,
     };
 
+    // Publish RuntimeState so Triton GUI's `ViewportManager` discovers and attaches to `display.sock`.
+    if let Ok(self_id) = crucible_core::ProcessIdentity::capture(std::process::id()) {
+        let rt_state = RuntimeState {
+            vm_name: vm.to_owned(),
+            qemu: self_id,
+            passt: None,
+            swtpm: None,
+            virtiofsd: Vec::new(),
+            ephemeral: false,
+            headless: false,
+            embedded_display: true,
+            secure_boot: false,
+            tpm: false,
+            graphics_backend: crucible_core::GraphicsBackend::Safe2d,
+        };
+        let _ = rt_state.save(&runtime);
+    }
+
     loop {
         let mut machine =
             crucible_vmm::VmmMachine::create(&spec).map_err(|e| Error::CommandFailed {
@@ -1165,7 +1183,7 @@ fn cmd_vmm_worker(
             })?;
         let budget = crucible_vmm::RunBudget {
             max_exits: u64::MAX,
-            timeout: std::time::Duration::from_secs(365 * 24 * 3600),
+            timeout: None,
             stop_on_serial_contains: None,
             stop_on_firmware_log_contains: None,
             stop_on_first_frame: false,
@@ -1182,7 +1200,7 @@ fn cmd_vmm_worker(
         break;
     }
 
-    let _ = fs::remove_file(runtime.display_socket());
+    cleanup_runtime_files(&runtime);
     Ok(exit_code::OK)
 }
 

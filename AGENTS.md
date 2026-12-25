@@ -16,7 +16,7 @@ A fast, lightweight, Wayland-native Linux VM manager and agent-first CLI written
 - `mise run check` (fmt, clippy with `-D warnings`, workspace + doc tests) must pass before a commit.
 - Commit subjects are `area: what changed` with a lowercase area (`core:`, `cli:`, `gui:`, `docs:`, `ci:`, `chore:`).
 - Work on feature branches targeting `main`. Link `Closes #<n>` in PRs; do not duplicate live issue checklists in markdown.
-- **No libvirt, no SPICE/VNC, no legacy hardware emulation** (see `#1` for explicit non-goals).
+- **No libvirt, no SPICE/VNC, no legacy hardware emulation** (see `#1` for explicit non-goals; minimal COM1 UART, CMOS/RTC, and KVM in-kernel PIT2 are permitted solely as x86_64 OVMF/Linux early-boot platform minimums — never legacy VGA/IDE/PS2/floppy/BIOS).
 - **Idle CPU principle**: never use `std::thread::sleep` for polling; wait on events/sockets/pidfds.
 
 ## Design system (Triton HIG)

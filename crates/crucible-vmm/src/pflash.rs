@@ -137,8 +137,8 @@ impl CfiPflash01 {
 
         match self.mode {
             FlashMode::SingleWrite => {
-                self.write_bytes(offset, input);
                 self.status = 0x80;
+                self.write_bytes(offset, input);
                 self.mode = FlashMode::ReadStatus;
             }
             FlashMode::BlockEraseSetup => {
@@ -146,8 +146,12 @@ impl CfiPflash01 {
                     let sector_start = offset & !(SECTOR_SIZE - 1);
                     let sector_end = (sector_start + SECTOR_SIZE).min(self.data.len());
                     self.data[sector_start..sector_end].fill(0xff);
-                    self.persist_range(sector_start, sector_end);
-                    self.status = 0x80;
+                    self.status = if self.persist_range(sector_start, sector_end) {
+                        0x80
+                    } else {
+                        // CFI Erase Error (bit 5) + Ready (bit 7).
+                        0x80 | 0x20
+                    };
                 } else {
                     self.status = 0x80 | 0x30; // Command sequence error
                 }
@@ -222,13 +226,19 @@ impl CfiPflash01 {
         for i in 0..len {
             self.data[offset + i] &= input[i];
         }
-        self.persist_range(offset, offset + len);
+        if !self.persist_range(offset, offset + len) {
+            // CFI Program Error (bit 4) + Ready (bit 7).
+            self.status |= 0x80 | 0x10;
+        }
     }
 
-    fn persist_range(&self, start: usize, end: usize) {
+    fn persist_range(&self, start: usize, end: usize) -> bool {
         if let Some(file) = &self.backing_file {
-            let _ = file.write_all_at(&self.data[start..end], start as u64);
+            return file
+                .write_all_at(&self.data[start..end], start as u64)
+                .is_ok();
         }
+        true
     }
 }
 

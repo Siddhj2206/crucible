@@ -3,6 +3,7 @@
     reason = "Audited KVM memory region registration and SIGUSR1 vCPU kick for clean shutdown"
 )]
 
+use std::cell::Cell;
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -40,10 +41,29 @@ use crate::virtio::{VirtioMmioBus, VirtioRng};
 
 const FOUR_GIB: u64 = 0x1_0000_0000;
 const VCPU_KICK_SIGNAL: libc::c_int = libc::SIGUSR1;
+const MAX_FIRMWARE_LOG_BYTES: usize = 256 * 1024;
 
 static INSTALL_KICK_HANDLER: Once = Once::new();
 
-extern "C" fn vcpu_kick_signal_handler(_sig: libc::c_int) {}
+thread_local! {
+    static ACTIVE_VCPU_PTR: Cell<*mut VcpuFd> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+extern "C" fn vcpu_kick_signal_handler(_sig: libc::c_int) {
+    // Setting `kvm_run->immediate_exit = 1` guarantees that even if this signal lands
+    // between `stop_requested.load()` and `ioctl(KVM_RUN)`, KVM returns immediately
+    // with `EINTR` instead of blocking indefinitely in `HLT`.
+    ACTIVE_VCPU_PTR.with(|cell| {
+        let ptr = cell.get();
+        if !ptr.is_null() {
+            // SAFETY: `ptr` points to the live `VcpuFd` on this thread's stack for the
+            // lifetime of `VcpuThreadGuard`; `set_kvm_immediate_exit` writes a single byte.
+            unsafe {
+                (*ptr).set_kvm_immediate_exit(1);
+            }
+        }
+    });
+}
 
 fn ensure_vcpu_kick_handler() {
     INSTALL_KICK_HANDLER.call_once(|| {
@@ -122,7 +142,8 @@ pub struct VmSpec {
 #[derive(Debug, Clone)]
 pub struct RunBudget {
     pub max_exits: u64,
-    pub timeout: Duration,
+    /// Optional wall-clock timeout (`None` = run indefinitely until guest shutdown/signal).
+    pub timeout: Option<Duration>,
     pub stop_on_serial_contains: Option<String>,
     pub stop_on_firmware_log_contains: Option<String>,
     pub stop_on_first_frame: bool,
@@ -133,7 +154,7 @@ impl Default for RunBudget {
     fn default() -> Self {
         Self {
             max_exits: 2_000_000,
-            timeout: Duration::from_secs(10),
+            timeout: Some(Duration::from_secs(10)),
             stop_on_serial_contains: None,
             stop_on_firmware_log_contains: None,
             stop_on_first_frame: false,
@@ -196,10 +217,11 @@ impl SharedPlatform {
         }
         self.stop_requested.store(true, Ordering::Release);
         let _ = self.stop_evt.write(1);
+        self.surface.wake_waiters();
         let tids = self.vcpu_tids.lock().unwrap_or_else(|e| e.into_inner());
         for &tid in tids.iter() {
-            // SAFETY: `tid` is an active vCPU thread in this process; `VCPU_KICK_SIGNAL`
-            // has a no-op handler without `SA_RESTART`.
+            // SAFETY: `tid` is an active vCPU thread registered by `VcpuThreadGuard`
+            // under `vcpu_tids`; `VCPU_KICK_SIGNAL` sets `immediate_exit = 1` without `SA_RESTART`.
             unsafe {
                 let _ = libc::pthread_kill(tid, VCPU_KICK_SIGNAL);
             }
@@ -594,26 +616,48 @@ impl VmmMachine {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
 
+        // Drain any stale stop_evt signal from a prior `run()` call.
+        let _ = self.platform.stop_evt.read();
+
         let budget_arc = Arc::new(budget.clone());
         let mut first_err: Option<VmmError> = None;
 
         thread::scope(|scope| {
-            // 1. Spawn zero-CPU-idle timeout watchdog (blocks in `poll` on `stop_evt`).
-            let watchdog_plat = Arc::clone(&self.platform);
-            let timeout = budget.timeout;
-            scope.spawn(move || {
-                let mut pfd = libc::pollfd {
-                    fd: watchdog_plat.stop_evt.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-                // SAFETY: `pfd` points to a single valid `pollfd` struct.
-                let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                if ret == 0 && !watchdog_plat.stop_requested.load(Ordering::Acquire) {
-                    watchdog_plat.request_stop(StopReason::TimedOut);
-                }
-            });
+            // 1. Spawn zero-CPU-idle timeout watchdog when a wall-clock timeout is set.
+            if let Some(timeout) = budget.timeout {
+                let watchdog_plat = Arc::clone(&self.platform);
+                scope.spawn(move || {
+                    let deadline = Instant::now() + timeout;
+                    let mut pfd = libc::pollfd {
+                        fd: watchdog_plat.stop_evt.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    loop {
+                        if watchdog_plat.stop_requested.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            watchdog_plat.request_stop(StopReason::TimedOut);
+                            return;
+                        }
+                        let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+                        pfd.revents = 0;
+                        // SAFETY: `pfd` points to a single valid `pollfd` struct.
+                        let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                        if ret < 0 {
+                            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                                continue;
+                            }
+                            return;
+                        }
+                        if ret > 0 {
+                            return;
+                        }
+                    }
+                });
+            }
 
             // 2. If `stop_on_first_frame` is enabled, wait event-driven on `FrameSurface`
             //    so `ioeventfd` VirtIO-GPU flushes wake and stop the VM immediately.
@@ -621,7 +665,10 @@ impl VmmMachine {
                 let frame_plat = Arc::clone(&self.platform);
                 let frame_timeout = budget.timeout;
                 scope.spawn(move || {
-                    if let Some(_meta) = frame_plat.surface.wait_for_change(0, frame_timeout)
+                    if frame_plat
+                        .surface
+                        .wait_for_change_or_cancel(0, frame_timeout, &frame_plat.stop_requested)
+                        .is_some()
                         && !frame_plat.stop_requested.load(Ordering::Acquire)
                     {
                         frame_plat.request_stop(StopReason::FirstFrameRendered);
@@ -639,15 +686,25 @@ impl VmmMachine {
             }
 
             for handle in handles {
-                if let Ok(Err(err)) = handle.join()
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                    Err(_) => {
+                        self.platform.request_stop(StopReason::Shutdown);
+                        if first_err.is_none() {
+                            first_err = Some(VmmError::Config("vCPU thread panicked".into()));
+                        }
+                    }
                 }
             }
 
-            // Wake watchdog if it hasn't exited yet.
+            // Wake watchdog & frame watcher if they haven't exited yet.
             let _ = self.platform.stop_evt.write(1);
+            self.platform.surface.wake_waiters();
         });
 
         if let Some(err) = first_err {
@@ -673,19 +730,44 @@ impl VmmMachine {
     }
 }
 
+struct VcpuThreadGuard<'a> {
+    platform: &'a SharedPlatform,
+    tid: libc::pthread_t,
+}
+
+impl<'a> VcpuThreadGuard<'a> {
+    fn register(platform: &'a SharedPlatform, vcpu: &mut VcpuFd) -> Self {
+        // SAFETY: `pthread_self` returns the calling thread's pthread_t.
+        let tid = unsafe { libc::pthread_self() };
+        ACTIVE_VCPU_PTR.with(|cell| cell.set(vcpu as *mut VcpuFd));
+        platform
+            .vcpu_tids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tid);
+        Self { platform, tid }
+    }
+}
+
+impl Drop for VcpuThreadGuard<'_> {
+    fn drop(&mut self) {
+        let mut tids = self
+            .platform
+            .vcpu_tids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tids.retain(|&t| t != self.tid);
+        ACTIVE_VCPU_PTR.with(|cell| cell.set(std::ptr::null_mut()));
+    }
+}
+
 fn run_vcpu_loop(
     vcpu_id: u32,
     vcpu: &mut VcpuFd,
     platform: &SharedPlatform,
     budget: &RunBudget,
 ) -> Result<()> {
-    // SAFETY: `pthread_self` returns the calling thread's pthread_t.
-    let tid = unsafe { libc::pthread_self() };
-    platform
-        .vcpu_tids
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(tid);
+    let _guard = VcpuThreadGuard::register(platform, vcpu);
 
     while !platform.stop_requested.load(Ordering::Acquire) {
         let exits = platform.total_exits.fetch_add(1, Ordering::Relaxed) + 1;
@@ -697,9 +779,11 @@ fn run_vcpu_loop(
         let exit = match vcpu.run() {
             Ok(exit) => exit,
             Err(err) if err.errno() == libc::EINTR || err.errno() == libc::EAGAIN => {
+                vcpu.set_kvm_immediate_exit(0);
                 continue;
             }
             Err(err) => {
+                vcpu.set_kvm_immediate_exit(0);
                 platform.request_stop(StopReason::Shutdown);
                 return Err(map_kvm_err("KVM_RUN", err));
             }
@@ -737,6 +821,10 @@ fn run_vcpu_loop(
                             .firmware_log
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
+                        if log.len().saturating_add(data.len()) > MAX_FIRMWARE_LOG_BYTES {
+                            let drop_n = (log.len() / 4).max(data.len()).min(log.len());
+                            log.drain(..drop_n);
+                        }
                         log.extend_from_slice(data);
                         budget
                             .stop_on_firmware_log_contains
@@ -982,7 +1070,7 @@ mod tests {
         let summary = vm
             .run(&RunBudget {
                 max_exits: 500_000,
-                timeout: Duration::from_secs(5),
+                timeout: Some(Duration::from_secs(5)),
                 stop_on_serial_contains: Some("Linux version".into()),
                 stop_on_firmware_log_contains: None,
                 stop_on_first_frame: false,
@@ -1043,7 +1131,7 @@ mod tests {
         let summary = vm
             .run(&RunBudget {
                 max_exits: 5_000_000,
-                timeout: Duration::from_secs(15),
+                timeout: Some(Duration::from_secs(15)),
                 stop_on_serial_contains: None,
                 stop_on_firmware_log_contains: None,
                 stop_on_first_frame: true,

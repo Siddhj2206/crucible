@@ -13,10 +13,11 @@
 //! Runs on a dedicated single-threaded `tokio` runtime sleeping on `epoll`
 //! (0% idle CPU when the guest is not drawing or receiving input).
 
+use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::PathBuf;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -293,10 +294,12 @@ impl Drop for DbusDisplaySession {
     }
 }
 
-/// Read-only `mmap` view over a `memfd` received via `SCM_RIGHTS` from `crucible-vmm`.
+/// Validated `memfd` handle received via `SCM_RIGHTS` from `crucible-vmm`.
+///
+/// Validates dimensions, stride, file size, and `F_SEAL_SHRINK`, then reads frames via
+/// `pread` (`FileExt::read_exact_at`) to eliminate `SIGBUS` and Rust shared-slice aliasing UB.
 struct MappedMemfdScanout {
-    _fd: OwnedFd,
-    ptr: NonNull<u8>,
+    file: File,
     len: usize,
     width: u32,
     height: u32,
@@ -304,54 +307,40 @@ struct MappedMemfdScanout {
 
 impl MappedMemfdScanout {
     fn map(fd: OwnedFd, width: u32, height: u32, stride: u32) -> Option<Self> {
-        let len = (stride as usize).checked_mul(height as usize)?;
-        if len == 0 {
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return None;
         }
+        let min_stride = width.checked_mul(4)?;
+        if stride < min_stride {
+            return None;
+        }
+        let len = (stride as usize).checked_mul(height as usize)?;
         #[allow(
             unsafe_code,
-            reason = "mmap(PROT_READ, MAP_SHARED) maps zero-copy VMM scanout memfd"
+            reason = "fcntl(F_GET_SEALS) verifies memfd cannot shrink and cause SIGBUS"
         )]
-        // SAFETY: `fd` is a valid memfd of at least `len` bytes.
-        let mapped = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
+        // SAFETY: `fd` is a valid received file descriptor.
+        let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+        if seals < 0 || (seals & libc::F_SEAL_SHRINK) == 0 {
             return None;
         }
-        let ptr = NonNull::new(mapped.cast::<u8>())?;
+        let file = File::from(fd);
+        let meta = file.metadata().ok()?;
+        if (meta.len() as usize) < len {
+            return None;
+        }
         Some(Self {
-            _fd: fd,
-            ptr,
+            file,
             len,
             width,
             height,
         })
     }
 
-    fn as_slice(&self) -> &[u8] {
-        #[allow(unsafe_code, reason = "create shared slice over mapped memfd")]
-        // SAFETY: `self.ptr` points to a valid `MAP_SHARED` mapping of `self.len` bytes.
-        unsafe {
-            std::slice::from_raw_parts(self.ptr.as_ptr(), self.len)
-        }
-    }
-}
-
-impl Drop for MappedMemfdScanout {
-    fn drop(&mut self) {
-        #[allow(unsafe_code, reason = "munmap releases scanout memfd mapping")]
-        // SAFETY: `self.ptr` and `self.len` came from `mmap` in `MappedMemfdScanout::map`.
-        unsafe {
-            let _ = libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
-        }
+    fn copy_rgba(&self) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; self.len];
+        self.file.read_exact_at(&mut buf, 0).ok()?;
+        Some(buf)
     }
 }
 
@@ -461,8 +450,9 @@ fn run_native_display_thread(
                         height,
                         stride,
                     } => {
-                        if let Some(mapped) = MappedMemfdScanout::map(fd, width, height, stride) {
-                            let rgba = mapped.as_slice().to_vec();
+                        if let Some(mapped) = MappedMemfdScanout::map(fd, width, height, stride)
+                            && let Some(rgba) = mapped.copy_rgba()
+                        {
                             let published = rgba_mailbox.publish(RgbaFrame {
                                 width,
                                 height,
@@ -495,15 +485,15 @@ fn run_native_display_thread(
                         }));
                     }
                     DisplayServerMsg::Damage(_rect) => {
-                        if let Some(sc) = &scanout {
-                            let rgba = sc.as_slice().to_vec();
-                            if rgba_mailbox.publish(RgbaFrame {
+                        if let Some(sc) = &scanout
+                            && let Some(rgba) = sc.copy_rgba()
+                            && rgba_mailbox.publish(RgbaFrame {
                                 width: sc.width,
                                 height: sc.height,
                                 rgba,
-                            }) {
-                                on_event(DisplayEvent::RgbaReady);
-                            }
+                            })
+                        {
+                            on_event(DisplayEvent::RgbaReady);
                         }
                     }
                     DisplayServerMsg::CursorDefine {

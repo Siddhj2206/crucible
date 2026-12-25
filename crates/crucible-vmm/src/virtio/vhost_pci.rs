@@ -15,7 +15,7 @@ use vhost::vhost_user::message::{VhostUserConfigFlags, VhostUserProtocolFeatures
 use vhost::vhost_user::{Frontend as VhostUserClient, VhostUserFrontend};
 use vhost::vsock::VhostVsock;
 use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
-use vm_memory::{GuestMemoryBackend, GuestMemoryMmap};
+use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::error::{Result, VmmError};
@@ -68,16 +68,23 @@ enum VhostBackendKind {
     UserNet {
         client: VhostUserClient,
         mac: [u8; 6],
+        protocol_features: bool,
     },
     UserFs {
         client: VhostUserClient,
         tag: [u8; 36],
         num_request_queues: u32,
+        protocol_features: bool,
     },
     KernVsock {
         vsock: KernVsock<Arc<GuestMemoryMmap>>,
         guest_cid: u64,
     },
+}
+
+struct CallFdBinding {
+    gsi: Option<u32>,
+    evt: EventFd,
 }
 
 /// VirtIO 1.2 PCIe endpoint delegating its data plane to `vhost-user` or `/dev/vhost-vsock`.
@@ -100,7 +107,7 @@ pub struct VhostPciDevice {
     msix_pba: u64,
     activated: bool,
     ioevents: Vec<Option<RegisteredIoevent>>,
-    call_fds: Vec<Option<EventFd>>,
+    call_fds: Vec<Option<CallFdBinding>>,
     irqs: Option<Arc<IrqRouter>>,
 }
 
@@ -127,16 +134,15 @@ impl VhostPciDevice {
         let mut features = client
             .get_features()
             .map_err(|e| VmmError::Config(format!("vhost-user net get_features failed: {e}")))?;
-        if (features & VHOST_USER_F_PROTOCOL_FEATURES) != 0
-            && let Ok(proto) = client.get_protocol_features()
-        {
+        let protocol_features = (features & VHOST_USER_F_PROTOCOL_FEATURES) != 0;
+        if protocol_features && let Ok(proto) = client.get_protocol_features() {
             let supported = proto
                 & (VhostUserProtocolFeatures::MQ
                     | VhostUserProtocolFeatures::CONFIG
                     | VhostUserProtocolFeatures::STATUS);
             let _ = client.set_protocol_features(supported);
         }
-        // Advertise VirtIO 1.0+, MAC, and link status; mask out vhost-user internal bit.
+        // Advertise VirtIO 1.0+, MAC, and link status; mask out vhost-user internal bit from guest.
         features = (features & !VHOST_USER_F_PROTOCOL_FEATURES)
             | VIRTIO_F_VERSION_1
             | VIRTIO_NET_F_MAC
@@ -152,7 +158,11 @@ impl VhostPciDevice {
             features,
             &[256, 256],
             2,
-            VhostBackendKind::UserNet { client, mac },
+            VhostBackendKind::UserNet {
+                client,
+                mac,
+                protocol_features,
+            },
         ))
     }
 
@@ -172,9 +182,8 @@ impl VhostPciDevice {
         let mut features = client
             .get_features()
             .map_err(|e| VmmError::Config(format!("vhost-user fs get_features failed: {e}")))?;
-        if (features & VHOST_USER_F_PROTOCOL_FEATURES) != 0
-            && let Ok(proto) = client.get_protocol_features()
-        {
+        let protocol_features = (features & VHOST_USER_F_PROTOCOL_FEATURES) != 0;
+        if protocol_features && let Ok(proto) = client.get_protocol_features() {
             let supported = proto
                 & (VhostUserProtocolFeatures::MQ
                     | VhostUserProtocolFeatures::CONFIG
@@ -202,6 +211,7 @@ impl VhostPciDevice {
                 client,
                 tag,
                 num_request_queues: 1,
+                protocol_features,
             },
         ))
     }
@@ -385,67 +395,114 @@ impl VhostPciDevice {
             return;
         }
 
-        let acked = self.driver_features & self.device_features;
+        let acked_guest = self.driver_features & self.device_features;
         let setup_res = match &mut self.backend {
-            VhostBackendKind::UserNet { client, .. } | VhostBackendKind::UserFs { client, .. } => {
+            VhostBackendKind::UserNet {
+                client,
+                protocol_features,
+                ..
+            }
+            | VhostBackendKind::UserFs {
+                client,
+                protocol_features,
+                ..
+            } => {
+                // Preserve VHOST_USER_F_PROTOCOL_FEATURES for the vhost-user backend so
+                // `SET_VRING_ENABLE` and protocol-feature commands remain valid.
+                let backend_acked = if *protocol_features {
+                    acked_guest | VHOST_USER_F_PROTOCOL_FEATURES
+                } else {
+                    acked_guest
+                };
                 client
-                    .set_features(acked)
+                    .set_features(backend_acked)
                     .and_then(|()| client.set_mem_table(&regions))
             }
             VhostBackendKind::KernVsock { vsock, .. } => vsock
-                .set_features(acked)
+                .set_features(acked_guest)
                 .and_then(|()| vsock.set_mem_table(&regions)),
         };
         if setup_res.is_err() {
             return;
         }
 
+        self.irqs = Some(Arc::clone(irqs));
+        let mut all_ok = true;
+        let mut activated_any = false;
+
         for qidx in 0..self.vhost_queue_count.min(self.queues.len()) {
             let q = &self.queues[qidx];
             if !q.ready || q.size == 0 {
                 continue;
             }
+            // Translate GPA ring addresses into frontend userspace virtual addresses (HVA)
+            // as required by vhost-user SET_VRING_ADDR and Linux VHOST_SET_VRING_ADDR.
+            let (Ok(desc_hva), Ok(avail_hva), Ok(used_hva)) = (
+                mem.mmap().get_host_address(GuestAddress(q.desc_addr)),
+                mem.mmap().get_host_address(GuestAddress(q.avail_addr)),
+                mem.mmap().get_host_address(GuestAddress(q.used_addr)),
+            ) else {
+                all_ok = false;
+                break;
+            };
+
             let Ok(kick_fd) = EventFd::new(libc::EFD_NONBLOCK) else {
-                continue;
+                all_ok = false;
+                break;
             };
             let mmio_addr = bar_base
                 + u64::from(NOTIFY_CFG_OFFSET)
                 + (qidx as u64) * u64::from(NOTIFY_OFF_MULTIPLIER);
             if irqs.register_ioeventfd(&kick_fd, mmio_addr).is_err() {
-                continue;
+                all_ok = false;
+                break;
             }
 
-            let call_fd = self.allocate_call_fd(qidx, irqs);
-            let Some(call_fd) = call_fd else {
+            let Some(call_binding) = self.allocate_call_fd(qidx, irqs) else {
                 let _ = irqs.unregister_ioeventfd(&kick_fd, mmio_addr);
-                continue;
+                all_ok = false;
+                break;
             };
 
             let vring_cfg = VringConfigData {
                 queue_max_size: q.max_size,
                 queue_size: q.size,
                 flags: 0,
-                desc_table_addr: q.desc_addr,
-                used_ring_addr: q.used_addr,
-                avail_ring_addr: q.avail_addr,
+                desc_table_addr: desc_hva as u64,
+                used_ring_addr: used_hva as u64,
+                avail_ring_addr: avail_hva as u64,
                 log_addr: None,
             };
 
             let q_res = match &mut self.backend {
-                VhostBackendKind::UserNet { client, .. }
-                | VhostBackendKind::UserFs { client, .. } => client
-                    .set_vring_num(qidx, q.size)
-                    .and_then(|()| client.set_vring_base(qidx, 0))
-                    .and_then(|()| client.set_vring_addr(qidx, &vring_cfg))
-                    .and_then(|()| client.set_vring_kick(qidx, &kick_fd))
-                    .and_then(|()| client.set_vring_call(qidx, &call_fd))
-                    .and_then(|()| client.set_vring_enable(qidx, true)),
+                VhostBackendKind::UserNet {
+                    client,
+                    protocol_features,
+                    ..
+                }
+                | VhostBackendKind::UserFs {
+                    client,
+                    protocol_features,
+                    ..
+                } => {
+                    let r = client
+                        .set_vring_num(qidx, q.size)
+                        .and_then(|()| client.set_vring_base(qidx, 0))
+                        .and_then(|()| client.set_vring_addr(qidx, &vring_cfg))
+                        .and_then(|()| client.set_vring_kick(qidx, &kick_fd))
+                        .and_then(|()| client.set_vring_call(qidx, &call_binding.evt));
+                    if *protocol_features {
+                        r.and_then(|()| client.set_vring_enable(qidx, true))
+                    } else {
+                        r
+                    }
+                }
                 VhostBackendKind::KernVsock { vsock, .. } => vsock
                     .set_vring_num(qidx, q.size)
                     .and_then(|()| vsock.set_vring_base(qidx, 0))
                     .and_then(|()| vsock.set_vring_addr(qidx, &vring_cfg))
                     .and_then(|()| vsock.set_vring_kick(qidx, &kick_fd))
-                    .and_then(|()| vsock.set_vring_call(qidx, &call_fd)),
+                    .and_then(|()| vsock.set_vring_call(qidx, &call_binding.evt)),
             };
 
             if q_res.is_ok() {
@@ -453,20 +510,33 @@ impl VhostPciDevice {
                     mmio_addr,
                     evt: kick_fd,
                 });
-                self.call_fds[qidx] = Some(call_fd);
+                self.call_fds[qidx] = Some(call_binding);
+                activated_any = true;
             } else {
                 let _ = irqs.unregister_ioeventfd(&kick_fd, mmio_addr);
+                if let Some(gsi) = call_binding.gsi {
+                    irqs.release_msi_gsi(gsi, Some(&call_binding.evt));
+                }
+                all_ok = false;
+                break;
             }
         }
 
-        if let VhostBackendKind::KernVsock { vsock, .. } = &self.backend {
-            let _ = vsock.start();
+        if !all_ok || !activated_any {
+            self.deactivate();
+            return;
         }
-        self.irqs = Some(Arc::clone(irqs));
+
+        if let VhostBackendKind::KernVsock { vsock, .. } = &self.backend
+            && vsock.start().is_err()
+        {
+            self.deactivate();
+            return;
+        }
         self.activated = true;
     }
 
-    fn allocate_call_fd(&self, qidx: usize, irqs: &IrqRouter) -> Option<EventFd> {
+    fn allocate_call_fd(&self, qidx: usize, irqs: &IrqRouter) -> Option<CallFdBinding> {
         let (msix_enabled, _) = self.func.msix_control(self.msix_cap_offset);
         if msix_enabled {
             let vec = self
@@ -478,22 +548,37 @@ impl VhostPciDevice {
                 let entry = self.msix_table[usize::from(vec)];
                 let addr = (u64::from(entry.msg_addr_hi) << 32) | u64::from(entry.msg_addr_lo);
                 if addr != 0
-                    && let Ok((_gsi, irqfd)) = irqs.allocate_msi_irqfd(addr, entry.msg_data)
+                    && let Ok((gsi, irqfd)) = irqs.allocate_msi_irqfd(addr, entry.msg_data)
                 {
-                    return Some(irqfd);
+                    return Some(CallFdBinding {
+                        gsi: Some(gsi),
+                        evt: irqfd,
+                    });
                 }
             }
         }
-        EventFd::new(libc::EFD_NONBLOCK).ok()
+        EventFd::new(libc::EFD_NONBLOCK)
+            .ok()
+            .map(|evt| CallFdBinding { gsi: None, evt })
     }
 
     fn deactivate(&mut self) {
         if self.activated {
             match &mut self.backend {
-                VhostBackendKind::UserNet { client, .. }
-                | VhostBackendKind::UserFs { client, .. } => {
-                    for qidx in 0..self.vhost_queue_count {
-                        let _ = client.set_vring_enable(qidx, false);
+                VhostBackendKind::UserNet {
+                    client,
+                    protocol_features,
+                    ..
+                }
+                | VhostBackendKind::UserFs {
+                    client,
+                    protocol_features,
+                    ..
+                } => {
+                    if *protocol_features {
+                        for qidx in 0..self.vhost_queue_count {
+                            let _ = client.set_vring_enable(qidx, false);
+                        }
                     }
                 }
                 VhostBackendKind::KernVsock { vsock, .. } => {
@@ -510,7 +595,11 @@ impl VhostPciDevice {
             }
         }
         for slot in &mut self.call_fds {
-            *slot = None;
+            if let Some(binding) = slot.take()
+                && let (Some(gsi), Some(irqs)) = (binding.gsi, &self.irqs)
+            {
+                irqs.release_msi_gsi(gsi, Some(&binding.evt));
+            }
         }
     }
 }
@@ -776,6 +865,20 @@ impl PciEndpoint for VhostPciDevice {
                 entry.msg_addr_hi = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
                 entry.msg_data = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
                 entry.vector_ctrl = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+                let new_addr = (u64::from(entry.msg_addr_hi) << 32) | u64::from(entry.msg_addr_lo);
+                let new_data = entry.msg_data;
+                if new_addr != 0
+                    && let Some(irqs) = irqs
+                {
+                    for (qidx, &vec) in self.queue_msix_vectors.iter().enumerate() {
+                        if usize::from(vec) == idx
+                            && let Some(Some(binding)) = self.call_fds.get(qidx)
+                            && let Some(gsi) = binding.gsi
+                        {
+                            let _ = irqs.update_msi_route(gsi, new_addr, new_data);
+                        }
+                    }
+                }
             }
         }
         Ok(true)

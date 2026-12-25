@@ -147,6 +147,11 @@ impl Serial16550 {
                 if self.dlab() {
                     self.dll = value;
                 } else {
+                    const MAX_TX_LOG_BYTES: usize = 256 * 1024;
+                    if self.tx_log.len() >= MAX_TX_LOG_BYTES {
+                        let drop_n = MAX_TX_LOG_BYTES / 4;
+                        self.tx_log.drain(..drop_n);
+                    }
                     self.tx_log.push(value);
                     if let Some(cb) = self.on_tx.as_mut() {
                         cb(value);

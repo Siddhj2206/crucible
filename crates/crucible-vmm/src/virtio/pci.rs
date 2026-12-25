@@ -99,6 +99,35 @@ impl VirtioDeviceState {
         }
     }
 
+    fn replay_pending_msix(
+        &mut self,
+        idx: usize,
+        msix_enabled: bool,
+        msix_func_masked: bool,
+        irqs: &IrqRouter,
+    ) {
+        if !msix_enabled || msix_func_masked || idx >= MSIX_MAX_VECTORS {
+            return;
+        }
+        let bit = 1u64 << idx;
+        if (self.msix_pba & bit) == 0 {
+            return;
+        }
+        let entry = self.msix_table[idx];
+        if (entry.vector_ctrl & 1) != 0 {
+            return;
+        }
+        self.msix_pba &= !bit;
+        if let Some(binding) = &self.msix_bindings[idx] {
+            let _ = binding.irqfd.write(1);
+            return;
+        }
+        let addr = (u64::from(entry.msg_addr_hi) << 32) | u64::from(entry.msg_addr_lo);
+        if addr != 0 {
+            let _ = irqs.signal_msi(addr, entry.msg_data);
+        }
+    }
+
     fn signal_config_irq(&mut self, msix_enabled: bool, msix_func_masked: bool, irqs: &IrqRouter) {
         self.config_generation = self.config_generation.wrapping_add(1);
         if msix_enabled {
@@ -189,7 +218,7 @@ pub struct VirtioPciDevice {
     msix_enabled: Arc<AtomicBool>,
     msix_func_masked: Arc<AtomicBool>,
     state: Arc<Mutex<VirtioDeviceState>>,
-    ioevents: Vec<Option<RegisteredIoevent>>,
+    ioevents: Arc<Mutex<Vec<Option<RegisteredIoevent>>>>,
     irqs: Option<Arc<IrqRouter>>,
     worker: Option<QueueWorker>,
 }
@@ -304,7 +333,7 @@ impl VirtioPciDevice {
             msix_enabled: Arc::new(AtomicBool::new(false)),
             msix_func_masked: Arc::new(AtomicBool::new(false)),
             state,
-            ioevents,
+            ioevents: Arc::new(Mutex::new(ioevents)),
             irqs: None,
             worker: None,
         }
@@ -360,6 +389,7 @@ impl VirtioPciDevice {
 
         let ep_raw = epoll_fd.as_raw_fd();
         let state = Arc::clone(&self.state);
+        let ioevents_ref = Arc::clone(&self.ioevents);
         let mem_clone = Arc::clone(mem);
         let irqs_clone = Arc::clone(irqs);
         let msix_enabled = Arc::clone(&self.msix_enabled);
@@ -417,14 +447,21 @@ impl VirtioPciDevice {
                             }
                             continue;
                         }
-                        let qidx = (ev.u64 & 0xffff) as usize;
-                        let fd = (ev.u64 >> 32) as i32;
-                        let mut counter = 0u64;
-                        // Drain eventfd counter (non-blocking).
-                        // SAFETY: `fd` is a valid non-blocking EventFd; `counter` is 8 bytes.
-                        let _ = unsafe {
-                            libc::read(fd, (&mut counter as *mut u64).cast::<libc::c_void>(), 8)
+                        let qidx = ev.u64 as usize;
+                        // Drain via the live synchronized `ioevents` table so a deregistered
+                        // fd can never be read after close/reuse.
+                        let still_registered = {
+                            let guard = ioevents_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(Some(reg)) = guard.get(qidx) {
+                                let _ = reg.evt.read();
+                                true
+                            } else {
+                                false
+                            }
                         };
+                        if !still_registered {
+                            continue;
+                        }
 
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         let raised = {
@@ -461,8 +498,11 @@ impl VirtioPciDevice {
         mem: &Arc<GuestMemory>,
         irqs: &Arc<IrqRouter>,
     ) {
-        if qidx >= self.ioevents.len() || self.ioevents[qidx].is_some() {
-            return;
+        {
+            let guard = self.ioevents.lock().unwrap_or_else(|e| e.into_inner());
+            if qidx >= guard.len() || guard[qidx].is_some() {
+                return;
+            }
         }
         let bar_base = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
         if bar_base == 0 {
@@ -481,10 +521,9 @@ impl VirtioPciDevice {
             return;
         }
         if let Some(worker) = &self.worker {
-            let token = ((evt.as_raw_fd() as u64) << 32) | (qidx as u64);
             let mut ev = libc::epoll_event {
                 events: libc::EPOLLIN as u32,
-                u64: token,
+                u64: qidx as u64,
             };
             // SAFETY: `worker.epoll_fd` and `evt` are valid fds.
             let added = unsafe {
@@ -501,11 +540,15 @@ impl VirtioPciDevice {
             }
         }
         self.irqs = Some(Arc::clone(irqs));
-        self.ioevents[qidx] = Some(RegisteredIoevent { mmio_addr, evt });
+        let mut guard = self.ioevents.lock().unwrap_or_else(|e| e.into_inner());
+        if qidx < guard.len() {
+            guard[qidx] = Some(RegisteredIoevent { mmio_addr, evt });
+        }
     }
 
     fn unregister_all_ioevents(&mut self) {
-        for slot in &mut self.ioevents {
+        let mut guard = self.ioevents.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in guard.iter_mut() {
             if let Some(reg) = slot.take() {
                 if let Some(worker) = &self.worker {
                     // SAFETY: `worker.epoll_fd` and `reg.evt` are valid fds.
@@ -767,6 +810,15 @@ impl PciEndpoint for VirtioPciDevice {
         let (enabled, func_masked) = self.func.msix_control(self.msix_cap_offset);
         self.msix_enabled.store(enabled, Ordering::Release);
         self.msix_func_masked.store(func_masked, Ordering::Release);
+        if enabled
+            && !func_masked
+            && let Some(irqs) = &self.irqs
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for idx in 0..MSIX_MAX_VECTORS {
+                st.replay_pending_msix(idx, enabled, func_masked, irqs);
+            }
+        }
     }
 
     fn mmio_read(&mut self, addr: u64, data: &mut [u8]) -> bool {
@@ -871,7 +923,16 @@ impl PciEndpoint for VirtioPciDevice {
         }
         if (u64::from(MSIX_TABLE_OFFSET)..u64::from(MSIX_TABLE_OFFSET + 0x1000)).contains(&offset) {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            Self::write_msix_table(&mut st, offset - u64::from(MSIX_TABLE_OFFSET), data, irqs);
+            let rel = offset - u64::from(MSIX_TABLE_OFFSET);
+            Self::write_msix_table(&mut st, rel, data, irqs);
+            if let Some(irqs) = irqs {
+                st.replay_pending_msix(
+                    (rel / 16) as usize,
+                    self.msix_enabled.load(Ordering::Acquire),
+                    self.msix_func_masked.load(Ordering::Acquire),
+                    irqs,
+                );
+            }
         }
         Ok(true)
     }

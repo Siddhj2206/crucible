@@ -113,6 +113,52 @@ impl FrameSurface {
         generation
     }
 
+    /// Wakes all threads blocked in `wait_for_change` / `wait_for_idle` (e.g. on VM shutdown).
+    pub fn wake_waiters(&self) {
+        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.changed.notify_all();
+    }
+
+    /// Waits until `generation > since_generation` or `cancel` becomes true, or returns `None` on timeout.
+    pub fn wait_for_change_or_cancel(
+        &self,
+        since_generation: u64,
+        timeout: Option<Duration>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<FrameMeta> {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            if guard.generation > since_generation {
+                return Some(FrameMeta {
+                    generation: guard.generation,
+                    width: guard.width,
+                    height: guard.height,
+                    dirty_rects: guard.last_dirty.clone(),
+                });
+            }
+            if let Some(dl) = deadline {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let (next_guard, wait_res) = self
+                    .changed
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if wait_res.timed_out() && guard.generation <= since_generation {
+                    return None;
+                }
+            } else {
+                guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
     /// Waits until `generation > since_generation`, or returns `None` on timeout.
     pub fn wait_for_change(&self, since_generation: u64, timeout: Duration) -> Option<FrameMeta> {
         let deadline = Instant::now() + timeout;

@@ -261,8 +261,15 @@ impl DisplayServer {
             {
                 let mut q = sink_queue.lock().unwrap_or_else(|e| e.into_inner());
                 if q.len() >= 256 {
-                    // Coalesce/drop oldest damage when no client or slow client.
-                    if matches!(ev, GpuDisplayEvent::Damage(_)) {
+                    // Evict oldest redundant Damage/CursorMove first; preserve ScanoutMemfd.
+                    if let Some(pos) = q.iter().position(|e| {
+                        matches!(
+                            e,
+                            GpuDisplayEvent::Damage(_) | GpuDisplayEvent::CursorMove { .. }
+                        )
+                    }) {
+                        q.remove(pos);
+                    } else {
                         q.pop_front();
                     }
                 }
@@ -316,6 +323,20 @@ struct CachedScanout {
     stride: u32,
 }
 
+struct CachedCursor {
+    width: u32,
+    height: u32,
+    hot_x: i32,
+    hot_y: i32,
+    rgba: Vec<u8>,
+}
+
+struct CachedCursorPos {
+    x: i32,
+    y: i32,
+    visible: bool,
+}
+
 fn run_display_server_loop(
     listen_fd: OwnedFd,
     wake_raw: RawFd,
@@ -340,6 +361,9 @@ fn run_display_server_loop(
 
     let mut client: Option<OwnedFd> = None;
     let mut cached_scanout: Option<CachedScanout> = None;
+    let mut cached_cursor: Option<CachedCursor> = None;
+    let mut cached_cursor_pos: Option<CachedCursorPos> = None;
+    let mut needs_scanout_resync = false;
     let mut scanout_size = initial_size;
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
     let mut recv_buf = [0u8; 256];
@@ -375,13 +399,35 @@ fn run_display_server_loop(
                             input.release_source(InputSource::Human);
                         }
                         if epoll_add(ep, new_cli.as_raw_fd(), EPOLL_CLIENT).is_ok() {
-                            if let Some(sc) = &cached_scanout {
-                                let _ = send_scanout_memfd(
+                            needs_scanout_resync = false;
+                            if let Some(sc) = &cached_scanout
+                                && send_scanout_memfd(
                                     new_cli.as_raw_fd(),
                                     sc.fd.as_raw_fd(),
                                     sc.width,
                                     sc.height,
                                     sc.stride,
+                                )
+                                .is_err()
+                            {
+                                needs_scanout_resync = true;
+                            }
+                            if let Some(cur) = &cached_cursor {
+                                let _ = send_cursor_define(
+                                    new_cli.as_raw_fd(),
+                                    cur.width,
+                                    cur.height,
+                                    cur.hot_x,
+                                    cur.hot_y,
+                                    &cur.rgba,
+                                );
+                            }
+                            if let Some(pos) = &cached_cursor_pos {
+                                let _ = send_cursor_move(
+                                    new_cli.as_raw_fd(),
+                                    pos.x,
+                                    pos.y,
+                                    pos.visible,
                                 );
                             }
                             client = Some(new_cli);
@@ -438,14 +484,18 @@ fn run_display_server_loop(
                                 stride,
                             } => {
                                 scanout_size = (width, height);
-                                if let Some(cli) = &client {
-                                    let _ = send_scanout_memfd(
+                                needs_scanout_resync = false;
+                                if let Some(cli) = &client
+                                    && send_scanout_memfd(
                                         cli.as_raw_fd(),
                                         fd.as_raw_fd(),
                                         width,
                                         height,
                                         stride,
-                                    );
+                                    )
+                                    .is_err()
+                                {
+                                    needs_scanout_resync = true;
                                 }
                                 cached_scanout = Some(CachedScanout {
                                     fd,
@@ -456,13 +506,28 @@ fn run_display_server_loop(
                             }
                             GpuDisplayEvent::Damage(rect) => {
                                 if let Some(cli) = &client {
-                                    let mut p = [0u8; 17];
-                                    p[0] = TAG_DAMAGE;
-                                    p[1..5].copy_from_slice(&rect.x.to_le_bytes());
-                                    p[5..9].copy_from_slice(&rect.y.to_le_bytes());
-                                    p[9..13].copy_from_slice(&rect.width.to_le_bytes());
-                                    p[13..17].copy_from_slice(&rect.height.to_le_bytes());
-                                    let _ = send_packet(cli.as_raw_fd(), &p, None);
+                                    if needs_scanout_resync
+                                        && let Some(sc) = &cached_scanout
+                                        && send_scanout_memfd(
+                                            cli.as_raw_fd(),
+                                            sc.fd.as_raw_fd(),
+                                            sc.width,
+                                            sc.height,
+                                            sc.stride,
+                                        )
+                                        .is_ok()
+                                    {
+                                        needs_scanout_resync = false;
+                                    }
+                                    if !needs_scanout_resync {
+                                        let mut p = [0u8; 17];
+                                        p[0] = TAG_DAMAGE;
+                                        p[1..5].copy_from_slice(&rect.x.to_le_bytes());
+                                        p[5..9].copy_from_slice(&rect.y.to_le_bytes());
+                                        p[9..13].copy_from_slice(&rect.width.to_le_bytes());
+                                        p[13..17].copy_from_slice(&rect.height.to_le_bytes());
+                                        let _ = send_packet(cli.as_raw_fd(), &p, None);
+                                    }
                                 }
                             }
                             GpuDisplayEvent::CursorDefine {
@@ -472,28 +537,29 @@ fn run_display_server_loop(
                                 hot_y,
                                 rgba,
                             } => {
-                                if let Some(cli) = &client
-                                    && 17 + rgba.len() <= MAX_PACKET_BYTES
-                                {
-                                    let mut p = Vec::with_capacity(17 + rgba.len());
-                                    p.push(TAG_CURSOR_DEFINE);
-                                    p.extend_from_slice(&width.to_le_bytes());
-                                    p.extend_from_slice(&height.to_le_bytes());
-                                    p.extend_from_slice(&hot_x.to_le_bytes());
-                                    p.extend_from_slice(&hot_y.to_le_bytes());
-                                    p.extend_from_slice(&rgba);
-                                    let _ = send_packet(cli.as_raw_fd(), &p, None);
+                                if let Some(cli) = &client {
+                                    let _ = send_cursor_define(
+                                        cli.as_raw_fd(),
+                                        width,
+                                        height,
+                                        hot_x,
+                                        hot_y,
+                                        &rgba,
+                                    );
                                 }
+                                cached_cursor = Some(CachedCursor {
+                                    width,
+                                    height,
+                                    hot_x,
+                                    hot_y,
+                                    rgba,
+                                });
                             }
                             GpuDisplayEvent::CursorMove { x, y, visible } => {
                                 if let Some(cli) = &client {
-                                    let mut p = [0u8; 10];
-                                    p[0] = TAG_CURSOR_MOVE;
-                                    p[1..5].copy_from_slice(&x.to_le_bytes());
-                                    p[5..9].copy_from_slice(&y.to_le_bytes());
-                                    p[9] = u8::from(visible);
-                                    let _ = send_packet(cli.as_raw_fd(), &p, None);
+                                    let _ = send_cursor_move(cli.as_raw_fd(), x, y, visible);
                                 }
+                                cached_cursor_pos = Some(CachedCursorPos { x, y, visible });
                             }
                             GpuDisplayEvent::Disabled => {
                                 if let Some(cli) = &client {
@@ -581,6 +647,36 @@ fn send_scanout_memfd(
     p[5..9].copy_from_slice(&height.to_le_bytes());
     p[9..13].copy_from_slice(&stride.to_le_bytes());
     send_packet(cli_fd, &p, Some(memfd))
+}
+
+fn send_cursor_define(
+    cli_fd: RawFd,
+    width: u32,
+    height: u32,
+    hot_x: i32,
+    hot_y: i32,
+    rgba: &[u8],
+) -> io::Result<()> {
+    if 17 + rgba.len() > MAX_PACKET_BYTES {
+        return Ok(());
+    }
+    let mut p = Vec::with_capacity(17 + rgba.len());
+    p.push(TAG_CURSOR_DEFINE);
+    p.extend_from_slice(&width.to_le_bytes());
+    p.extend_from_slice(&height.to_le_bytes());
+    p.extend_from_slice(&hot_x.to_le_bytes());
+    p.extend_from_slice(&hot_y.to_le_bytes());
+    p.extend_from_slice(rgba);
+    send_packet(cli_fd, &p, None)
+}
+
+fn send_cursor_move(cli_fd: RawFd, x: i32, y: i32, visible: bool) -> io::Result<()> {
+    let mut p = [0u8; 10];
+    p[0] = TAG_CURSOR_MOVE;
+    p[1..5].copy_from_slice(&x.to_le_bytes());
+    p[5..9].copy_from_slice(&y.to_le_bytes());
+    p[9] = u8::from(visible);
+    send_packet(cli_fd, &p, None)
 }
 
 fn bind_seqpacket_listener(path: &Path) -> io::Result<OwnedFd> {
@@ -690,27 +786,47 @@ fn recv_packet(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut received_fd = None;
-    // SAFETY: Iterating kernel-populated ancillary control messages inside `cmsg_space`.
+    let mut received_fds = Vec::new();
+    // SAFETY: Iterating kernel-populated ancillary control messages inside `cmsg_space`
+    // and adopting every received `SCM_RIGHTS` descriptor so none can leak.
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let mut raw_fd: RawFd = -1;
-                std::ptr::copy_nonoverlapping(
-                    libc::CMSG_DATA(cmsg),
-                    (&mut raw_fd as *mut RawFd).cast::<u8>(),
-                    std::mem::size_of::<RawFd>(),
-                );
-                if raw_fd >= 0 {
-                    received_fd = Some(OwnedFd::from_raw_fd(raw_fd));
-                    break;
+                let data_len = (*cmsg).cmsg_len.saturating_sub(libc::CMSG_LEN(0) as usize);
+                let count = data_len / std::mem::size_of::<RawFd>();
+                let base = libc::CMSG_DATA(cmsg);
+                for i in 0..count {
+                    let mut raw_fd: RawFd = -1;
+                    std::ptr::copy_nonoverlapping(
+                        base.add(i * std::mem::size_of::<RawFd>()),
+                        (&mut raw_fd as *mut RawFd).cast::<u8>(),
+                        std::mem::size_of::<RawFd>(),
+                    );
+                    if raw_fd >= 0 {
+                        received_fds.push(OwnedFd::from_raw_fd(raw_fd));
+                    }
                 }
             }
             cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
         }
     }
-    Ok((rc as usize, received_fd))
+    if (hdr.msg_flags & libc::MSG_CTRUNC) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SCM_RIGHTS control message truncated",
+        ));
+    }
+    if received_fds.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "expected at most 1 SCM_RIGHTS fd, got {}",
+                received_fds.len()
+            ),
+        ));
+    }
+    Ok((rc as usize, received_fds.pop()))
 }
 
 fn epoll_add(ep: RawFd, fd: RawFd, token: u64) -> io::Result<()> {

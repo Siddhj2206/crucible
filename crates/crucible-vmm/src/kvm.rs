@@ -97,6 +97,7 @@ struct MsiRoute {
 
 struct IrqRoutingState {
     next_msi_gsi: u32,
+    free_msi_gsis: Vec<u32>,
     msi_routes: BTreeMap<u32, MsiRoute>,
 }
 
@@ -113,6 +114,7 @@ impl IrqRouter {
             vm,
             state: Mutex::new(IrqRoutingState {
                 next_msi_gsi: FIRST_MSI_GSI,
+                free_msi_gsis: Vec::new(),
                 msi_routes: BTreeMap::new(),
             }),
         }
@@ -146,25 +148,66 @@ impl IrqRouter {
     }
 
     /// Allocates a dynamic MSI GSI, binds a new `EventFd` via `KVM_IRQFD`, and commits
-    /// the updated routing table to KVM.
+    /// the updated routing table to KVM (rolling back on error).
     pub fn allocate_msi_irqfd(&self, addr: u64, data: u32) -> Result<(u32, EventFd)> {
         let evt = EventFd::new(libc::EFD_NONBLOCK)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let gsi = state.next_msi_gsi;
-        state.next_msi_gsi += 1;
+        let (gsi, from_freelist) = match state.free_msi_gsis.pop() {
+            Some(reused) => (reused, true),
+            None => {
+                let g = state.next_msi_gsi;
+                state.next_msi_gsi = g.saturating_add(1);
+                (g, false)
+            }
+        };
         state.msi_routes.insert(gsi, MsiRoute { addr, data });
-        Self::commit_routing(&self.vm, &state.msi_routes)?;
-        self.vm
-            .register_irqfd(&evt, gsi)
-            .map_err(|e| map_kvm_err("KVM_IRQFD", e))?;
+        if let Err(err) = Self::commit_routing(&self.vm, &state.msi_routes) {
+            state.msi_routes.remove(&gsi);
+            if from_freelist {
+                state.free_msi_gsis.push(gsi);
+            } else {
+                state.next_msi_gsi = state.next_msi_gsi.saturating_sub(1);
+            }
+            return Err(err);
+        }
+        if let Err(err) = self.vm.register_irqfd(&evt, gsi) {
+            state.msi_routes.remove(&gsi);
+            let _ = Self::commit_routing(&self.vm, &state.msi_routes);
+            if from_freelist {
+                state.free_msi_gsis.push(gsi);
+            } else {
+                state.next_msi_gsi = state.next_msi_gsi.saturating_sub(1);
+            }
+            return Err(map_kvm_err("KVM_IRQFD", err));
+        }
         Ok((gsi, evt))
+    }
+
+    /// Releases a previously allocated MSI GSI and removes its KVM routing entry.
+    pub fn release_msi_gsi(&self, gsi: u32, irqfd: Option<&EventFd>) {
+        if let Some(fd) = irqfd {
+            let _ = self.vm.unregister_irqfd(fd, gsi);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.msi_routes.remove(&gsi).is_some() {
+            let _ = Self::commit_routing(&self.vm, &state.msi_routes);
+            state.free_msi_gsis.push(gsi);
+        }
     }
 
     /// Updates the MSI `(addr, data)` target for an already-allocated MSI GSI.
     pub fn update_msi_route(&self, gsi: u32, addr: u64, data: u32) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.msi_routes.insert(gsi, MsiRoute { addr, data });
-        Self::commit_routing(&self.vm, &state.msi_routes)
+        let prev = state.msi_routes.insert(gsi, MsiRoute { addr, data });
+        if let Err(err) = Self::commit_routing(&self.vm, &state.msi_routes) {
+            if let Some(old) = prev {
+                state.msi_routes.insert(gsi, old);
+            } else {
+                state.msi_routes.remove(&gsi);
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Registers a `KVM_IOEVENTFD` on an MMIO address so guest writes wake `evt` directly

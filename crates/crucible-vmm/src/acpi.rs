@@ -1,5 +1,5 @@
 use crate::memory::{HIGH_RAM_START, PCI_MMIO_HOLE_START};
-use crate::pci::{ACPI_PM_TIMER_PORT, ACPI_PM1A_CNT_PORT, PCIE_ECAM_BASE};
+use crate::pci::{ACPI_PM_IO_BASE, ACPI_PM_TIMER_PORT, ACPI_PM1A_CNT_PORT, PCIE_ECAM_BASE};
 
 /// Standard x86 PCI Reset Control Register (`0xCF9`).
 pub const PCI_RESET_PORT: u16 = 0x0cf9;
@@ -88,6 +88,15 @@ fn aml_eisaid(id: &str) -> [u8; 5] {
         | (((d2 << 4) | d3) << 24);
     let bytes = encoded.to_le_bytes();
     [0x0c, bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+fn aml_package(num_elements: u8, elements: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(1 + elements.len());
+    body.push(num_elements);
+    body.extend_from_slice(elements);
+    let mut out = vec![0x12]; // PackageOp
+    out.extend_from_slice(&aml_pkg(&body));
+    out
 }
 
 fn aml_name_obj(name: &[u8; 4], value: &[u8]) -> Vec<u8> {
@@ -217,6 +226,23 @@ pub fn build_dsdt(ram_bytes: u64) -> Vec<u8> {
     crs.extend_from_slice(&[0x79, 0x00]); // EndTag (checksum 0)
     pci0_body.extend_from_slice(&aml_name_obj(b"_CRS", &aml_buffer(&crs)));
 
+    // _PRT (PCI Routing Table): route slots 1..30 INTA# (pin 0) -> GSIs 10..15
+    // matching `PciBus::alloc_slot_bar_irq`.
+    let mut prt_entries = Vec::new();
+    for slot in 1u32..31 {
+        let gsi = 10 + ((slot - 1) % 6);
+        let addr = (slot << 16) | 0xffff;
+        let mut entry = Vec::new();
+        entry.push(0x0c); // DWordPrefix
+        entry.extend_from_slice(&addr.to_le_bytes());
+        entry.push(0x00); // Pin 0 = INTA#
+        entry.push(0x00); // Source = 0 (direct GSI)
+        entry.push(0x0a); // BytePrefix
+        entry.push(gsi as u8);
+        prt_entries.extend_from_slice(&aml_package(4, &entry));
+    }
+    pci0_body.extend_from_slice(&aml_name_obj(b"_PRT", &aml_package(30, &prt_entries)));
+
     sb_body.extend_from_slice(&aml_device(b"PCI0", &pci0_body));
     aml.extend_from_slice(&aml_scope(b"_SB_", &sb_body));
 
@@ -234,6 +260,8 @@ pub fn build_fadt(dsdt_offset: u32) -> Vec<u8> {
     table[40..44].copy_from_slice(&dsdt_offset.to_le_bytes());
     // SCI_INT = 9 (offset 46)
     table[46..48].copy_from_slice(&9u16.to_le_bytes());
+    // PM1a_EVT_BLK (offset 56) = ACPI_PM_IO_BASE (0x0600, 4 bytes)
+    table[56..60].copy_from_slice(&u32::from(ACPI_PM_IO_BASE).to_le_bytes());
     // PM1a_CNT_BLK (offset 64)
     table[64..68].copy_from_slice(&u32::from(ACPI_PM1A_CNT_PORT).to_le_bytes());
     // PM_TMR_BLK (offset 76)
@@ -251,6 +279,8 @@ pub fn build_fadt(dsdt_offset: u32) -> Vec<u8> {
     table[128] = PCI_RESET_VALUE;
     // X_DSDT (offset 140)
     table[140..148].copy_from_slice(&u64::from(dsdt_offset).to_le_bytes());
+    // X_PM1a_EVT_BLK GAS (offset 148, 12 bytes): SystemIO (1), 32-bit, dword access (3)
+    write_io_gas(&mut table[148..160], 32, 3, u64::from(ACPI_PM_IO_BASE));
     // X_PM1a_CNT_BLK GAS (offset 172, 12 bytes): SystemIO (1), 16-bit, offset 0, word access (2)
     write_io_gas(&mut table[172..184], 16, 2, u64::from(ACPI_PM1A_CNT_PORT));
     // X_PM_TMR_BLK GAS (offset 208, 12 bytes): SystemIO (1), 32-bit, offset 0, dword access (3)

@@ -6,12 +6,13 @@
 
 #![allow(
     unsafe_code,
-    reason = "Audited memfd_create + mmap/munmap for zero-copy 2D scanout buffer"
+    reason = "Audited memfd_create + ftruncate + fcntl(F_ADD_SEALS) for zero-copy 2D scanout buffer"
 )]
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::ptr::NonNull;
+use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex};
 
 use vmm_sys_util::eventfd::EventFd;
@@ -60,6 +61,7 @@ const FORMAT_R8G8B8A8_UNORM: u32 = 67;
 const FORMAT_R8G8B8X8_UNORM: u32 = 134;
 
 const CTRL_HDR_SIZE: usize = 24;
+const MAX_TOTAL_GPU_RESOURCE_BYTES: usize = 512 * 1024 * 1024; // 512 MiB cumulative guest 2D budget
 
 /// Events emitted by [`VirtioGpu`] to Crucible's native `display.sock` server.
 #[derive(Debug)]
@@ -91,16 +93,16 @@ pub enum GpuDisplayEvent {
 pub type GpuEventSink = Arc<dyn Fn(GpuDisplayEvent) + Send + Sync>;
 
 /// Shared `memfd` backing store for zero-copy 2D scanout delivery over `SCM_RIGHTS`.
+///
+/// Sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` and updated via `pwrite`
+/// (`FileExt::write_all_at`) so neither producer nor consumer can trigger `SIGBUS` or
+/// Rust shared-slice aliasing UB.
 struct ScanoutMemfd {
-    fd: OwnedFd,
-    ptr: NonNull<u8>,
+    file: File,
     len: usize,
     width: u32,
     height: u32,
 }
-
-// SAFETY: `ScanoutMemfd` is owned exclusively by `VirtioGpu` (behind the PCI device mutex).
-unsafe impl Send for ScanoutMemfd {}
 
 impl ScanoutMemfd {
     fn new(width: u32, height: u32) -> Option<Self> {
@@ -110,8 +112,13 @@ impl ScanoutMemfd {
         if len == 0 {
             return None;
         }
-        // SAFETY: `memfd_create` with a static C string and `MFD_CLOEXEC`.
-        let raw_fd = unsafe { libc::memfd_create(c"crucible-scanout".as_ptr(), libc::MFD_CLOEXEC) };
+        // SAFETY: `memfd_create` with a static C string and `MFD_CLOEXEC | MFD_ALLOW_SEALING`.
+        let raw_fd = unsafe {
+            libc::memfd_create(
+                c"crucible-scanout".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
         if raw_fd < 0 {
             return None;
         }
@@ -121,46 +128,30 @@ impl ScanoutMemfd {
         if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
             return None;
         }
-        // SAFETY: `mmap` maps `len` bytes of `fd` as `PROT_READ | PROT_WRITE, MAP_SHARED`.
-        let mapped = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        // SAFETY: `fd` is a valid memfd created with `MFD_ALLOW_SEALING`.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
             return None;
         }
-        let ptr = NonNull::new(mapped.cast::<u8>())?;
         Some(Self {
-            fd,
-            ptr,
+            file: File::from(fd),
             len,
             width,
             height,
         })
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self.ptr` points to a valid `MAP_SHARED` mapping of `self.len` bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    fn write_at(&self, offset: usize, data: &[u8]) {
+        if offset
+            .checked_add(data.len())
+            .is_some_and(|e| e <= self.len)
+        {
+            let _ = self.file.write_all_at(data, offset as u64);
+        }
     }
 
     fn duplicate_fd(&self) -> Option<OwnedFd> {
-        self.fd.try_clone().ok()
-    }
-}
-
-impl Drop for ScanoutMemfd {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.len` come from `mmap` in `ScanoutMemfd::new`.
-        unsafe {
-            let _ = libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
-        }
+        self.file.try_clone().ok().map(OwnedFd::from)
     }
 }
 
@@ -205,6 +196,7 @@ pub struct VirtioGpu {
     height: u32,
     events_read: u32,
     resources: HashMap<u32, GpuResource2D>,
+    total_resource_bytes: usize,
     scanout_resource_id: u32,
     scanout_memfd: Option<ScanoutMemfd>,
     cursor_visible: bool,
@@ -239,6 +231,7 @@ impl VirtioGpu {
             height,
             events_read: 0,
             resources: HashMap::new(),
+            total_resource_bytes: 0,
             scanout_resource_id: 0,
             scanout_memfd: None,
             cursor_visible: false,
@@ -272,10 +265,9 @@ impl VirtioGpu {
             .as_ref()
             .is_none_or(|m| m.width != res_width || m.height != res_height);
         if needs_new {
-            if let Some(mut memfd) = ScanoutMemfd::new(res_width, res_height) {
-                let dst = memfd.as_mut_slice();
-                let copy_len = dst.len().min(pixels.len());
-                dst[..copy_len].copy_from_slice(&pixels[..copy_len]);
+            if let Some(memfd) = ScanoutMemfd::new(res_width, res_height) {
+                let copy_len = memfd.len.min(pixels.len());
+                memfd.write_at(0, &pixels[..copy_len]);
                 let dup = memfd.duplicate_fd();
                 self.scanout_memfd = Some(memfd);
                 if let Some(fd) = dup {
@@ -290,16 +282,15 @@ impl VirtioGpu {
             return;
         }
 
-        if let Some(memfd) = &mut self.scanout_memfd {
+        if let Some(memfd) = &self.scanout_memfd {
             let stride = (res_width as usize) * 4;
-            let dst = memfd.as_mut_slice();
             let copy_h = rect.height.min(res_height.saturating_sub(rect.y)) as usize;
             let copy_w = rect.width.min(res_width.saturating_sub(rect.x)) as usize;
             let row_bytes = copy_w * 4;
             for row in 0..copy_h {
                 let off = ((rect.y as usize) + row) * stride + (rect.x as usize) * 4;
-                if off + row_bytes <= dst.len() && off + row_bytes <= pixels.len() {
-                    dst[off..off + row_bytes].copy_from_slice(&pixels[off..off + row_bytes]);
+                if off + row_bytes <= memfd.len && off + row_bytes <= pixels.len() {
+                    memfd.write_at(off, &pixels[off..off + row_bytes]);
                 }
             }
             self.emit(GpuDisplayEvent::Damage(rect));
@@ -348,25 +339,47 @@ impl VirtioGpu {
                 if res_id == 0 || width == 0 || height == 0 || width > 8192 || height > 8192 {
                     make_hdr(RESP_ERR_INVALID_PARAMETER, 0)
                 } else {
-                    let byte_len = (width as usize)
-                        .saturating_mul(height as usize)
-                        .saturating_mul(4);
-                    self.resources.insert(
-                        res_id,
-                        GpuResource2D {
-                            width,
-                            height,
-                            format,
-                            pixels: vec![0u8; byte_len],
-                            backing: Vec::new(),
-                        },
-                    );
-                    make_hdr(RESP_OK_NODATA, 0)
+                    let Some(byte_len) = (width as usize)
+                        .checked_mul(height as usize)
+                        .and_then(|n| n.checked_mul(4))
+                    else {
+                        return make_hdr(RESP_ERR_INVALID_PARAMETER, 0);
+                    };
+                    let prev_len = self.resources.get(&res_id).map_or(0, |r| r.pixels.len());
+                    let next_total = self
+                        .total_resource_bytes
+                        .saturating_sub(prev_len)
+                        .saturating_add(byte_len);
+                    if next_total > MAX_TOTAL_GPU_RESOURCE_BYTES {
+                        make_hdr(RESP_ERR_UNSPEC, 0)
+                    } else {
+                        let mut pixels = Vec::new();
+                        if pixels.try_reserve_exact(byte_len).is_err() {
+                            make_hdr(RESP_ERR_UNSPEC, 0)
+                        } else {
+                            pixels.resize(byte_len, 0);
+                            self.total_resource_bytes = next_total;
+                            self.resources.insert(
+                                res_id,
+                                GpuResource2D {
+                                    width,
+                                    height,
+                                    format,
+                                    pixels,
+                                    backing: Vec::new(),
+                                },
+                            );
+                            make_hdr(RESP_OK_NODATA, 0)
+                        }
+                    }
                 }
             }
             CMD_RESOURCE_UNREF if req.len() >= CTRL_HDR_SIZE + 4 => {
                 let res_id = read_u32_le(req, CTRL_HDR_SIZE);
-                self.resources.remove(&res_id);
+                if let Some(old) = self.resources.remove(&res_id) {
+                    self.total_resource_bytes =
+                        self.total_resource_bytes.saturating_sub(old.pixels.len());
+                }
                 if self.scanout_resource_id == res_id {
                     self.scanout_resource_id = 0;
                     self.emit(GpuDisplayEvent::Disabled);
@@ -543,6 +556,7 @@ impl VirtioDevice for VirtioGpu {
 
     fn reset(&mut self) {
         self.resources.clear();
+        self.total_resource_bytes = 0;
         self.scanout_resource_id = 0;
         self.scanout_memfd = None;
         self.events_read = 0;

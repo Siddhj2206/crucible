@@ -245,6 +245,7 @@ impl VirtioScsiCdrom {
     }
 
     fn read_blocks(&self, lba: u64, blocks: u64) -> (u8, Vec<u8>, Option<[u8; 18]>) {
+        const MAX_SCSI_READ_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB bounded host transfer cap
         if self.ejected {
             return (
                 SAM_STAT_CHECK_CONDITION,
@@ -252,7 +253,35 @@ impl VirtioScsiCdrom {
                 Some(make_sense(0x02, 0x3a, 0x00)),
             );
         }
-        let byte_len = blocks.saturating_mul(u64::from(CDROM_SECTOR_SIZE)) as usize;
+        let Some(end_lba) = lba.checked_add(blocks) else {
+            return (
+                SAM_STAT_CHECK_CONDITION,
+                Vec::new(),
+                Some(make_sense(0x05, 0x21, 0x00)), // ILLEGAL REQUEST / LBA OUT OF RANGE
+            );
+        };
+        if end_lba > self.sectors {
+            return (
+                SAM_STAT_CHECK_CONDITION,
+                Vec::new(),
+                Some(make_sense(0x05, 0x21, 0x00)), // ILLEGAL REQUEST / LBA OUT OF RANGE
+            );
+        }
+        let Some(byte_len_u64) = blocks.checked_mul(u64::from(CDROM_SECTOR_SIZE)) else {
+            return (
+                SAM_STAT_CHECK_CONDITION,
+                Vec::new(),
+                Some(make_sense(0x05, 0x24, 0x00)), // ILLEGAL REQUEST / INVALID FIELD IN CDB
+            );
+        };
+        if byte_len_u64 > MAX_SCSI_READ_BYTES {
+            return (
+                SAM_STAT_CHECK_CONDITION,
+                Vec::new(),
+                Some(make_sense(0x05, 0x24, 0x00)),
+            );
+        }
+        let byte_len = byte_len_u64 as usize;
         let offset = lba.saturating_mul(u64::from(CDROM_SECTOR_SIZE));
         let mut buf = vec![0u8; byte_len];
         if byte_len > 0 && self.file.read_exact_at(&mut buf, offset).is_err() {

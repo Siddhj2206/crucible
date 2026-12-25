@@ -1,0 +1,16 @@
+[package]
+name = "crucible-vmm"
+version = "0.1.0"
+description = "Modern, Rust-native KVM Virtual Machine Monitor and native Computer-Use engine for Crucible."
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+thiserror.workspace = true

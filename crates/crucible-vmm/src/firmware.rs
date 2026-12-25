@@ -1,0 +1,312 @@
+use std::time::Instant;
+
+use crate::error::Result;
+use crate::memory::GuestMemory;
+use crate::pci::{ACPI_PM_TIMER_PORT, ACPI_PM1A_CNT_PORT};
+
+/// Standard x86 CMOS/RTC I/O ports.
+pub const CMOS_INDEX_PORT: u16 = 0x70;
+pub const CMOS_DATA_PORT: u16 = 0x71;
+
+/// QEMU/OVMF `fw_cfg` I/O ports.
+pub const FW_CFG_SELECTOR_PORT: u16 = 0x510;
+pub const FW_CFG_DATA_PORT: u16 = 0x511;
+pub const FW_CFG_DMA_HI_PORT: u16 = 0x514;
+pub const FW_CFG_DMA_LO_PORT: u16 = 0x518;
+
+/// OVMF debug console port (`0x402` returns `0xE9` on read, logs ASCII on write).
+pub const OVMF_DEBUG_PORT: u16 = 0x402;
+
+const FW_CFG_SIGNATURE: u16 = 0x0000;
+const FW_CFG_ID: u16 = 0x0001;
+const FW_CFG_NB_CPUS: u16 = 0x0005;
+const FW_CFG_MAX_CPUS: u16 = 0x000f;
+const FW_CFG_FILE_DIR: u16 = 0x0019;
+const FW_CFG_FILE_FIRST: u16 = 0x0020;
+
+const FW_CFG_DMA_CTL_ERROR: u32 = 0x01;
+const FW_CFG_DMA_CTL_READ: u32 = 0x02;
+const FW_CFG_DMA_CTL_SKIP: u32 = 0x04;
+const FW_CFG_DMA_CTL_SELECT: u32 = 0x08;
+const FW_CFG_DMA_CTL_WRITE: u32 = 0x10;
+
+/// Minimal CMOS / RTC device reporting guest RAM sizing to OVMF.
+pub struct CmosRtc {
+    index: u8,
+    regs: [u8; 128],
+}
+
+impl CmosRtc {
+    pub fn new(ram_bytes: u64) -> Self {
+        let mut regs = [0u8; 128];
+        // Status registers A/B/C/D (RTC valid + 24h binary mode)
+        regs[0x0a] = 0x26;
+        regs[0x0b] = 0x06;
+        regs[0x0d] = 0x80; // VRT (RAM and time valid)
+
+        // Base memory: 640 KiB (0x0280)
+        regs[0x15] = 0x80;
+        regs[0x16] = 0x02;
+
+        // Extended memory above 1 MiB (in KiB, capped at 65535)
+        let ext_kib = ram_bytes.saturating_sub(1024 * 1024).min(65535 * 1024) / 1024;
+        regs[0x17] = (ext_kib & 0xff) as u8;
+        regs[0x18] = ((ext_kib >> 8) & 0xff) as u8;
+        regs[0x30] = regs[0x17];
+        regs[0x31] = regs[0x18];
+
+        // Memory above 16 MiB below 4 GiB in 64 KiB blocks (OVMF reads 0x34/0x35!)
+        let low_ram = ram_bytes.min(0xc000_0000);
+        let above_16m_64k = low_ram.saturating_sub(16 * 1024 * 1024) / (64 * 1024);
+        regs[0x34] = (above_16m_64k & 0xff) as u8;
+        regs[0x35] = ((above_16m_64k >> 8) & 0xff) as u8;
+
+        // Memory above 4 GiB in 64 KiB blocks (0x5b/0x5c/0x5d)
+        let high_ram_64k = ram_bytes.saturating_sub(0x1_0000_0000) / (64 * 1024);
+        regs[0x5b] = (high_ram_64k & 0xff) as u8;
+        regs[0x5c] = ((high_ram_64k >> 8) & 0xff) as u8;
+        regs[0x5d] = ((high_ram_64k >> 16) & 0xff) as u8;
+
+        // Boot CPU count at 0x5f (0-based, i.e. n - 1)
+        regs[0x5f] = 0;
+
+        Self { index: 0, regs }
+    }
+
+    pub fn write(&mut self, port: u16, val: u8) {
+        if port == CMOS_INDEX_PORT {
+            self.index = val & 0x7f;
+        } else if port == CMOS_DATA_PORT && (self.index as usize) < self.regs.len() {
+            self.regs[self.index as usize] = val;
+        }
+    }
+
+    pub fn read(&self, port: u16) -> u8 {
+        if port == CMOS_DATA_PORT {
+            self.regs.get(self.index as usize).copied().unwrap_or(0)
+        } else {
+            0xff
+        }
+    }
+}
+
+/// ACPI PM Timer (3.579545 MHz) and PM1a_CNT S5 shutdown register.
+pub struct AcpiPm {
+    epoch: Instant,
+    pm1a_cnt: u16,
+}
+
+impl Default for AcpiPm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AcpiPm {
+    pub fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            pm1a_cnt: 0,
+        }
+    }
+
+    pub fn read(&self, port: u16, data: &mut [u8]) -> bool {
+        if port == ACPI_PM_TIMER_PORT {
+            // 3,579,545 Hz monotonic counter
+            let nanos = self.epoch.elapsed().as_nanos();
+            let ticks = ((nanos * 3_579_545) / 1_000_000_000) as u32;
+            let bytes = ticks.to_le_bytes();
+            let n = data.len().min(4);
+            data[..n].copy_from_slice(&bytes[..n]);
+            return true;
+        }
+        if port == ACPI_PM1A_CNT_PORT {
+            let bytes = self.pm1a_cnt.to_le_bytes();
+            let n = data.len().min(2);
+            data[..n].copy_from_slice(&bytes[..n]);
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if the guest requested ACPI S5 poweroff (`SLP_EN` bit 13 set).
+    pub fn write(&mut self, port: u16, data: &[u8]) -> (bool, bool) {
+        if port == ACPI_PM1A_CNT_PORT {
+            let mut bytes = self.pm1a_cnt.to_le_bytes();
+            let n = data.len().min(2);
+            bytes[..n].copy_from_slice(&data[..n]);
+            self.pm1a_cnt = u16::from_le_bytes(bytes);
+            let shutdown = (self.pm1a_cnt & (1 << 13)) != 0;
+            return (true, shutdown);
+        }
+        (false, false)
+    }
+}
+
+struct FwCfgFile {
+    name: String,
+    selector: u16,
+    data: Vec<u8>,
+}
+
+/// Minimal `fw_cfg` device (classic PIO + DMA) so OVMF discovers RAM (`etc/e820`) and CPUs.
+pub struct FwCfg {
+    selector: u16,
+    offset: usize,
+    dma_addr_hi: u32,
+    num_cpus: u16,
+    files: Vec<FwCfgFile>,
+}
+
+impl FwCfg {
+    pub fn new(num_cpus: u16, ram_bytes: u64) -> Self {
+        let mut cfg = Self {
+            selector: 0,
+            offset: 0,
+            dma_addr_hi: 0,
+            num_cpus,
+            files: Vec::new(),
+        };
+
+        // Populate `etc/e820` with the guest RAM map (20-byte packed entries: addr, len, type).
+        let mut e820 = Vec::new();
+        let low_ram = ram_bytes.min(0xc000_0000);
+        e820.extend_from_slice(&0u64.to_le_bytes());
+        e820.extend_from_slice(&low_ram.to_le_bytes());
+        e820.extend_from_slice(&1u32.to_le_bytes()); // E820_RAM
+        if ram_bytes > 0xc000_0000 {
+            let high_ram = ram_bytes - 0xc000_0000;
+            e820.extend_from_slice(&0x1_0000_0000u64.to_le_bytes());
+            e820.extend_from_slice(&high_ram.to_le_bytes());
+            e820.extend_from_slice(&1u32.to_le_bytes());
+        }
+        cfg.add_file("etc/e820", e820);
+        cfg
+    }
+
+    pub fn add_file(&mut self, name: impl Into<String>, data: Vec<u8>) {
+        let selector = FW_CFG_FILE_FIRST + (self.files.len() as u16);
+        self.files.push(FwCfgFile {
+            name: name.into(),
+            selector,
+            data,
+        });
+    }
+
+    fn current_item_bytes(&self) -> Vec<u8> {
+        match self.selector {
+            FW_CFG_SIGNATURE => b"QEMU".to_vec(),
+            FW_CFG_ID => 0x0000_0003u32.to_le_bytes().to_vec(), // Classic + DMA
+            FW_CFG_NB_CPUS | FW_CFG_MAX_CPUS => self.num_cpus.to_le_bytes().to_vec(),
+            FW_CFG_FILE_DIR => {
+                let mut dir = Vec::new();
+                dir.extend_from_slice(&(self.files.len() as u32).to_be_bytes());
+                for f in &self.files {
+                    dir.extend_from_slice(&(f.data.len() as u32).to_be_bytes());
+                    dir.extend_from_slice(&f.selector.to_be_bytes());
+                    dir.extend_from_slice(&0u16.to_be_bytes()); // reserved
+                    let mut name_buf = [0u8; 56];
+                    let raw = f.name.as_bytes();
+                    let n = raw.len().min(55);
+                    name_buf[..n].copy_from_slice(&raw[..n]);
+                    dir.extend_from_slice(&name_buf);
+                }
+                dir
+            }
+            sel => self
+                .files
+                .iter()
+                .find(|f| f.selector == sel)
+                .map(|f| f.data.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn io_read(&mut self, port: u16, data: &mut [u8]) -> bool {
+        if port == FW_CFG_DATA_PORT {
+            let item = self.current_item_bytes();
+            for byte in data.iter_mut() {
+                *byte = item.get(self.offset).copied().unwrap_or(0);
+                self.offset = self.offset.saturating_add(1);
+            }
+            return true;
+        }
+        if port == FW_CFG_DMA_HI_PORT {
+            // DMA signature "QEMU" (big-endian)
+            let sig = b"QEMU";
+            let n = data.len().min(4);
+            data[..n].copy_from_slice(&sig[..n]);
+            return true;
+        }
+        if port == FW_CFG_DMA_LO_PORT {
+            // DMA signature " CFG" (big-endian)
+            let sig = b" CFG";
+            let n = data.len().min(4);
+            data[..n].copy_from_slice(&sig[..n]);
+            return true;
+        }
+        false
+    }
+
+    pub fn io_write(&mut self, port: u16, data: &[u8], mem: &GuestMemory) -> Result<bool> {
+        if port == FW_CFG_SELECTOR_PORT {
+            if data.len() >= 2 {
+                self.selector = u16::from_le_bytes([data[0], data[1]]);
+                self.offset = 0;
+            }
+            return Ok(true);
+        }
+        if port == FW_CFG_DMA_HI_PORT {
+            if data.len() >= 4 {
+                self.dma_addr_hi = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            }
+            return Ok(true);
+        }
+        if port == FW_CFG_DMA_LO_PORT {
+            if data.len() >= 4 {
+                let lo = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let desc_gpa = (u64::from(self.dma_addr_hi) << 32) | u64::from(lo);
+                self.dma_addr_hi = 0;
+                self.execute_dma(desc_gpa, mem)?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn execute_dma(&mut self, desc_gpa: u64, mem: &GuestMemory) -> Result<()> {
+        let mut raw = [0u8; 16];
+        mem.read_slice(desc_gpa, &mut raw)?;
+        let control = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let length = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+        let address = u64::from_be_bytes([
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]);
+
+        if (control & FW_CFG_DMA_CTL_SELECT) != 0 {
+            self.selector = (control >> 16) as u16;
+            self.offset = 0;
+        }
+
+        let mut status = 0u32;
+        if (control & FW_CFG_DMA_CTL_READ) != 0 {
+            let item = self.current_item_bytes();
+            let mut out = vec![0u8; length];
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst = item.get(self.offset + i).copied().unwrap_or(0);
+            }
+            self.offset = self.offset.saturating_add(length);
+            if mem.write_slice(address, &out).is_err() {
+                status |= FW_CFG_DMA_CTL_ERROR;
+            }
+        } else if (control & FW_CFG_DMA_CTL_SKIP) != 0 {
+            self.offset = self.offset.saturating_add(length);
+        } else if (control & FW_CFG_DMA_CTL_WRITE) != 0 {
+            // Read-only fw_cfg entries reject writes cleanly.
+            status |= FW_CFG_DMA_CTL_ERROR;
+        }
+
+        mem.write_slice(desc_gpa, &status.to_be_bytes())?;
+        Ok(())
+    }
+}

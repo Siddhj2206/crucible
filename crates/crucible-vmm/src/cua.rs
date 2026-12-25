@@ -1,0 +1,475 @@
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+/// VirtIO absolute tablet axis maximum (`ABS_X` / `ABS_Y` in `0..=32767`).
+pub const VIRTIO_ABS_MAX: u32 = 32_767;
+
+/// Dirty rectangle reported directly by `virtio-gpu` on `RESOURCE_FLUSH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DamageRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Metadata for a single committed guest scanout frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameMeta {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub dirty_rects: Vec<DamageRect>,
+}
+
+#[derive(Debug)]
+struct SurfaceState {
+    generation: u64,
+    width: u32,
+    height: u32,
+    last_dirty: Vec<DamageRect>,
+    last_damage_at: Instant,
+}
+
+/// Event-driven guest scanout surface shared between `virtio-gpu` and agent CUA clients.
+///
+/// Unlike polling screenshot loops, `wait_for_change` and `wait_for_idle` block on a
+/// `Condvar` woken directly by guest `RESOURCE_FLUSH` commits (0% idle CPU).
+pub struct FrameSurface {
+    state: Mutex<SurfaceState>,
+    changed: Condvar,
+}
+
+impl FrameSurface {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            state: Mutex::new(SurfaceState {
+                generation: 0,
+                width,
+                height,
+                last_dirty: Vec::new(),
+                last_damage_at: Instant::now(),
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub fn snapshot_meta(&self) -> FrameMeta {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        FrameMeta {
+            generation: guard.generation,
+            width: guard.width,
+            height: guard.height,
+            dirty_rects: guard.last_dirty.clone(),
+        }
+    }
+
+    /// Records a guest GPU flush, bumps the frame generation, and wakes waiting agents.
+    pub fn record_damage(&self, width: u32, height: u32, dirty_rects: Vec<DamageRect>) -> u64 {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.saturating_add(1);
+        guard.width = width;
+        guard.height = height;
+        guard.last_dirty = dirty_rects;
+        guard.last_damage_at = Instant::now();
+        let generation = guard.generation;
+        self.changed.notify_all();
+        generation
+    }
+
+    /// Waits until `generation > since_generation`, or returns `None` on timeout.
+    pub fn wait_for_change(&self, since_generation: u64, timeout: Duration) -> Option<FrameMeta> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if guard.generation > since_generation {
+                return Some(FrameMeta {
+                    generation: guard.generation,
+                    width: guard.width,
+                    height: guard.height,
+                    dirty_rects: guard.last_dirty.clone(),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next_guard, wait_res) = self
+                .changed
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() && guard.generation <= since_generation {
+                return None;
+            }
+        }
+    }
+
+    /// Waits until no new GPU damage arrives for at least `quiet_window`, or times out.
+    ///
+    /// Useful after clicking a link or opening an app so an agent captures the settled UI
+    /// without guessing a fixed sleep duration.
+    pub fn wait_for_idle(&self, quiet_window: Duration, timeout: Duration) -> Option<FrameMeta> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = Instant::now();
+            let elapsed_quiet = now.saturating_duration_since(guard.last_damage_at);
+            if elapsed_quiet >= quiet_window {
+                return Some(FrameMeta {
+                    generation: guard.generation,
+                    width: guard.width,
+                    height: guard.height,
+                    dirty_rects: guard.last_dirty.clone(),
+                });
+            }
+            let remaining_total = deadline.saturating_duration_since(now);
+            if remaining_total.is_zero() {
+                return None;
+            }
+            let wait_for = (quiet_window - elapsed_quiet).min(remaining_total);
+            let (next_guard, _) = self
+                .changed
+                .wait_timeout(guard, wait_for)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+    }
+}
+
+/// Pointer coordinate in either exact framebuffer pixels or `[0.0, 1.0]` normalized space.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "space", rename_all = "snake_case")]
+pub enum PointerCoord {
+    Pixel { x: u32, y: u32 },
+    Normalized { x: f64, y: f64 },
+}
+
+impl PointerCoord {
+    /// Resolves to exact clamped pixel coordinates within `(width, height)`.
+    pub fn to_pixel(self, width: u32, height: u32) -> (u32, u32) {
+        let max_x = width.saturating_sub(1);
+        let max_y = height.saturating_sub(1);
+        match self {
+            Self::Pixel { x, y } => (x.min(max_x), y.min(max_y)),
+            Self::Normalized { x, y } => {
+                let nx = x.clamp(0.0, 1.0);
+                let ny = y.clamp(0.0, 1.0);
+                let px = (nx * f64::from(max_x)).round() as u32;
+                let py = (ny * f64::from(max_y)).round() as u32;
+                (px.min(max_x), py.min(max_y))
+            }
+        }
+    }
+
+    /// Maps 1:1 into VirtIO absolute tablet coordinates (`0..=32767`).
+    pub fn to_virtio_abs(self, width: u32, height: u32) -> (u32, u32) {
+        let (px, py) = self.to_pixel(width, height);
+        let ax = if width <= 1 {
+            0
+        } else {
+            ((u64::from(px) * u64::from(VIRTIO_ABS_MAX)) / u64::from(width - 1)) as u32
+        };
+        let ay = if height <= 1 {
+            0
+        } else {
+            ((u64::from(py) * u64::from(VIRTIO_ABS_MAX)) / u64::from(height - 1)) as u32
+        };
+        (ax.min(VIRTIO_ABS_MAX), ay.min(VIRTIO_ABS_MAX))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Atomic Computer-Use actions executed directly by the VMM's input & display pipeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CuaAction {
+    Move {
+        to: PointerCoord,
+    },
+    Click {
+        at: PointerCoord,
+        #[serde(default = "default_left_button")]
+        button: MouseButton,
+    },
+    DoubleClick {
+        at: PointerCoord,
+    },
+    Drag {
+        from: PointerCoord,
+        to: PointerCoord,
+        #[serde(default = "default_left_button")]
+        button: MouseButton,
+    },
+    Scroll {
+        at: PointerCoord,
+        dx: i32,
+        dy: i32,
+    },
+    TypeText {
+        text: String,
+    },
+    Hotkey {
+        keys: Vec<String>,
+    },
+    WaitForChange {
+        timeout_ms: u64,
+    },
+    WaitForIdle {
+        quiet_ms: u64,
+        timeout_ms: u64,
+    },
+    Capture,
+}
+
+fn default_left_button() -> MouseButton {
+    MouseButton::Left
+}
+
+/// Ordered sequence of actions executed in a single VMM round-trip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionBatch {
+    pub actions: Vec<CuaAction>,
+}
+
+/// Result returned to an agent after executing an `ActionBatch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchReport {
+    pub executed: usize,
+    pub frame: FrameMeta,
+    pub timed_out: bool,
+}
+
+/// Low-level input actuator implemented by the VMM's `virtio-input` backend.
+pub trait InputActuator {
+    fn pointer_move_abs(&mut self, abs_x: u32, abs_y: u32);
+    fn pointer_button(&mut self, button: MouseButton, pressed: bool);
+    fn pointer_scroll(&mut self, dx: i32, dy: i32);
+    fn type_text(&mut self, text: &str);
+    fn hotkey(&mut self, keys: &[String]);
+}
+
+/// Executes an `ActionBatch` atomically against `actuator` and `surface`.
+pub fn execute_batch(
+    batch: &ActionBatch,
+    surface: &FrameSurface,
+    actuator: &mut dyn InputActuator,
+) -> BatchReport {
+    let mut executed = 0usize;
+    let mut timed_out = false;
+    let mut last_gen = surface.snapshot_meta().generation;
+
+    for action in &batch.actions {
+        let meta = surface.snapshot_meta();
+        match action {
+            CuaAction::Move { to } => {
+                let (ax, ay) = to.to_virtio_abs(meta.width, meta.height);
+                actuator.pointer_move_abs(ax, ay);
+            }
+            CuaAction::Click { at, button } => {
+                let (ax, ay) = at.to_virtio_abs(meta.width, meta.height);
+                actuator.pointer_move_abs(ax, ay);
+                actuator.pointer_button(*button, true);
+                actuator.pointer_button(*button, false);
+            }
+            CuaAction::DoubleClick { at } => {
+                let (ax, ay) = at.to_virtio_abs(meta.width, meta.height);
+                actuator.pointer_move_abs(ax, ay);
+                for _ in 0..2 {
+                    actuator.pointer_button(MouseButton::Left, true);
+                    actuator.pointer_button(MouseButton::Left, false);
+                }
+            }
+            CuaAction::Drag { from, to, button } => {
+                let (fx, fy) = from.to_virtio_abs(meta.width, meta.height);
+                let (tx, ty) = to.to_virtio_abs(meta.width, meta.height);
+                actuator.pointer_move_abs(fx, fy);
+                actuator.pointer_button(*button, true);
+                actuator.pointer_move_abs(tx, ty);
+                actuator.pointer_button(*button, false);
+            }
+            CuaAction::Scroll { at, dx, dy } => {
+                let (ax, ay) = at.to_virtio_abs(meta.width, meta.height);
+                actuator.pointer_move_abs(ax, ay);
+                actuator.pointer_scroll(*dx, *dy);
+            }
+            CuaAction::TypeText { text } => {
+                actuator.type_text(text);
+            }
+            CuaAction::Hotkey { keys } => {
+                actuator.hotkey(keys);
+            }
+            CuaAction::WaitForChange { timeout_ms } => {
+                if let Some(updated) =
+                    surface.wait_for_change(last_gen, Duration::from_millis(*timeout_ms))
+                {
+                    last_gen = updated.generation;
+                } else {
+                    timed_out = true;
+                }
+            }
+            CuaAction::WaitForIdle {
+                quiet_ms,
+                timeout_ms,
+            } => {
+                if let Some(settled) = surface.wait_for_idle(
+                    Duration::from_millis(*quiet_ms),
+                    Duration::from_millis(*timeout_ms),
+                ) {
+                    last_gen = settled.generation;
+                } else {
+                    timed_out = true;
+                }
+            }
+            CuaAction::Capture => {
+                last_gen = meta.generation;
+            }
+        }
+        executed += 1;
+    }
+
+    BatchReport {
+        executed,
+        frame: surface.snapshot_meta(),
+        timed_out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::thread;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingActuator {
+        events: Vec<String>,
+    }
+
+    impl InputActuator for RecordingActuator {
+        fn pointer_move_abs(&mut self, abs_x: u32, abs_y: u32) {
+            self.events.push(format!("move:{abs_x},{abs_y}"));
+        }
+        fn pointer_button(&mut self, button: MouseButton, pressed: bool) {
+            self.events.push(format!("btn:{button:?}:{pressed}"));
+        }
+        fn pointer_scroll(&mut self, dx: i32, dy: i32) {
+            self.events.push(format!("scroll:{dx},{dy}"));
+        }
+        fn type_text(&mut self, text: &str) {
+            self.events.push(format!("type:{text}"));
+        }
+        fn hotkey(&mut self, keys: &[String]) {
+            self.events.push(format!("hotkey:{}", keys.join("+")));
+        }
+    }
+
+    #[test]
+    fn coordinate_mapping_is_exact_one_to_one() {
+        let origin = PointerCoord::Pixel { x: 0, y: 0 }.to_virtio_abs(1920, 1080);
+        assert_eq!(origin, (0, 0));
+
+        let corner = PointerCoord::Pixel { x: 1919, y: 1079 }.to_virtio_abs(1920, 1080);
+        assert_eq!(corner, (VIRTIO_ABS_MAX, VIRTIO_ABS_MAX));
+
+        let center = PointerCoord::Normalized { x: 0.5, y: 0.5 }.to_pixel(1920, 1080);
+        assert_eq!(center, (960, 540));
+    }
+
+    #[test]
+    fn wait_for_change_wakes_on_gpu_damage_and_batches_actions() {
+        let surface = Arc::new(FrameSurface::new(1280, 720));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let bg_surface = Arc::clone(&surface);
+
+        let producer = thread::spawn(move || {
+            rx.recv().expect("triggered by actuator");
+            bg_surface.record_damage(
+                1280,
+                720,
+                vec![DamageRect {
+                    x: 100,
+                    y: 200,
+                    width: 300,
+                    height: 40,
+                }],
+            );
+        });
+
+        struct TriggeringActuator {
+            inner: RecordingActuator,
+            trigger: Option<std::sync::mpsc::Sender<()>>,
+        }
+
+        impl InputActuator for TriggeringActuator {
+            fn pointer_move_abs(&mut self, abs_x: u32, abs_y: u32) {
+                self.inner.pointer_move_abs(abs_x, abs_y);
+            }
+            fn pointer_button(&mut self, button: MouseButton, pressed: bool) {
+                self.inner.pointer_button(button, pressed);
+            }
+            fn pointer_scroll(&mut self, dx: i32, dy: i32) {
+                self.inner.pointer_scroll(dx, dy);
+            }
+            fn type_text(&mut self, text: &str) {
+                self.inner.type_text(text);
+            }
+            fn hotkey(&mut self, keys: &[String]) {
+                self.inner.hotkey(keys);
+                if let Some(tx) = self.trigger.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let batch = ActionBatch {
+            actions: vec![
+                CuaAction::Click {
+                    at: PointerCoord::Normalized { x: 0.5, y: 0.5 },
+                    button: MouseButton::Left,
+                },
+                CuaAction::TypeText {
+                    text: "hello crucible".into(),
+                },
+                CuaAction::Hotkey {
+                    keys: vec!["ctrl".into(), "enter".into()],
+                },
+                CuaAction::WaitForChange { timeout_ms: 500 },
+            ],
+        };
+
+        let mut actuator = TriggeringActuator {
+            inner: RecordingActuator::default(),
+            trigger: Some(tx),
+        };
+        let report = execute_batch(&batch, &surface, &mut actuator);
+        producer.join().expect("producer thread joins");
+
+        assert_eq!(report.executed, 4);
+        assert!(!report.timed_out);
+        assert_eq!(report.frame.generation, 1);
+        assert_eq!(report.frame.dirty_rects.len(), 1);
+        assert!(
+            actuator
+                .inner
+                .events
+                .contains(&"type:hello crucible".to_string())
+        );
+        assert!(
+            actuator
+                .inner
+                .events
+                .contains(&"hotkey:ctrl+enter".to_string())
+        );
+    }
+}

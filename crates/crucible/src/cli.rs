@@ -1166,6 +1166,20 @@ fn cmd_vmm_worker(
                 program: "crucible-vmm".into(),
                 message: e.to_string(),
             })?;
+        if env::var_os("CRUCIBLE_SERIAL_STDERR").is_some() {
+            let ctl = machine.control_handle();
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let mut stdin = std::io::stdin().lock();
+                let mut buf = [0u8; 64];
+                while let Ok(n) = stdin.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    ctl.send_serial_input(&buf[..n]);
+                }
+            });
+        }
         // Publish RuntimeState so Triton GUI's `ViewportManager` discovers and attaches to `display.sock`.
         if let Ok(self_id) = crucible_core::ProcessIdentity::capture(std::process::id()) {
             let graphics_backend = if machine.has_venus() {

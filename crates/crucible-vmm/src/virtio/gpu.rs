@@ -299,6 +299,7 @@ pub struct VirtioGpu {
     virgl: Option<VirglRenderer>,
     gpu_3d: Option<Gpu3dConfig>,
     pending_fences: Vec<PendingFence>,
+    trace_gpu: bool,
 }
 
 impl Drop for VirtioGpu {
@@ -364,6 +365,7 @@ impl VirtioGpu {
             virgl,
             gpu_3d,
             pending_fences: Vec::new(),
+            trace_gpu: std::env::var_os("CRUCIBLE_TRACE_GPU").is_some(),
         };
         (gpu, handle)
     }
@@ -1142,6 +1144,16 @@ impl VirtioGpu {
         // Only defer completion for async GPU fence retirement when 3D is active and the
         // command actually targets the 3D renderer.
         let defer_fence = fenced && is_3d_cmd && self.virgl.is_some();
+        if self.trace_gpu && cmd_type != CMD_RESOURCE_FLUSH && cmd_type != CMD_TRANSFER_TO_HOST_2D {
+            let resp_type = if resp.len() >= 4 {
+                read_u32_le(&resp, 0)
+            } else {
+                0
+            };
+            eprintln!(
+                "[virtio-gpu] cmd=0x{cmd_type:04x} flags=0x{flags:x} ctx={ctx_id} fence={fence_id} -> resp=0x{resp_type:04x} defer={defer_fence}"
+            );
+        }
         (resp, defer_fence)
     }
 

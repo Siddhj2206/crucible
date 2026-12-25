@@ -349,8 +349,8 @@ impl PciBus {
     }
 
     /// Attaches a `VirtioDevice` with an additional 64-bit prefetchable PCIe Shared Memory
-    /// BAR (`bar_idx = 2`, `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`, `shmid = 0`) for host-visible
-    /// `RESOURCE_BLOB` mappings (Vulkan Venus / Virgl).
+    /// BAR (`bar_idx = 2`, `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`, `shmid = 1` =
+    /// `VIRTIO_GPU_SHM_ID_HOST_VISIBLE`) for host-visible `RESOURCE_BLOB` mappings (Vulkan Venus / Virgl).
     pub fn add_virtio_device_with_shm(
         &mut self,
         class: u8,
@@ -362,7 +362,7 @@ impl PciBus {
     ) -> (u8, u32) {
         let (slot, bar_base, irq) = self.alloc_slot_bar_irq();
         let endpoint = VirtioPciDevice::new(slot, bar_base, irq, class, subclass, device)
-            .with_shm_bar(2, 0, shm_base_gpa, shm_size, shm_gpa_tracker);
+            .with_shm_bar(2, 1, shm_base_gpa, shm_size, shm_gpa_tracker);
         self.endpoints.push(Box::new(endpoint));
         (slot, irq)
     }

@@ -248,6 +248,19 @@ impl VmmControlHandle {
     pub fn request_reset(&self) {
         self.platform.request_stop(StopReason::Reset);
     }
+
+    /// Injects host-to-guest bytes into COM1's RX FIFO and asserts COM1 IRQ if enabled.
+    pub fn send_serial_input(&self, bytes: &[u8]) {
+        let raise = self
+            .platform
+            .serial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enqueue_input(bytes);
+        if raise {
+            let _ = self.platform.irqs.pulse_irq(COM1_IRQ);
+        }
+    }
 }
 
 /// Crucible's multi-vCPU native Rust KVM Virtual Machine Monitor runtime.
@@ -575,11 +588,19 @@ impl VmmMachine {
             }
         }
 
+        let serial = if std::env::var_os("CRUCIBLE_SERIAL_STDERR").is_some() {
+            Serial16550::new().with_tx_callback(|b| {
+                use std::io::Write as _;
+                let _ = std::io::stderr().write_all(&[b]);
+            })
+        } else {
+            Serial16550::new()
+        };
         let stop_evt = EventFd::new(libc::EFD_NONBLOCK)?;
         let platform = Arc::new(SharedPlatform {
             memory,
             irqs,
-            serial: Mutex::new(Serial16550::new()),
+            serial: Mutex::new(serial),
             pci_bus: Mutex::new(pci_bus),
             pflash: Mutex::new(pflash_vars),
             cmos: Mutex::new(cmos),

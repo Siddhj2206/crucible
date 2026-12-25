@@ -321,13 +321,13 @@ impl VirtioDevice for VirtioScsiCdrom {
 
     fn queue_max_sizes(&self) -> &[u16] {
         // Queue 0: controlq, Queue 1: eventq, Queue 2: requestq
-        &[64, 64, 128]
+        &[64, 64, 256]
     }
 
     fn config_read(&self, offset: u64, data: &mut [u8]) {
         let mut cfg = [0u8; 36];
         cfg[0..4].copy_from_slice(&1u32.to_le_bytes()); // num_queues = 1
-        cfg[4..8].copy_from_slice(&128u32.to_le_bytes()); // seg_max = 128
+        cfg[4..8].copy_from_slice(&126u32.to_le_bytes()); // seg_max = 126 (< requestq 256 - 2 headers)
         cfg[8..12].copy_from_slice(&1024u32.to_le_bytes()); // max_sectors = 1024
         cfg[12..16].copy_from_slice(&128u32.to_le_bytes()); // cmd_per_lun = 128
         cfg[16..20].copy_from_slice(&16u32.to_le_bytes()); // event_info_size

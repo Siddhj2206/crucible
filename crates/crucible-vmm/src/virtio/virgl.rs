@@ -1728,6 +1728,28 @@ mod tests {
             assert_eq!((dmabuf.width, dmabuf.height), (256, 256));
             assert!(dmabuf.stride >= 256 * 4);
             assert!(dmabuf.fourcc != 0);
+
+            // Verify fence creation & retirement completes promptly.
+            assert!(virgl.create_fence(42, 0, None).is_ok());
+            let mut retired = Vec::new();
+            for _ in 0..50 {
+                retired.extend(virgl.poll_fences());
+                if retired.iter().any(|f| f.fence_id >= 42) {
+                    break;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: virgl.poll_fd().unwrap_or_else(|| virgl.wake_fd_raw()),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a single initialized `pollfd` struct with a valid fd.
+                let _ = unsafe { libc::poll(&mut pfd, 1, 20) };
+            }
+            assert!(
+                retired.iter().any(|f| f.fence_id >= 42),
+                "expected fence 42 to retire; poll_fd={:?}, retired={retired:?}",
+                virgl.poll_fd()
+            );
             virgl.resource_unref(1);
         });
         handle.join().expect("cross-thread virgl test passed");

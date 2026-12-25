@@ -504,8 +504,22 @@ fn open_drm_render_node() -> c_int {
     if let Ok(env_node) = std::env::var("CRUCIBLE_DRM_RENDER_NODE") {
         candidates.push(env_node);
     }
-    candidates.push("/dev/dri/renderD128".to_owned());
-    candidates.push("/dev/dri/renderD129".to_owned());
+    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+        let mut nodes: Vec<(u32, String)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let num: u32 = name.strip_prefix("renderD")?.parse().ok()?;
+                Some((num, e.path().to_string_lossy().into_owned()))
+            })
+            .collect();
+        nodes.sort_by_key(|(num, _)| *num);
+        candidates.extend(nodes.into_iter().map(|(_, path)| path));
+    }
+    if candidates.is_empty() {
+        candidates.push("/dev/dri/renderD128".to_owned());
+        candidates.push("/dev/dri/renderD129".to_owned());
+    }
     for path in candidates {
         if let Ok(cpath) = CString::new(path) {
             // SAFETY: `cpath` is a valid NUL-terminated path; `virglrenderer` owns the returned fd.
@@ -608,6 +622,7 @@ impl VirglInner {
         lib: &'static VirglLib,
         wake_fd: Arc<EventFd>,
         ctx_epoll_raw: RawFd,
+        allow_venus: bool,
     ) -> Option<(Self, Option<RawFd>, bool, bool, bool)> {
         let mut cb_state = Box::new(CallbackState {
             retired_fences: Mutex::new(Vec::new()),
@@ -629,21 +644,26 @@ impl VirglInner {
         let base_flags =
             VIRGL_RENDERER_USE_EGL | VIRGL_RENDERER_USE_SURFACELESS | VIRGL_RENDERER_THREAD_SYNC;
         let async_base = base_flags | VIRGL_RENDERER_ASYNC_FENCE_CB;
-        let tiers = [
-            async_base
-                | VIRGL_RENDERER_USE_EXTERNAL_BLOB
-                | VIRGL_RENDERER_VENUS
-                | VIRGL_RENDERER_RENDER_SERVER,
-            async_base | VIRGL_RENDERER_USE_EXTERNAL_BLOB | VIRGL_RENDERER_VENUS,
-            base_flags
-                | VIRGL_RENDERER_USE_EXTERNAL_BLOB
-                | VIRGL_RENDERER_VENUS
-                | VIRGL_RENDERER_RENDER_SERVER,
-            base_flags | VIRGL_RENDERER_USE_EXTERNAL_BLOB | VIRGL_RENDERER_VENUS,
+        let mut tiers = Vec::new();
+        if allow_venus {
+            tiers.extend_from_slice(&[
+                async_base
+                    | VIRGL_RENDERER_USE_EXTERNAL_BLOB
+                    | VIRGL_RENDERER_VENUS
+                    | VIRGL_RENDERER_RENDER_SERVER,
+                async_base | VIRGL_RENDERER_USE_EXTERNAL_BLOB | VIRGL_RENDERER_VENUS,
+                base_flags
+                    | VIRGL_RENDERER_USE_EXTERNAL_BLOB
+                    | VIRGL_RENDERER_VENUS
+                    | VIRGL_RENDERER_RENDER_SERVER,
+                base_flags | VIRGL_RENDERER_USE_EXTERNAL_BLOB | VIRGL_RENDERER_VENUS,
+            ]);
+        }
+        tiers.extend_from_slice(&[
             async_base | VIRGL_RENDERER_USE_EXTERNAL_BLOB,
             base_flags | VIRGL_RENDERER_USE_EXTERNAL_BLOB,
             base_flags,
-        ];
+        ]);
 
         let mut init_flags = None;
         for flags in tiers {
@@ -923,6 +943,7 @@ enum VirglReq {
     PollFences(SyncSender<Vec<RetiredFence>>),
     ContextPoll {
         ctx_id: u32,
+        hangup: bool,
         reply: SyncSender<()>,
     },
     Reset(SyncSender<()>),
@@ -1058,8 +1079,15 @@ fn run_virgl_thread(mut inner: VirglInner, rx: mpsc::Receiver<VirglReq>) {
                 );
                 let _ = reply.send(fences);
             }
-            VirglReq::ContextPoll { ctx_id, reply } => {
+            VirglReq::ContextPoll {
+                ctx_id,
+                hangup,
+                reply,
+            } => {
                 if inner.ctx_poll_fds.contains_key(&ctx_id) {
+                    if hangup {
+                        inner.unregister_ctx_poll_fd(ctx_id);
+                    }
                     if let Some(ctx_poll) = inner.lib.context_poll {
                         // SAFETY: `ctx_id` is an active context on this thread.
                         unsafe { ctx_poll(ctx_id) };
@@ -1415,7 +1443,12 @@ impl VirglRenderer {
     ///
     /// Returns `None` if `libvirglrenderer.so.1` or a host DRM render node is unavailable.
     pub fn try_init(wake_fd: Arc<EventFd>) -> Option<Self> {
-        ensure_host_graphics_env();
+        Self::try_init_with_options(wake_fd, true)
+    }
+
+    /// Initializes `libvirglrenderer` with explicit control over whether Vulkan Venus
+    /// tiers are attempted (`allow_venus = false` forces Virgl2/OpenGL-only).
+    pub fn try_init_with_options(wake_fd: Arc<EventFd>, allow_venus: bool) -> Option<Self> {
         let lib = VirglLib::load()?;
         // SAFETY: `epoll_create1(EPOLL_CLOEXEC)` is a standard Linux syscall.
         let raw_ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
@@ -1457,23 +1490,31 @@ impl VirglRenderer {
 
         let handle = thread::Builder::new()
             .name("crucible-virgl-3d".into())
-            .spawn(move || match VirglInner::init(lib, wake_clone, ep_raw) {
-                Some((inner, poll_fd, supports_blob, supports_context_init, supports_venus)) => {
-                    let res = InitResult {
-                        capsets: inner.capsets.clone(),
+            .spawn(
+                move || match VirglInner::init(lib, wake_clone, ep_raw, allow_venus) {
+                    Some((
+                        inner,
                         poll_fd,
                         supports_blob,
                         supports_context_init,
                         supports_venus,
-                    };
-                    let _ = init_tx.send(Some(res));
-                    run_virgl_thread(inner, req_rx);
-                }
-                None => {
-                    *VIRGL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = false;
-                    let _ = init_tx.send(None);
-                }
-            })
+                    )) => {
+                        let res = InitResult {
+                            capsets: inner.capsets.clone(),
+                            poll_fd,
+                            supports_blob,
+                            supports_context_init,
+                            supports_venus,
+                        };
+                        let _ = init_tx.send(Some(res));
+                        run_virgl_thread(inner, req_rx);
+                    }
+                    None => {
+                        *VIRGL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                        let _ = init_tx.send(None);
+                    }
+                },
+            )
             .ok()?;
 
         let Ok(Some(init)) = init_rx.recv() else {
@@ -1503,9 +1544,14 @@ impl VirglRenderer {
                             return;
                         }
                         let ctx_id = ev.u64 as u32;
+                        let hangup = (ev.events & (libc::EPOLLHUP | libc::EPOLLERR) as u32) != 0;
                         let (reply, rx) = mpsc::sync_channel(1);
                         if poll_tx
-                            .send(VirglReq::ContextPoll { ctx_id, reply })
+                            .send(VirglReq::ContextPoll {
+                                ctx_id,
+                                hangup,
+                                reply,
+                            })
                             .is_err()
                         {
                             return;

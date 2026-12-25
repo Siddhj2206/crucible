@@ -465,12 +465,26 @@ impl SmmController {
         if st.split_tseg_size != Some(tseg_size) {
             let main_size = self.low_ram_size - tseg_size;
             if st.tseg_mapped_in_as0 {
-                let _ = self.set_as0_region(2, 0, 0, 0);
+                if let Err(err) = self.set_as0_region(2, 0, 0, 0) {
+                    eprintln!("[crucible-vmm] warning: failed to unmap TSEG slot 2: {err}");
+                    return;
+                }
                 st.tseg_mapped_in_as0 = false;
             }
             // Delete and re-create Slot 0 with reduced size.
-            let _ = self.set_as0_region(0, 0, 0, 0);
-            let _ = self.set_as0_region(0, 0, main_size, self.low_ram_host_ptr);
+            if let Err(err) = self.set_as0_region(0, 0, 0, 0) {
+                eprintln!(
+                    "[crucible-vmm] warning: failed to delete AS0 slot 0 for TSEG split: {err}"
+                );
+                return;
+            }
+            if let Err(err) = self.set_as0_region(0, 0, main_size, self.low_ram_host_ptr) {
+                eprintln!(
+                    "[crucible-vmm] warning: failed to recreate AS0 slot 0 for TSEG split: {err}"
+                );
+                let _ = self.set_as0_region(0, 0, self.low_ram_size, self.low_ram_host_ptr);
+                return;
+            }
             st.split_tseg_size = Some(tseg_size);
         }
 

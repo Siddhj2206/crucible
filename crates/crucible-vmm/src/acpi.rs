@@ -284,7 +284,7 @@ pub fn build_dsdt_with_options(ram_bytes: u64, enable_tpm: bool) -> Vec<u8> {
     finalize_sdt(table)
 }
 
-/// Builds a 64-byte ACPI FACS (Firmware ACPI Control Structure) table required by FADT rev 4.
+/// Builds a 64-byte ACPI FACS (Firmware ACPI Control Structure) table required by FADT rev 3.
 pub fn build_facs() -> Vec<u8> {
     let mut table = vec![0u8; 64];
     table[0..4].copy_from_slice(b"FACS");

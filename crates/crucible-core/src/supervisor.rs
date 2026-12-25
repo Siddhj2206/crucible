@@ -310,7 +310,9 @@ impl VmSupervisor {
         }
 
         // 2. Spawn passt when networking is online.
-        if config.network.online {
+        // Native `crucible-vmm` requires `passt --vhost-user`; avoid spawning an orphaned
+        // stream-mode `passt` if the host binary lacks `--vhost-user`.
+        if config.network.online && (use_qemu || caps.passt_vhost_user) {
             let passt_bin = caps.passt.as_ref().ok_or_else(|| {
                 Error::MissingCapability(
                     "passt not found (required for online networking; set network.online = false for offline)"
@@ -328,6 +330,11 @@ impl VmSupervisor {
                 wait_for_path_or_exit(&sock, last, SOCKET_READY_TIMEOUT, None)?;
             }
             passt_id = Some(id);
+        } else if config.network.online && !use_qemu && !caps.passt_vhost_user {
+            tracing::warn!(
+                vm = %config.name,
+                "host passt lacks --vhost-user support; booting native crucible-vmm without networking"
+            );
         }
 
         // 2b. Spawn swtpm when TPM 2.0 is active.
@@ -396,9 +403,22 @@ impl VmSupervisor {
             (qemu_id, emb)
         } else {
             let ovmf = caps.select_ovmf(secure_boot)?;
+            // If the host only ships `OVMF_CODE.secboot.fd` (`-D SMM_REQUIRE=TRUE`),
+            // SMM must be enabled even when `secure_boot = "off"`.
+            let enable_smm = secure_boot || ovmf.secure_boot;
             let self_exe =
                 std::env::current_exe().map_err(|e| Error::io(PathBuf::from("crucible"), e))?;
             let _ = fs::remove_file(runtime.display_socket());
+            let _ = fs::remove_file(runtime.vmm_socket());
+
+            if let Some(disk) = &options.effective_disk
+                && crate::disk::is_qcow2_file(disk)
+            {
+                return Err(Error::Validation(format!(
+                    "disk '{}' is in qcow2 format; native crucible-vmm requires raw disk images (convert with `qemu-img convert -O raw` or set CRUCIBLE_ENGINE=qemu)",
+                    disk.display()
+                )));
+            }
 
             let mut args = vec![
                 "vmm-worker".to_owned(),
@@ -422,7 +442,7 @@ impl VmSupervisor {
                 args.push("--disk".to_owned());
                 args.push(disk.display().to_string());
             }
-            if secure_boot {
+            if enable_smm {
                 args.push("--secure-boot".to_owned());
             }
             if tpm {
@@ -441,8 +461,13 @@ impl VmSupervisor {
                     runtime.virtiofs_socket(&folder.tag).display()
                 ));
             }
+            if options.headless {
+                args.push("--headless".to_owned());
+            }
             if graphics_backend == GraphicsBackend::Safe2d {
                 args.push("--safe-2d".to_owned());
+            } else if graphics_backend == GraphicsBackend::Virgl {
+                args.push("--virgl-only".to_owned());
             }
 
             let vmm_child = spawn_with_pdeathsig(&self_exe, &args, stderr_stdio)?;
@@ -451,7 +476,7 @@ impl VmSupervisor {
 
             if let Some(ref mut vmm) = guard.qemu {
                 wait_for_path_or_exit(
-                    &runtime.display_socket(),
+                    &runtime.vmm_socket(),
                     vmm,
                     SOCKET_READY_TIMEOUT,
                     Some(&mut stderr_file),
@@ -551,17 +576,43 @@ impl Drop for VmSupervisor {
     }
 }
 
-/// Check whether a loaded [`RuntimeState`] corresponds to a live QEMU process.
+/// Send a single newline-delimited control command (`ping`, `powerdown`,
+/// `reset`, `quit`) to a native `crucible-vmm` `vmm.sock` control socket.
+pub fn vmm_control_command(sock: &Path, cmd: &str, timeout: Duration) -> std::io::Result<String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    writeln!(stream, "{cmd}")?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut resp = String::new();
+    let n = reader.read_line(&mut resp)?;
+    if n == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "vmm control socket closed",
+        ));
+    }
+    Ok(resp.trim().to_owned())
+}
+
+/// Check whether a loaded [`RuntimeState`] corresponds to a live hypervisor process.
 ///
 /// Checks the recorded PID + `/proc/<pid>/stat` start time first. When called
 /// from a separate PID namespace (such as an independent `flatpak run` CLI
-/// invocation), the recorded PID is local to the launching sandbox, so we fall
-/// back to probing the shared `qmp.sock` Unix socket.
+/// invocation), probes the shared `vmm.sock` (native `crucible-vmm`) or
+/// `qmp.sock` (legacy QEMU) Unix socket so stale files after `SIGKILL` never
+/// wedge VM state.
 pub fn is_vm_state_alive(state: &RuntimeState, runtime: &RuntimePaths) -> bool {
     if state.qemu.is_alive() {
         return true;
     }
-    if runtime.display_socket().exists() {
+    if runtime.vmm_socket().exists()
+        && vmm_control_command(&runtime.vmm_socket(), "ping", Duration::from_secs(2)).is_ok()
+    {
         return true;
     }
     runtime.qmp_socket().exists()
@@ -601,9 +652,14 @@ pub fn stop_running_vm(runtime: &RuntimePaths, force: bool) -> Result<()> {
                 )));
             }
         } else {
-            let acpi_sent = QmpClient::connect(&runtime.qmp_socket())
-                .and_then(|mut qmp| qmp.system_powerdown())
-                .is_ok();
+            let acpi_sent = if runtime.vmm_socket().exists() {
+                vmm_control_command(&runtime.vmm_socket(), "powerdown", Duration::from_secs(2))
+                    .is_ok()
+            } else {
+                QmpClient::connect(&runtime.qmp_socket())
+                    .and_then(|mut qmp| qmp.system_powerdown())
+                    .is_ok()
+            };
 
             let exited = acpi_sent && wait_pidfd_exit(&pidfd, ACPI_SHUTDOWN_TIMEOUT);
             if !exited {
@@ -612,11 +668,32 @@ pub fn stop_running_vm(runtime: &RuntimePaths, force: bool) -> Result<()> {
                     let _ = send_pidfd_signal(&pidfd, libc::SIGKILL);
                     if !wait_pidfd_exit(&pidfd, Duration::from_secs(3)) {
                         return Err(Error::Timeout(format!(
-                            "QEMU pid {} to exit after SIGKILL",
+                            "VMM pid {} to exit after SIGKILL",
                             state.qemu.pid
                         )));
                     }
                 }
+            }
+        }
+    } else if runtime.vmm_socket().exists()
+        && vmm_control_command(&runtime.vmm_socket(), "ping", Duration::from_secs(2)).is_ok()
+    {
+        // Cross-PID-namespace fallback for native `crucible-vmm` (e.g. separate `flatpak run`).
+        if force {
+            let _ = vmm_control_command(&runtime.vmm_socket(), "quit", Duration::from_secs(2));
+        } else {
+            let _ = vmm_control_command(&runtime.vmm_socket(), "powerdown", Duration::from_secs(2));
+            let deadline = Instant::now() + ACPI_SHUTDOWN_TIMEOUT;
+            while Instant::now() < deadline
+                && vmm_control_command(&runtime.vmm_socket(), "ping", Duration::from_millis(500))
+                    .is_ok()
+            {
+                crate::guest::wait_timerfd(Duration::from_millis(200));
+            }
+            if vmm_control_command(&runtime.vmm_socket(), "ping", Duration::from_millis(500))
+                .is_ok()
+            {
+                let _ = vmm_control_command(&runtime.vmm_socket(), "quit", Duration::from_secs(2));
             }
         }
     } else if runtime.qmp_socket().exists()

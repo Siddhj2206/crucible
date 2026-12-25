@@ -69,12 +69,15 @@ pub trait TpmBackend: Send {
     fn execute(&mut self, cmd: &[u8]) -> io::Result<Vec<u8>>;
     /// Cleanly shuts down the TPM backend (flushing persistent state).
     fn shutdown(&mut self) {}
+    /// Controls whether dropping the backend sends `PTM_SHUTDOWN`.
+    fn set_shutdown_on_drop(&mut self, _enabled: bool) {}
 }
 
 /// Live `swtpm` emulator client using the `swtpm` control Unix socket + `SCM_RIGHTS` data socket.
 pub struct SwtpmBackend {
     ctrl: UnixStream,
     data: UnixStream,
+    shutdown_on_drop: bool,
 }
 
 impl SwtpmBackend {
@@ -105,10 +108,10 @@ impl SwtpmBackend {
             )));
         }
 
-        // 3. PTM_SET_BUFFERSIZE (4096 bytes) -> 16-byte response (res, size, min, max).
+        // 3. PTM_SET_BUFFERSIZE (CRB_DATA_SIZE = 3968 bytes) -> 16-byte response (res, size, min, max).
         let mut buf_req = [0u8; 8];
         buf_req[0..4].copy_from_slice(&PTM_SET_BUFFERSIZE.to_be_bytes());
-        buf_req[4..8].copy_from_slice(&4096u32.to_be_bytes());
+        buf_req[4..8].copy_from_slice(&(CRB_DATA_SIZE as u32).to_be_bytes());
         ctrl.write_all(&buf_req)?;
         let mut buf_resp = [0u8; 16];
         ctrl.read_exact(&mut buf_resp)?;
@@ -134,7 +137,15 @@ impl SwtpmBackend {
         Ok(Self {
             ctrl,
             data: data_host,
+            shutdown_on_drop: true,
         })
+    }
+
+    /// Controls whether dropping this backend sends `PTM_SHUTDOWN` to `swtpm`.
+    /// Call with `false` before dropping a `VmmMachine` on guest reboot so the
+    /// supervisor's `swtpm` daemon remains running for the next boot.
+    pub fn set_shutdown_on_drop(&mut self, enabled: bool) {
+        self.shutdown_on_drop = enabled;
     }
 }
 
@@ -144,10 +155,22 @@ impl TpmBackend for SwtpmBackend {
         let mut hdr = [0u8; TPM2_HEADER_SIZE];
         self.data.read_exact(&mut hdr)?;
         let resp_size = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
-        if !(TPM2_HEADER_SIZE..=CRB_DATA_SIZE).contains(&resp_size) {
+        if resp_size < TPM2_HEADER_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid TPM 2.0 response size: {resp_size}"),
+            ));
+        }
+        if resp_size > CRB_DATA_SIZE {
+            // Drain oversized response body (up to 64 KiB) to preserve stream framing.
+            let rem = resp_size - TPM2_HEADER_SIZE;
+            if rem <= 64 * 1024 {
+                let mut discard = vec![0u8; rem];
+                let _ = self.data.read_exact(&mut discard);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("TPM 2.0 response size {resp_size} exceeds CRB buffer ({CRB_DATA_SIZE})"),
             ));
         }
         let mut resp = vec![0u8; resp_size];
@@ -159,8 +182,15 @@ impl TpmBackend for SwtpmBackend {
     }
 
     fn shutdown(&mut self) {
+        if !self.shutdown_on_drop {
+            return;
+        }
         let _ = self.ctrl.write_all(&PTM_SHUTDOWN.to_be_bytes());
         let _ = read_ptm_res(&mut self.ctrl);
+    }
+
+    fn set_shutdown_on_drop(&mut self, enabled: bool) {
+        self.shutdown_on_drop = enabled;
     }
 }
 
@@ -292,6 +322,11 @@ impl TpmCrb {
         true
     }
 
+    /// Controls whether dropping this TPM device shuts down the underlying `swtpm` daemon.
+    pub fn set_shutdown_on_drop(&mut self, enabled: bool) {
+        self.backend.set_shutdown_on_drop(enabled);
+    }
+
     /// Handles an MMIO write inside `[TPM_CRB_BASE, TPM_CRB_BASE + TPM_CRB_SIZE)`.
     pub fn mmio_write(&mut self, addr: u64, input: &[u8]) -> bool {
         if !self.contains(addr) {
@@ -302,6 +337,9 @@ impl TpmCrb {
         let off = (rel % LOCALITY_SIZE) as usize;
 
         if off >= CRB_DATA_OFFSET {
+            if self.active_locality != Some(loc) {
+                return true;
+            }
             let data_off = off - CRB_DATA_OFFSET;
             for (i, &src) in input.iter().enumerate() {
                 if let Some(dst) = self.data_buf.get_mut(data_off + i) {
@@ -311,25 +349,32 @@ impl TpmCrb {
             return true;
         }
 
-        let mut val_bytes = [0u8; 4];
-        let n = input.len().min(4);
-        val_bytes[..n].copy_from_slice(&input[..n]);
-        let val = u32::from_le_bytes(val_bytes);
+        let reg_base = off & !3;
+        let byte_shift = (off & 3) * 8;
+        let mut val = 0u32;
+        for (i, &b) in input.iter().take(4 - (off & 3)).enumerate() {
+            val |= u32::from(b) << (byte_shift + i * 8);
+        }
 
-        match off & !3 {
+        match reg_base {
             REG_LOC_CTRL => {
                 if (val & 0x01) != 0 && loc < NUM_LOCALITIES {
-                    // requestAccess
-                    self.active_locality = Some(loc);
+                    // requestAccess: grant if no locality is active (or already owned).
+                    if self.active_locality.is_none() || self.active_locality == Some(loc) {
+                        self.active_locality = Some(loc);
+                    }
                 } else if (val & 0x02) != 0 && self.active_locality == Some(loc) {
                     // relinquish
                     self.active_locality = None;
-                } else if (val & 0x04) != 0 && loc < NUM_LOCALITIES {
-                    // seize
+                } else if (val & 0x04) != 0
+                    && loc < NUM_LOCALITIES
+                    && self.active_locality.is_none_or(|cur| loc > cur)
+                {
+                    // seize: only a higher locality may seize a lower active locality.
                     self.active_locality = Some(loc);
                 }
             }
-            REG_CTRL_REQ => {
+            REG_CTRL_REQ if self.active_locality == Some(loc) => {
                 // bit 0: cmdReady (exit Idle), bit 1: goIdle (enter Idle).
                 // Self-clearing once transition completes synchronously.
                 if (val & 0x01) != 0 {
@@ -339,20 +384,20 @@ impl TpmCrb {
                 }
                 self.ctrl_req = 0;
             }
-            REG_CTRL_CANCEL => {
+            REG_CTRL_CANCEL if self.active_locality == Some(loc) => {
                 self.ctrl_cancel = val & 0x01;
             }
-            REG_CTRL_START => {
-                if (val & 0x01) != 0 {
+            REG_CTRL_START if self.active_locality == Some(loc) => {
+                if (val & 0x01) != 0 && !self.tpm_idle {
                     self.ctrl_start = 1;
                     self.execute_crb_command();
                     self.ctrl_start = 0;
                 }
             }
-            REG_INT_ENABLE => {
+            REG_INT_ENABLE if self.active_locality == Some(loc) => {
                 self.int_enable = val;
             }
-            REG_INT_STS => {
+            REG_INT_STS if self.active_locality == Some(loc) => {
                 // Write-1-to-clear.
                 self.int_sts &= !val;
             }

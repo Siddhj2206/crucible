@@ -30,18 +30,18 @@ use crate::virtio::{VirtQueue, VirtioDevice};
 pub const VIRTIO_PCI_BAR_INDEX: usize = 0;
 pub const VIRTIO_PCI_BAR_SIZE: u64 = 0x10000; // 64 KiB
 
-const COMMON_CFG_OFFSET: u32 = 0x0000;
-const COMMON_CFG_LEN: u32 = 0x1000;
-const NOTIFY_CFG_OFFSET: u32 = 0x1000;
-const NOTIFY_CFG_LEN: u32 = 0x1000;
-const NOTIFY_OFF_MULTIPLIER: u32 = 4;
-const ISR_CFG_OFFSET: u32 = 0x2000;
-const ISR_CFG_LEN: u32 = 0x1000;
-const DEVICE_CFG_OFFSET: u32 = 0x3000;
-const DEVICE_CFG_LEN: u32 = 0x1000;
-const MSIX_TABLE_OFFSET: u32 = 0x4000;
-const MSIX_PBA_OFFSET: u32 = 0x5000;
-const MSIX_MAX_VECTORS: usize = 16;
+pub(crate) const COMMON_CFG_OFFSET: u32 = 0x0000;
+pub(crate) const COMMON_CFG_LEN: u32 = 0x1000;
+pub(crate) const NOTIFY_CFG_OFFSET: u32 = 0x1000;
+pub(crate) const NOTIFY_CFG_LEN: u32 = 0x1000;
+pub(crate) const NOTIFY_OFF_MULTIPLIER: u32 = 4;
+pub(crate) const ISR_CFG_OFFSET: u32 = 0x2000;
+pub(crate) const ISR_CFG_LEN: u32 = 0x1000;
+pub(crate) const DEVICE_CFG_OFFSET: u32 = 0x3000;
+pub(crate) const DEVICE_CFG_LEN: u32 = 0x1000;
+pub(crate) const MSIX_TABLE_OFFSET: u32 = 0x4000;
+pub(crate) const MSIX_PBA_OFFSET: u32 = 0x5000;
+pub(crate) const MSIX_MAX_VECTORS: usize = 16;
 
 const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
@@ -49,17 +49,89 @@ const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
 const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 const VIRTIO_PCI_CAP_SHARED_MEMORY_CFG: u8 = 8;
 
-const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
+pub(crate) const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 const EPOLL_TOKEN_STOP: u64 = u64::MAX;
 const EPOLL_TOKEN_HOST_EVENT: u64 = u64::MAX - 1;
 const EPOLL_TOKEN_EXTRA_POLL: u64 = u64::MAX - 2;
 
 #[derive(Debug, Default, Clone, Copy)]
-struct MsixEntry {
-    msg_addr_lo: u32,
-    msg_addr_hi: u32,
-    msg_data: u32,
-    vector_ctrl: u32, // bit 0 = masked (starts masked per PCIe spec)
+pub(crate) struct MsixEntry {
+    pub(crate) msg_addr_lo: u32,
+    pub(crate) msg_addr_hi: u32,
+    pub(crate) msg_data: u32,
+    pub(crate) vector_ctrl: u32, // bit 0 = masked (starts masked per PCIe spec)
+}
+
+/// Initializes a modern VirtIO 1.1+ `PciFunction` with BAR0 (64 KiB), MSI-X
+/// capability (16 vectors), and the four standard VirtIO PCI capabilities
+/// (`COMMON_CFG`, `NOTIFY_CFG`, `ISR_CFG`, `DEVICE_CFG`).
+pub(crate) fn init_virtio_pci_function(
+    slot: u8,
+    bar_base: u64,
+    irq: u32,
+    class: u8,
+    subclass: u8,
+    virtio_id: u16,
+) -> (PciFunction, u8) {
+    let mut func = PciFunction::new(0, slot, 0, 0x1af4, 0x1040 + virtio_id);
+    // Revision 1 = VirtIO 1.0+ non-transitional modern device
+    func.set_class(class, subclass, 0x00, 0x01);
+    func.set_subsystem(0x1af4, 0x0040 + virtio_id);
+    func.set_interrupt(irq as u8, 1); // INTA#
+    func.set_bar64(VIRTIO_PCI_BAR_INDEX, bar_base, VIRTIO_PCI_BAR_SIZE);
+
+    let table_size_minus_1 = (MSIX_MAX_VECTORS as u16) - 1;
+    let mut msix_cap = [0u8; 12];
+    msix_cap[0] = 0x11;
+    msix_cap[2..4].copy_from_slice(&table_size_minus_1.to_le_bytes());
+    let table_bir = MSIX_TABLE_OFFSET | (VIRTIO_PCI_BAR_INDEX as u32);
+    let pba_bir = MSIX_PBA_OFFSET | (VIRTIO_PCI_BAR_INDEX as u32);
+    msix_cap[4..8].copy_from_slice(&table_bir.to_le_bytes());
+    msix_cap[8..12].copy_from_slice(&pba_bir.to_le_bytes());
+    let msix_cap_offset = func.add_capability(&msix_cap);
+
+    func.add_capability(&build_virtio_cap(
+        VIRTIO_PCI_CAP_COMMON_CFG,
+        VIRTIO_PCI_BAR_INDEX as u8,
+        COMMON_CFG_OFFSET,
+        COMMON_CFG_LEN,
+    ));
+
+    let mut notify_cap = [0u8; 20];
+    notify_cap[..16].copy_from_slice(&build_virtio_cap(
+        VIRTIO_PCI_CAP_NOTIFY_CFG,
+        VIRTIO_PCI_BAR_INDEX as u8,
+        NOTIFY_CFG_OFFSET,
+        NOTIFY_CFG_LEN,
+    ));
+    notify_cap[2] = 20;
+    notify_cap[16..20].copy_from_slice(&NOTIFY_OFF_MULTIPLIER.to_le_bytes());
+    func.add_capability(&notify_cap);
+
+    func.add_capability(&build_virtio_cap(
+        VIRTIO_PCI_CAP_ISR_CFG,
+        VIRTIO_PCI_BAR_INDEX as u8,
+        ISR_CFG_OFFSET,
+        ISR_CFG_LEN,
+    ));
+
+    func.add_capability(&build_virtio_cap(
+        VIRTIO_PCI_CAP_DEVICE_CFG,
+        VIRTIO_PCI_BAR_INDEX as u8,
+        DEVICE_CFG_OFFSET,
+        DEVICE_CFG_LEN,
+    ));
+
+    (func, msix_cap_offset)
+}
+
+/// Returns a freshly initialized MSI-X vector table with all vectors masked per PCIe spec.
+pub(crate) fn default_msix_table() -> [MsixEntry; MSIX_MAX_VECTORS] {
+    let mut table = [MsixEntry::default(); MSIX_MAX_VECTORS];
+    for entry in &mut table {
+        entry.vector_ctrl = 1;
+    }
+    table
 }
 
 struct MsixBinding {
@@ -244,56 +316,8 @@ impl VirtioPciDevice {
         device: Box<dyn VirtioDevice>,
     ) -> Self {
         let virtio_id = device.device_id() as u16;
-        let mut func = PciFunction::new(0, slot, 0, 0x1af4, 0x1040 + virtio_id);
-        // Revision 1 = VirtIO 1.0+ non-transitional modern device
-        func.set_class(class, subclass, 0x00, 0x01);
-        func.set_subsystem(0x1af4, 0x0040 + virtio_id);
-        func.set_interrupt(irq as u8, 1); // INTA#
-        func.set_bar64(VIRTIO_PCI_BAR_INDEX, bar_base, VIRTIO_PCI_BAR_SIZE);
-
-        // 1. MSI-X capability (cap_id = 0x11, 12 bytes)
-        let table_size_minus_1 = (MSIX_MAX_VECTORS as u16) - 1;
-        let mut msix_cap = [0u8; 12];
-        msix_cap[0] = 0x11;
-        msix_cap[2..4].copy_from_slice(&table_size_minus_1.to_le_bytes());
-        let table_bir = MSIX_TABLE_OFFSET | (VIRTIO_PCI_BAR_INDEX as u32);
-        let pba_bir = MSIX_PBA_OFFSET | (VIRTIO_PCI_BAR_INDEX as u32);
-        msix_cap[4..8].copy_from_slice(&table_bir.to_le_bytes());
-        msix_cap[8..12].copy_from_slice(&pba_bir.to_le_bytes());
-        let msix_cap_offset = func.add_capability(&msix_cap);
-
-        // 2. VirtIO PCI capabilities (cap_id = 0x09)
-        func.add_capability(&build_virtio_cap(
-            VIRTIO_PCI_CAP_COMMON_CFG,
-            VIRTIO_PCI_BAR_INDEX as u8,
-            COMMON_CFG_OFFSET,
-            COMMON_CFG_LEN,
-        ));
-
-        let mut notify_cap = [0u8; 20];
-        notify_cap[..16].copy_from_slice(&build_virtio_cap(
-            VIRTIO_PCI_CAP_NOTIFY_CFG,
-            VIRTIO_PCI_BAR_INDEX as u8,
-            NOTIFY_CFG_OFFSET,
-            NOTIFY_CFG_LEN,
-        ));
-        notify_cap[2] = 20; // cap_len = 20
-        notify_cap[16..20].copy_from_slice(&NOTIFY_OFF_MULTIPLIER.to_le_bytes());
-        func.add_capability(&notify_cap);
-
-        func.add_capability(&build_virtio_cap(
-            VIRTIO_PCI_CAP_ISR_CFG,
-            VIRTIO_PCI_BAR_INDEX as u8,
-            ISR_CFG_OFFSET,
-            ISR_CFG_LEN,
-        ));
-
-        func.add_capability(&build_virtio_cap(
-            VIRTIO_PCI_CAP_DEVICE_CFG,
-            VIRTIO_PCI_BAR_INDEX as u8,
-            DEVICE_CFG_OFFSET,
-            DEVICE_CFG_LEN,
-        ));
+        let (func, msix_cap_offset) =
+            init_virtio_pci_function(slot, bar_base, irq, class, subclass, virtio_id);
 
         let queues: Vec<VirtQueue> = device
             .queue_max_sizes()
@@ -302,10 +326,7 @@ impl VirtioPciDevice {
             .collect();
         let num_queues = queues.len();
         let queue_msix_vectors = vec![VIRTIO_MSI_NO_VECTOR; num_queues];
-        let mut msix_table = [MsixEntry::default(); MSIX_MAX_VECTORS];
-        for entry in &mut msix_table {
-            entry.vector_ctrl = 1; // Masked by default
-        }
+        let msix_table = default_msix_table();
         let mut msix_bindings = Vec::with_capacity(MSIX_MAX_VECTORS);
         msix_bindings.resize_with(MSIX_MAX_VECTORS, || None);
 

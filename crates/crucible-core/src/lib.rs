@@ -26,8 +26,9 @@ pub use console::{
     is_serial_ready, read_serial_log,
 };
 pub use disk::{
-    BackingFingerprint, attach_iso, create_sparse_qcow2, eject_iso, prepare_ovmf_vars,
-    recreate_ephemeral_overlay, verify_ephemeral_overlay,
+    BackingFingerprint, attach_iso, create_sparse_qcow2, create_sparse_raw, eject_iso,
+    is_qcow2_file, prepare_ovmf_vars, recreate_ephemeral_overlay, recreate_raw_overlay,
+    verify_ephemeral_overlay,
 };
 pub use display::{
     DbusDisplaySession, DisplayCommand, DisplayDmaBuf, DisplayDmaBufPlane, DisplayEvent, RgbaFrame,
@@ -52,7 +53,7 @@ pub use qmp::{QmpClient, QmpRunStatus, ScreenshotInfo, parse_ppm_p6};
 pub use supervisor::{
     ProcessIdentity, RuntimeState, VmLifecycleLock, VmSupervisor, cleanup_runtime_files,
     cleanup_stale_runtime, configure_detached_session, is_pid_alive, is_vm_running,
-    redirect_stdio_to_devnull, stop_running_vm,
+    redirect_stdio_to_devnull, stop_running_vm, vmm_control_command,
 };
 
 /// Default XDG application identifier used for `~/.local/share/crucible` and

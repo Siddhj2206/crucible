@@ -669,6 +669,17 @@ pub fn spawn_stop_vm(
             let rt = layout.runtime_paths(&vm)?;
             if force {
                 stop_running_vm(&rt, true)
+            } else if rt.vmm_socket().exists() {
+                crucible_core::vmm_control_command(
+                    &rt.vmm_socket(),
+                    "powerdown",
+                    std::time::Duration::from_secs(2),
+                )
+                .map(|_| ())
+                .map_err(|e| Error::Protocol {
+                    protocol: "vmm",
+                    message: e.to_string(),
+                })
             } else {
                 let mut qmp = QmpClient::connect(&rt.qmp_socket())?;
                 qmp.system_powerdown()
@@ -738,6 +749,17 @@ pub fn spawn_reset_vm(
                     });
                 }
                 Ok(())
+            } else if rt.vmm_socket().exists() {
+                crucible_core::vmm_control_command(
+                    &rt.vmm_socket(),
+                    "reset",
+                    std::time::Duration::from_secs(2),
+                )
+                .map(|_| ())
+                .map_err(|e| Error::Protocol {
+                    protocol: "vmm",
+                    message: e.to_string(),
+                })
             } else {
                 let mut qmp = QmpClient::connect(&rt.qmp_socket())?;
                 qmp.system_reset()

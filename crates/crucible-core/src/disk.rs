@@ -86,7 +86,81 @@ impl BackingFingerprint {
     }
 }
 
-/// Create a sparse `qcow2` disk image of `size_gib` GiB (for "Install from ISO").
+/// Returns `true` if `path` starts with the `qcow2` magic bytes (`QFI\xfb`).
+pub fn is_qcow2_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && magic == *b"QFI\xfb"
+}
+
+/// Create a sparse raw disk image of `size_gib` GiB (zero `qemu-img` dependency;
+/// allocates 0 host blocks until written).
+pub fn create_sparse_raw(disk_path: &Path, size_gib: u64) -> Result<()> {
+    if size_gib == 0 {
+        return Err(Error::Validation("disk size must be at least 1 GiB".into()));
+    }
+    if let Some(parent) = disk_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    }
+    let size_bytes = size_gib
+        .checked_mul(1024 * 1024 * 1024)
+        .ok_or_else(|| Error::Validation("disk size overflow".into()))?;
+    let file = File::create(disk_path).map_err(|e| Error::io(disk_path, e))?;
+    file.set_len(size_bytes)
+        .map_err(|e| Error::io(disk_path, e))?;
+    Ok(())
+}
+
+/// Create (or discard and recreate) a raw copy-on-write overlay cloned from
+/// `backing_path` via Linux `FICLONE` reflink (Btrfs/XFS) with automatic copy
+/// fallback, and persist its [`BackingFingerprint`] to `meta_path`.
+///
+/// If `backing_path` is a `.qcow2` image and `qemu_img` is provided, converts
+/// it to a raw overlay transparently; otherwise returns a clear validation error.
+pub fn recreate_raw_overlay(
+    backing_path: &Path,
+    overlay_path: &Path,
+    meta_path: &Path,
+    qemu_img: Option<&Path>,
+) -> Result<BackingFingerprint> {
+    let fingerprint = BackingFingerprint::compute(backing_path)?;
+
+    if overlay_path.exists() {
+        fs::remove_file(overlay_path).map_err(|e| Error::io(overlay_path, e))?;
+    }
+    if let Some(parent) = overlay_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    }
+
+    if is_qcow2_file(&fingerprint.path) {
+        let Some(qemu_img_bin) = qemu_img else {
+            return Err(Error::Validation(format!(
+                "backing disk '{}' is qcow2, which native crucible-vmm cannot open without qemu-img conversion (convert to raw or set CRUCIBLE_ENGINE=qemu)",
+                backing_path.display()
+            )));
+        };
+        run_qemu_img(
+            qemu_img_bin,
+            &[
+                "convert",
+                "-O",
+                "raw",
+                &fingerprint.path.display().to_string(),
+                &overlay_path.display().to_string(),
+            ],
+        )?;
+    } else {
+        crucible_vmm::virtio::blk::clone_disk_reflink(&fingerprint.path, overlay_path)
+            .map_err(|e| Error::io(overlay_path, std::io::Error::other(e.to_string())))?;
+    }
+
+    fingerprint.save(meta_path)?;
+    Ok(fingerprint)
+}
+
+/// Create a sparse `qcow2` disk image of `size_gib` GiB (for legacy QEMU engine).
 pub fn create_sparse_qcow2(qemu_img: &Path, disk_path: &Path, size_gib: u64) -> Result<()> {
     if size_gib == 0 {
         return Err(Error::Validation("disk size must be at least 1 GiB".into()));

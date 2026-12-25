@@ -7,7 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::config::{CreationMode, VmConfig};
-use crate::disk::{attach_iso, create_sparse_qcow2, eject_iso};
+use crate::disk::{attach_iso, create_sparse_qcow2, create_sparse_raw, eject_iso};
 use crate::error::{Error, Result};
 use crate::guest::exec_in_guest;
 use crate::paths::{StorageLayout, VmPaths};
@@ -41,18 +41,30 @@ pub fn create_vm(
     let setup_res = (|| -> Result<()> {
         match cfg.mode {
             CreationMode::InstallFromIso => {
-                let disk_path = vm_paths.disk_file();
+                let use_qemu = std::env::var("CRUCIBLE_ENGINE")
+                    .ok()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("qemu"))
+                    || !cfg.extra_qemu_args.is_empty();
+                let disk_path = if use_qemu {
+                    vm_paths.disk_file()
+                } else {
+                    vm_paths.raw_disk_file()
+                };
                 if disk_path.exists() {
                     return Err(Error::VmAlreadyExists(cfg.name.clone()));
                 }
                 cfg.disk = Some(disk_path.clone());
                 cfg.validate_for_creation()?;
-                let caps = HostCapabilities::probe();
-                let qemu_img = caps
-                    .qemu_img
-                    .as_ref()
-                    .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
-                create_sparse_qcow2(&qemu_img.path, &disk_path, disk_gib)?;
+                if use_qemu {
+                    let caps = HostCapabilities::probe();
+                    let qemu_img = caps
+                        .qemu_img
+                        .as_ref()
+                        .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
+                    create_sparse_qcow2(&qemu_img.path, &disk_path, disk_gib)?;
+                } else {
+                    create_sparse_raw(&disk_path, disk_gib)?;
+                }
             }
             CreationMode::BootDiskImage | CreationMode::LiveIso => {
                 cfg.validate_for_creation()?;

@@ -130,6 +130,8 @@ pub struct VmSpec {
     pub enable_gpu: bool,
     /// Enable 3D acceleration (Virgl2 OpenGL + Vulkan Venus + DMA-BUF) when `enable_gpu` is true.
     pub enable_3d: bool,
+    /// Allow Vulkan Venus tiers when `enable_3d` is true (`false` forces Virgl2/OpenGL-only).
+    pub allow_venus: bool,
     /// Enable `virtio-snd` audio output wired to host PipeWire.
     pub enable_audio: bool,
     pub display_size: (u32, u32),
@@ -137,6 +139,8 @@ pub struct VmSpec {
     pub cdrom_iso: Option<PathBuf>,
     /// Optional `display.sock` path (`AF_UNIX` `SOCK_SEQPACKET`) for Triton GUI.
     pub display_socket: Option<PathBuf>,
+    /// Optional `serial.log` path to tee COM1 guest console output to disk.
+    pub serial_log: Option<PathBuf>,
     /// Optional `passt --vhost-user` socket path (`virtio-net`).
     pub vhost_net_socket: Option<PathBuf>,
     /// Optional VM name used to derive a stable guest MAC address.
@@ -290,6 +294,23 @@ impl VmmControlHandle {
             let _ = self.platform.irqs.pulse_irq(COM1_IRQ);
         }
     }
+
+    /// Triggers a graceful guest ACPI power-button press (`PM1_STS.PWRBTN_STS` + SCI GSI 9).
+    pub fn request_power_button(&self) {
+        let _enabled = self
+            .platform
+            .acpi_pm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trigger_power_button();
+        // Always pulse SCI (GSI 9) so ACPI guests that poll/handle PWRBTN_STS receive it.
+        let _ = self.platform.irqs.pulse_irq(9);
+    }
+
+    /// Returns a snapshot of the current 2D RGBA8888 framebuffer `(w, h, generation, pixels)`.
+    pub fn snapshot_rgba(&self) -> (u32, u32, u64, Vec<u8>) {
+        self.platform.surface.snapshot_rgba()
+    }
 }
 
 /// Crucible's multi-vCPU native Rust KVM Virtual Machine Monitor runtime.
@@ -423,6 +444,7 @@ impl VmmMachine {
                 kvm_slots: Arc::new(KvmSlotManager::new(Arc::clone(&vm))),
                 shm_base_gpa: Arc::clone(&shm_gpa_tracker),
                 shm_size: GPU_SHM_BAR_SIZE,
+                allow_venus: spec.allow_venus,
             });
 
             let (mut gpu, gpu_handle) = VirtioGpu::new_with_options(
@@ -675,10 +697,26 @@ impl VmmMachine {
             }
         }
 
-        let serial = if std::env::var_os("CRUCIBLE_SERIAL_STDERR").is_some() {
-            Serial16550::new().with_tx_callback(|b| {
+        let serial_stderr = std::env::var_os("CRUCIBLE_SERIAL_STDERR").is_some();
+        let serial_log_file = spec.serial_log.as_ref().and_then(|p| {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .ok()
+                .map(Mutex::new)
+        });
+        let serial = if serial_stderr || serial_log_file.is_some() {
+            Serial16550::new().with_tx_callback(move |b| {
                 use std::io::Write as _;
-                let _ = std::io::stderr().write_all(&[b]);
+                if serial_stderr {
+                    let _ = std::io::stderr().write_all(&[b]);
+                }
+                if let Some(f) = &serial_log_file
+                    && let Ok(mut file) = f.lock()
+                {
+                    let _ = file.write_all(&[b]);
+                }
             })
         } else {
             Serial16550::new()
@@ -726,6 +764,20 @@ impl VmmMachine {
 
     pub fn has_venus(&self) -> bool {
         self.gpu_venus_active
+    }
+
+    /// Prevents `Drop` from sending `PTM_SHUTDOWN` to `swtpm` (used before guest reboot
+    /// so the supervisor's `swtpm` daemon stays alive for the next boot iteration).
+    pub fn preserve_tpm_on_drop(&self) {
+        if let Some(tpm) = self
+            .platform
+            .tpm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            tpm.set_shutdown_on_drop(false);
+        }
     }
 
     pub fn control_handle(&self) -> VmmControlHandle {
@@ -1237,11 +1289,13 @@ mod tests {
             enable_rng: false,
             enable_gpu: false,
             enable_3d: false,
+            allow_venus: true,
             enable_audio: false,
             display_size: (1280, 720),
             disks: Vec::new(),
             cdrom_iso: None,
             display_socket: None,
+            serial_log: None,
             vhost_net_socket: None,
             vm_name: None,
             shared_fs: Vec::new(),
@@ -1278,11 +1332,13 @@ mod tests {
             enable_rng: true,
             enable_gpu: false,
             enable_3d: false,
+            allow_venus: true,
             enable_audio: false,
             display_size: (1280, 720),
             disks: Vec::new(),
             cdrom_iso: None,
             display_socket: None,
+            serial_log: None,
             vhost_net_socket: None,
             vm_name: None,
             shared_fs: Vec::new(),
@@ -1343,11 +1399,13 @@ mod tests {
             enable_rng: true,
             enable_gpu: true,
             enable_3d: true,
+            allow_venus: true,
             enable_audio: true,
             display_size: (1280, 720),
             disks: Vec::new(),
             cdrom_iso: find_host_iso(),
             display_socket: Some(dir.path().join("display.sock")),
+            serial_log: None,
             vhost_net_socket: None,
             vm_name: Some("ovmf-test".into()),
             shared_fs: Vec::new(),
@@ -1455,11 +1513,13 @@ mod tests {
             enable_rng: true,
             enable_gpu: true,
             enable_3d: false,
+            allow_venus: false,
             enable_audio: false,
             display_size: (1280, 720),
             disks: Vec::new(),
             cdrom_iso: None,
             display_socket: None,
+            serial_log: None,
             vhost_net_socket: None,
             vm_name: Some("ovmf-secboot-test".into()),
             shared_fs: Vec::new(),

@@ -210,6 +210,14 @@ impl AcpiPm {
         }
     }
 
+    /// Asserts `PM1_STS.PWRBTN_STS` (bit 8) to signal an ACPI power button press.
+    /// Returns `true` if `PWRBTN_EN` (bit 8) is enabled so the caller should pulse SCI (GSI 9).
+    pub fn trigger_power_button(&mut self) -> bool {
+        const PWRBTN_BIT: u16 = 1 << 8;
+        self.pm1_sts |= PWRBTN_BIT;
+        (self.pm1_en & PWRBTN_BIT) != 0
+    }
+
     pub fn read(&self, port: u16, data: &mut [u8]) -> bool {
         if port == ACPI_PM_IO_BASE {
             let val = u32::from(self.pm1_sts) | (u32::from(self.pm1_en) << 16);
@@ -563,21 +571,41 @@ impl FwCfg {
         }
 
         let mut status = 0u32;
+        const MAX_FW_CFG_DMA_LEN: usize = 16 * 1024 * 1024;
         if (control & FW_CFG_DMA_CTL_READ) != 0 {
-            let item = self.current_item_bytes();
-            let mut out = vec![0u8; length];
-            for (i, dst) in out.iter_mut().enumerate() {
-                *dst = item.get(self.offset + i).copied().unwrap_or(0);
-            }
-            self.offset = self.offset.saturating_add(length);
-            if mem.write_slice(address, &out).is_err() {
+            if length > MAX_FW_CFG_DMA_LEN {
                 status |= FW_CFG_DMA_CTL_ERROR;
+            } else {
+                // Reading `etc/smi/features-ok` finalizes SMI feature negotiation; lock
+                // `etc/smi/requested-features` so post-boot OS code cannot disable broadcast SMI.
+                let is_smi_features_ok = self
+                    .files
+                    .iter()
+                    .any(|f| f.selector == self.selector && f.name == "etc/smi/features-ok");
+                let item = self.current_item_bytes();
+                let mut out = vec![0u8; length];
+                for (i, dst) in out.iter_mut().enumerate() {
+                    *dst = item.get(self.offset + i).copied().unwrap_or(0);
+                }
+                self.offset = self.offset.saturating_add(length);
+                if mem.write_slice(address, &out).is_err() {
+                    status |= FW_CFG_DMA_CTL_ERROR;
+                } else if is_smi_features_ok
+                    && let Some(req_file) = self
+                        .files
+                        .iter_mut()
+                        .find(|f| f.name == "etc/smi/requested-features")
+                {
+                    req_file.writable = false;
+                }
             }
         } else if (control & FW_CFG_DMA_CTL_SKIP) != 0 {
             self.offset = self.offset.saturating_add(length);
         } else if (control & FW_CFG_DMA_CTL_WRITE) != 0 {
             let mut wrote_smi_req = None;
-            if let Some(file) = self
+            if length > MAX_FW_CFG_DMA_LEN {
+                status |= FW_CFG_DMA_CTL_ERROR;
+            } else if let Some(file) = self
                 .files
                 .iter_mut()
                 .find(|f| f.selector == self.selector && f.writable)

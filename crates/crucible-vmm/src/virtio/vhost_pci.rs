@@ -22,42 +22,20 @@ use crate::error::{Result, VmmError};
 use crate::kvm::IrqRouter;
 use crate::memory::GuestMemory;
 use crate::pci::{PciEndpoint, PciFunction};
-use crate::virtio::pci::{VIRTIO_PCI_BAR_INDEX, VIRTIO_PCI_BAR_SIZE};
+use crate::virtio::pci::{
+    COMMON_CFG_LEN, COMMON_CFG_OFFSET, DEVICE_CFG_LEN, DEVICE_CFG_OFFSET, ISR_CFG_LEN,
+    ISR_CFG_OFFSET, MSIX_MAX_VECTORS, MSIX_PBA_OFFSET, MSIX_TABLE_OFFSET, MsixEntry,
+    NOTIFY_CFG_OFFSET, NOTIFY_OFF_MULTIPLIER, VIRTIO_MSI_NO_VECTOR, VIRTIO_PCI_BAR_INDEX,
+    VIRTIO_PCI_BAR_SIZE, default_msix_table, init_virtio_pci_function,
+};
 use crate::virtio::{
     VIRTIO_DEVICE_FS, VIRTIO_DEVICE_NET, VIRTIO_DEVICE_VSOCK, VIRTIO_F_VERSION_1, VirtQueue,
 };
 
-const COMMON_CFG_OFFSET: u32 = 0x0000;
-const COMMON_CFG_LEN: u32 = 0x1000;
-const NOTIFY_CFG_OFFSET: u32 = 0x1000;
-const NOTIFY_CFG_LEN: u32 = 0x1000;
-const NOTIFY_OFF_MULTIPLIER: u32 = 4;
-const ISR_CFG_OFFSET: u32 = 0x2000;
-const ISR_CFG_LEN: u32 = 0x1000;
-const DEVICE_CFG_OFFSET: u32 = 0x3000;
-const DEVICE_CFG_LEN: u32 = 0x1000;
-const MSIX_TABLE_OFFSET: u32 = 0x4000;
-const MSIX_PBA_OFFSET: u32 = 0x5000;
-const MSIX_MAX_VECTORS: usize = 16;
-
-const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
-const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
-const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
-const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
-
-const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 const VIRTIO_STATUS_DRIVER_OK: u8 = 0x04;
 const VHOST_USER_F_PROTOCOL_FEATURES: u64 = 1 << 30;
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
-
-#[derive(Debug, Default, Clone, Copy)]
-struct MsixEntry {
-    msg_addr_lo: u32,
-    msg_addr_hi: u32,
-    msg_data: u32,
-    vector_ctrl: u32,
-}
 
 struct RegisteredIoevent {
     mmio_addr: u64,
@@ -268,57 +246,12 @@ impl VhostPciDevice {
         backend: VhostBackendKind,
     ) -> Self {
         let virtio_id = device_id as u16;
-        let mut func = PciFunction::new(0, slot, 0, 0x1af4, 0x1040 + virtio_id);
-        func.set_class(class, subclass, 0x00, 0x01);
-        func.set_subsystem(0x1af4, 0x0040 + virtio_id);
-        func.set_interrupt(irq as u8, 1);
-        func.set_bar64(VIRTIO_PCI_BAR_INDEX, bar_base, VIRTIO_PCI_BAR_SIZE);
-
-        let table_size_minus_1 = (MSIX_MAX_VECTORS as u16) - 1;
-        let mut msix_cap = [0u8; 12];
-        msix_cap[0] = 0x11;
-        msix_cap[2..4].copy_from_slice(&table_size_minus_1.to_le_bytes());
-        let table_bir = MSIX_TABLE_OFFSET | (VIRTIO_PCI_BAR_INDEX as u32);
-        let pba_bir = MSIX_PBA_OFFSET | (VIRTIO_PCI_BAR_INDEX as u32);
-        msix_cap[4..8].copy_from_slice(&table_bir.to_le_bytes());
-        msix_cap[8..12].copy_from_slice(&pba_bir.to_le_bytes());
-        let msix_cap_offset = func.add_capability(&msix_cap);
-
-        func.add_capability(&build_virtio_cap(
-            VIRTIO_PCI_CAP_COMMON_CFG,
-            VIRTIO_PCI_BAR_INDEX as u8,
-            COMMON_CFG_OFFSET,
-            COMMON_CFG_LEN,
-        ));
-        let mut notify_cap = [0u8; 20];
-        notify_cap[..16].copy_from_slice(&build_virtio_cap(
-            VIRTIO_PCI_CAP_NOTIFY_CFG,
-            VIRTIO_PCI_BAR_INDEX as u8,
-            NOTIFY_CFG_OFFSET,
-            NOTIFY_CFG_LEN,
-        ));
-        notify_cap[2] = 20;
-        notify_cap[16..20].copy_from_slice(&NOTIFY_OFF_MULTIPLIER.to_le_bytes());
-        func.add_capability(&notify_cap);
-        func.add_capability(&build_virtio_cap(
-            VIRTIO_PCI_CAP_ISR_CFG,
-            VIRTIO_PCI_BAR_INDEX as u8,
-            ISR_CFG_OFFSET,
-            ISR_CFG_LEN,
-        ));
-        func.add_capability(&build_virtio_cap(
-            VIRTIO_PCI_CAP_DEVICE_CFG,
-            VIRTIO_PCI_BAR_INDEX as u8,
-            DEVICE_CFG_OFFSET,
-            DEVICE_CFG_LEN,
-        ));
+        let (func, msix_cap_offset) =
+            init_virtio_pci_function(slot, bar_base, irq, class, subclass, virtio_id);
 
         let queues: Vec<VirtQueue> = queue_sizes.iter().map(|&s| VirtQueue::new(s)).collect();
         let nq = queues.len();
-        let mut msix_table = [MsixEntry::default(); MSIX_MAX_VECTORS];
-        for e in &mut msix_table {
-            e.vector_ctrl = 1;
-        }
+        let msix_table = default_msix_table();
         let mut ioevents = Vec::with_capacity(nq);
         ioevents.resize_with(nq, || None);
         let mut call_fds = Vec::with_capacity(nq);
@@ -890,17 +823,6 @@ fn copy_cfg(cfg: &[u8], offset: u64, data: &mut [u8]) {
     for (i, dst) in data.iter_mut().enumerate() {
         *dst = cfg.get(off + i).copied().unwrap_or(0);
     }
-}
-
-fn build_virtio_cap(cfg_type: u8, bar: u8, offset: u32, length: u32) -> [u8; 16] {
-    let mut cap = [0u8; 16];
-    cap[0] = 0x09;
-    cap[2] = 16;
-    cap[3] = cfg_type;
-    cap[4] = bar;
-    cap[8..12].copy_from_slice(&offset.to_le_bytes());
-    cap[12..16].copy_from_slice(&length.to_le_bytes());
-    cap
 }
 
 /// Derives a deterministic locally-administered unicast MAC (`52:54:00:xx:xx:xx`) from a VM name.

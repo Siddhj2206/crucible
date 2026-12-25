@@ -479,10 +479,9 @@ pub fn query_vm_status(name: &str, runtime: &RuntimePaths) -> Result<VmStatus> {
             (st, size)
         }
         Err(_) => {
-            // Native `crucible-vmm` exposes a SEQPACKET `display.sock` instead of QEMU's `qmp.sock`.
-            // `rt_state` was already verified alive above, and `state.json` is written only after
-            // `display.sock` is listening.
-            if runtime.display_socket().exists() {
+            // Native `crucible-vmm` exposes `vmm.sock` (and `display.sock` when graphical)
+            // instead of QEMU's `qmp.sock`. `rt_state` was already verified alive above.
+            if runtime.vmm_socket().exists() || runtime.display_socket().exists() {
                 ("running".into(), None)
             } else {
                 ("starting".into(), None)
@@ -522,7 +521,7 @@ fn decode_b64_field(val: &Value, key: &str) -> String {
 
 /// Wait for `duration` using a Linux `timerfd` + `poll` (event-driven kernel
 /// timer for QGA `guest-exec-status` backoff, never `std::thread::sleep`).
-fn wait_timerfd(duration: Duration) {
+pub(crate) fn wait_timerfd(duration: Duration) {
     #[allow(
         unsafe_code,
         reason = "timerfd_create creates a kernel timer fd for non-busy waiting"

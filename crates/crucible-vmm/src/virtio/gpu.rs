@@ -152,6 +152,7 @@ pub struct Gpu3dConfig {
     pub kvm_slots: Arc<KvmSlotManager>,
     pub shm_base_gpa: Arc<AtomicU64>,
     pub shm_size: u64,
+    pub allow_venus: bool,
 }
 
 /// Shared `memfd` backing store for zero-copy 2D scanout delivery over `SCM_RIGHTS`.
@@ -285,6 +286,9 @@ pub struct VirtioGpu {
     width: u32,
     height: u32,
     events_read: u32,
+    // `virgl` MUST be dropped before `resources_3d` so `virgl_renderer_cleanup`
+    // finishes while every `GpuResource3D._iovecs` backing slice is still alive.
+    virgl: Option<VirglRenderer>,
     resources_2d: HashMap<u32, GpuResource2D>,
     resources_3d: HashMap<u32, GpuResource3D>,
     total_resource_bytes: usize,
@@ -296,7 +300,6 @@ pub struct VirtioGpu {
     event_sink: Option<GpuEventSink>,
     pending_resize: Arc<Mutex<Option<(u32, u32)>>>,
     wake_fd: Arc<EventFd>,
-    virgl: Option<VirglRenderer>,
     gpu_3d: Option<Gpu3dConfig>,
     pending_fences: Vec<PendingFence>,
     trace_gpu: bool,
@@ -305,6 +308,8 @@ pub struct VirtioGpu {
 impl Drop for VirtioGpu {
     fn drop(&mut self) {
         self.unmap_all_blobs();
+        // Explicitly tear down `virglrenderer` before `resources_3d` drops its `SendIovecs`.
+        self.virgl = None;
     }
 }
 
@@ -342,8 +347,8 @@ impl VirtioGpu {
             pending_resize: Arc::clone(&pending_resize),
             wake_fd: Arc::clone(&wake_fd),
         };
-        let virgl = if gpu_3d.is_some() {
-            VirglRenderer::try_init(Arc::clone(&wake_fd))
+        let virgl = if let Some(cfg) = &gpu_3d {
+            VirglRenderer::try_init_with_options(Arc::clone(&wake_fd), cfg.allow_venus)
         } else {
             None
         };
@@ -797,6 +802,16 @@ impl VirtioGpu {
                         res.fourcc = virtio_format_to_fourcc(format);
                         res.stride = stride0;
                         res.offset = offset0;
+                        self.surface.record_damage(
+                            width,
+                            height,
+                            vec![DamageRect {
+                                x: 0,
+                                y: 0,
+                                width,
+                                height,
+                            }],
+                        );
                         let _ = self.export_and_emit_dmabuf(res_id);
                     }
                 }
@@ -1052,18 +1067,26 @@ impl VirtioGpu {
                         self.sync_scanout_memfd(rw_full, rh_full, &pixels, rect);
                     }
                     make_hdr(RESP_OK_NODATA, 0)
-                } else if self.resources_3d.contains_key(&res_id) {
+                } else if let Some(res) = self.resources_3d.get(&res_id) {
                     is_3d_cmd = true;
                     if res_id == self.scanout_resource_id {
-                        if self.scanout_dmabuf_exported_id != Some(res_id) {
-                            let _ = self.export_and_emit_dmabuf(res_id);
-                        }
-                        self.emit(GpuDisplayEvent::Damage(DamageRect {
+                        let rect = DamageRect {
                             x: rx,
                             y: ry,
                             width: rw,
                             height: rh,
-                        }));
+                        };
+                        let sw = if res.width > 0 { res.width } else { self.width };
+                        let sh = if res.height > 0 {
+                            res.height
+                        } else {
+                            self.height
+                        };
+                        self.surface.record_damage(sw, sh, vec![rect]);
+                        if self.scanout_dmabuf_exported_id != Some(res_id) {
+                            let _ = self.export_and_emit_dmabuf(res_id);
+                        }
+                        self.emit(GpuDisplayEvent::Damage(rect));
                     }
                     make_hdr(RESP_OK_NODATA, 0)
                 } else {
@@ -1158,12 +1181,20 @@ impl VirtioGpu {
     }
 
     fn handle_map_blob(&mut self, res_id: u32, offset: u64) -> Vec<u8> {
-        let (Some(virgl), Some(cfg)) = (&self.virgl, &self.gpu_3d) else {
-            return make_hdr(RESP_ERR_UNSPEC, 0);
-        };
         if !self.resources_3d.contains_key(&res_id) {
             return make_hdr(RESP_ERR_INVALID_RESOURCE_ID, 0);
         }
+        // Unmap any existing KVM slot + virgl mapping before replacing it.
+        if self
+            .resources_3d
+            .get(&res_id)
+            .is_some_and(|r| r.mapped_blob.is_some())
+        {
+            self.unmap_blob_resource(res_id);
+        }
+        let (Some(virgl), Some(cfg)) = (&self.virgl, &self.gpu_3d) else {
+            return make_hdr(RESP_ERR_UNSPEC, 0);
+        };
         let shm_base = cfg.shm_base_gpa.load(Ordering::Acquire);
         if shm_base == 0 || (offset & 0xfff) != 0 || offset >= cfg.shm_size {
             return make_hdr(RESP_ERR_INVALID_PARAMETER, 0);

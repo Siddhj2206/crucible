@@ -197,14 +197,24 @@ impl VmPaths {
         self.dir.join("vm.toml")
     }
 
-    /// Default path to the VM's primary `qcow2` disk.
+    /// Default path to the VM's primary `qcow2` disk (legacy QEMU engine).
     pub fn disk_file(&self) -> PathBuf {
         self.dir.join("disk.qcow2")
     }
 
-    /// Path to the VM's persistent `qcow2` overlay disk (for `boot-disk-image`).
+    /// Default path to the VM's primary sparse raw disk image (native `crucible-vmm`).
+    pub fn raw_disk_file(&self) -> PathBuf {
+        self.dir.join("disk.img")
+    }
+
+    /// Path to the VM's persistent `qcow2` overlay disk (legacy QEMU engine).
     pub fn overlay_file(&self) -> PathBuf {
         self.dir.join("overlay.qcow2")
+    }
+
+    /// Path to the VM's persistent raw CoW overlay disk (native `crucible-vmm`).
+    pub fn raw_overlay_file(&self) -> PathBuf {
+        self.dir.join("overlay.img")
     }
 
     /// Metadata file for the persistent `boot-disk-image` overlay.
@@ -285,9 +295,14 @@ impl RuntimePaths {
         self.dir.join("qemu.pid")
     }
 
-    /// Disposable `qcow2` overlay for `--ephemeral` or direct-image runs.
+    /// Disposable `qcow2` overlay for `--ephemeral` or direct-image runs (legacy QEMU engine).
     pub fn ephemeral_overlay_file(&self) -> PathBuf {
         self.dir.join("ephemeral-overlay.qcow2")
+    }
+
+    /// Disposable raw CoW overlay for `--ephemeral` or direct-image runs (native `crucible-vmm`).
+    pub fn ephemeral_raw_overlay_file(&self) -> PathBuf {
+        self.dir.join("ephemeral-overlay.img")
     }
 
     /// Metadata file for disposable ephemeral backing-file tracking.

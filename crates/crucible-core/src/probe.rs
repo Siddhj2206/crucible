@@ -395,11 +395,14 @@ impl HostCapabilities {
                 "/dev/kvm is not read/write accessible: add your user to the 'kvm' group".into(),
             );
         }
-        if self.qemu.is_none() {
+        let use_qemu = env::var("CRUCIBLE_ENGINE")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("qemu"));
+        if use_qemu && self.qemu.is_none() {
             out.push("qemu-system-x86_64 not found in PATH".into());
         }
-        if self.qemu_img.is_none() {
-            out.push("qemu-img not found in PATH: disk and overlay creation will fail".into());
+        if use_qemu && self.qemu_img.is_none() {
+            out.push("qemu-img not found in PATH: qcow2 disk creation will fail".into());
         }
         if self.ovmf.is_none() && self.ovmf_secure_boot.is_none() {
             out.push("OVMF/EDK2 UEFI firmware for x86_64 not found".into());
@@ -432,7 +435,7 @@ fn probe_kvm(path: &Path) -> KvmStatus {
 }
 
 fn is_flatpak() -> bool {
-    env::var_os("FLATPAK_ID").is_some()
+    Path::new("/.flatpak-info").exists() || env::var_os("FLATPAK_ID").is_some()
 }
 
 fn find_binary(name: &str, extra_paths: &[&str]) -> Option<PathBuf> {
@@ -497,6 +500,32 @@ fn probe_passt_vhost_user(passt_path: Option<&Path>) -> bool {
 
 fn probe_graphics(qemu_path: Option<&Path>) -> GraphicsCapabilities {
     let render_node_accessible = has_accessible_render_node();
+    let use_qemu = env::var("CRUCIBLE_ENGINE")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("qemu"));
+
+    if !use_qemu {
+        // Native `crucible-vmm` probes `libvirglrenderer.so.1`, `/dev/dri/renderD*`,
+        // and host Vulkan ICDs directly — zero QEMU subprocesses required.
+        let virgl = render_node_accessible && has_virglrenderer_lib();
+        let venus = virgl && has_vulkan_icd();
+        let recommended = if venus {
+            GraphicsBackend::Venus
+        } else if virgl {
+            GraphicsBackend::Virgl
+        } else {
+            GraphicsBackend::Safe2d
+        };
+        return GraphicsCapabilities {
+            venus,
+            drm_native_context: false,
+            virgl,
+            render_node_accessible,
+            display_backends: vec!["crucible-native".into()],
+            recommended,
+        };
+    }
+
     let Some(qemu) = qemu_path else {
         return GraphicsCapabilities::from_qemu_probe_with_render_node(
             None,
@@ -528,6 +557,50 @@ fn probe_graphics(qemu_path: Option<&Path>) -> GraphicsCapabilities {
         display_help.as_deref(),
         render_node_accessible,
     )
+}
+
+fn has_virglrenderer_lib() -> bool {
+    if let Some(ld) = env::var_os("LD_LIBRARY_PATH") {
+        for dir in env::split_paths(&ld) {
+            if dir.join("libvirglrenderer.so.1").is_file() {
+                return true;
+            }
+        }
+    }
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/app/lib"),
+        PathBuf::from("/usr/lib64"),
+        PathBuf::from("/lib64"),
+        PathBuf::from("/usr/lib/x86_64-linux-gnu"),
+        PathBuf::from("/usr/lib"),
+        PathBuf::from("/run/current-system/sw/lib"),
+    ];
+    if let Some(home) = env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".nix-profile/lib"));
+    }
+    dirs.into_iter()
+        .any(|d| d.join("libvirglrenderer.so.1").is_file())
+}
+
+fn has_vulkan_icd() -> bool {
+    if env::var_os("VK_ICD_FILENAMES").is_some() || env::var_os("VK_DRIVER_FILES").is_some() {
+        return true;
+    }
+    let dirs = [
+        "/usr/share/vulkan/icd.d",
+        "/etc/vulkan/icd.d",
+        "/run/opengl-driver/share/vulkan/icd.d",
+        "/usr/lib/x86_64-linux-gnu/GL/vulkan/icd.d",
+        "/usr/lib/x86_64-linux-gnu/GL/default/share/vulkan/icd.d",
+    ];
+    dirs.iter().any(|d| {
+        fs::read_dir(d)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+    })
 }
 
 fn has_accessible_render_node() -> bool {
@@ -589,6 +662,11 @@ fn discover_ovmf_variants(
 
     if let Some(ref share) = qemu_share {
         descriptor_dirs.push(share.join("firmware"));
+    }
+
+    if let Some(home) = env::var_os("HOME") {
+        let nix_qemu = PathBuf::from(home).join(".nix-profile/share/qemu");
+        descriptor_dirs.push(nix_qemu.join("firmware"));
     }
 
     descriptor_dirs.push(PathBuf::from("/etc/qemu/firmware"));
@@ -671,6 +749,34 @@ fn discover_ovmf_variants(
         if secure_boot.is_none() {
             let code_path = share.join("edk2-x86_64-secure-code.fd");
             let vars_path = share.join("edk2-i386-vars.fd");
+            if code_path.is_file() && vars_path.is_file() {
+                secure_boot = Some(OvmfFirmware {
+                    code: code_path,
+                    vars_template: vars_path,
+                    secure_boot: true,
+                    enrolled_keys: false,
+                });
+            }
+        }
+    }
+
+    if let Some(home) = env::var_os("HOME") {
+        let nix_share = PathBuf::from(home).join(".nix-profile/share/qemu");
+        if standard.is_none() {
+            let code_path = nix_share.join("edk2-x86_64-code.fd");
+            let vars_path = nix_share.join("edk2-i386-vars.fd");
+            if code_path.is_file() && vars_path.is_file() {
+                standard = Some(OvmfFirmware {
+                    code: code_path,
+                    vars_template: vars_path,
+                    secure_boot: false,
+                    enrolled_keys: false,
+                });
+            }
+        }
+        if secure_boot.is_none() {
+            let code_path = nix_share.join("edk2-x86_64-secure-code.fd");
+            let vars_path = nix_share.join("edk2-i386-vars.fd");
             if code_path.is_file() && vars_path.is_file() {
                 secure_boot = Some(OvmfFirmware {
                     code: code_path,

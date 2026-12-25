@@ -116,8 +116,9 @@ impl PciEndpoint for Q35HostBridge {
         if aligned == MCH_EXT_TSEG_MBYTES {
             if self.smm.is_some() && !self.is_locked() {
                 let req = (val & 0xffff) as u16;
-                // OVMF probes extended TSEG support by writing 0xFFFF and reading it back.
-                self.ext_tseg_mbytes = if req == 0xffff { req } else { req.min(64) };
+                // OVMF probes extended TSEG support by writing 0xFFFF (`EXT_TSEG_MBYTES_QUERY`)
+                // and reading back the max supported MiB (< 0xFFFF).
+                self.ext_tseg_mbytes = if req == 0xffff { 64 } else { req.min(64) };
             }
             let cur = self.func.read_u32(aligned);
             self.func.write_u32_raw(
@@ -197,7 +198,7 @@ impl PciEndpoint for Ich9LpcBridge {
         let aligned = offset & !3;
         if aligned == ICH9_LPC_GEN_PMCON_1 {
             let cur = self.func.read_u32(aligned);
-            // SMI_LOCK (bit 1) is write-once until reset.
+            // SMI_LOCK (bit 4) is write-once until reset.
             let mut next = val;
             if (cur as u16 & ICH9_LPC_SMI_LOCK) != 0 {
                 next |= u32::from(ICH9_LPC_SMI_LOCK);

@@ -272,6 +272,12 @@ pub enum Command {
         /// Disable 3D acceleration and use safe 2D VirtIO-GPU.
         #[arg(long)]
         safe_2d: bool,
+        /// Force Virgl2/OpenGL-only 3D (disable Vulkan Venus tiers).
+        #[arg(long)]
+        virgl_only: bool,
+        /// Run headless without VirtIO-GPU, display.sock, or audio.
+        #[arg(long)]
+        headless: bool,
         /// Run under `VmSupervisor` (skip re-acquiring lifecycle lock and state.json writes).
         #[arg(long, hide = true)]
         supervised: bool,
@@ -417,6 +423,8 @@ fn run_command(cli: Cli) -> crucible_core::Result<u8> {
             shares,
             vsock_cid,
             safe_2d,
+            virgl_only,
+            headless,
             supervised,
         } => cmd_vmm_worker(VmmWorkerArgs {
             vm,
@@ -432,6 +440,8 @@ fn run_command(cli: Cli) -> crucible_core::Result<u8> {
             shares,
             vsock_cid,
             safe_2d,
+            virgl_only,
+            headless,
             supervised,
         }),
     }
@@ -853,34 +863,62 @@ fn cmd_run(
     };
 
     // 4. Prepare effective disk:
-    //    - Ephemeral runs ALWAYS use a separate disposable overlay in runtime dir,
-    //      preserving any persistent overlay in `~/.local/share/crucible/vms/<name>/`.
-    //    - Persistent BootDiskImage runs verify the persistent overlay and refuse
-    //      to silently overwrite it if the backing image changed (`Error::StaleOverlay`).
+    //    - Native `crucible-vmm` uses sparse raw images and Linux `FICLONE` reflink
+    //      overlays (`*.img`), requiring zero `qemu-img` dependency.
+    //    - Legacy `CRUCIBLE_ENGINE=qemu` uses `qcow2` overlays via `qemu-img`.
+    let use_qemu = env::var("CRUCIBLE_ENGINE")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("qemu"))
+        || !cfg.extra_qemu_args.is_empty();
     let effective_disk = if let Some(backing) = &cfg.disk {
         if is_ephemeral {
-            let qemu_img = caps
-                .qemu_img
-                .as_ref()
-                .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
-            let overlay_path = rt_paths.ephemeral_overlay_file();
-            let meta_path = rt_paths.ephemeral_meta_file();
-            recreate_ephemeral_overlay(&qemu_img.path, backing, &overlay_path, &meta_path)?;
-            Some(overlay_path)
+            if use_qemu {
+                let qemu_img = caps
+                    .qemu_img
+                    .as_ref()
+                    .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
+                let overlay_path = rt_paths.ephemeral_overlay_file();
+                let meta_path = rt_paths.ephemeral_meta_file();
+                recreate_ephemeral_overlay(&qemu_img.path, backing, &overlay_path, &meta_path)?;
+                Some(overlay_path)
+            } else {
+                let overlay_path = rt_paths.ephemeral_raw_overlay_file();
+                let meta_path = rt_paths.ephemeral_meta_file();
+                crucible_core::recreate_raw_overlay(
+                    backing,
+                    &overlay_path,
+                    &meta_path,
+                    caps.qemu_img.as_ref().map(|b| b.path.as_path()),
+                )?;
+                Some(overlay_path)
+            }
         } else if cfg.mode == CreationMode::BootDiskImage {
-            let qemu_img = caps
-                .qemu_img
-                .as_ref()
-                .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
             let vp = vm_paths.as_ref().ok_or_else(|| {
                 Error::Validation("persistent boot-disk-image requires a named VM".into())
             })?;
-            let overlay_path = vp.overlay_file();
             let meta_path = vp.overlay_meta_file();
-            if !verify_ephemeral_overlay(backing, &overlay_path, &meta_path)? {
-                recreate_ephemeral_overlay(&qemu_img.path, backing, &overlay_path, &meta_path)?;
+            if use_qemu {
+                let qemu_img = caps
+                    .qemu_img
+                    .as_ref()
+                    .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
+                let overlay_path = vp.overlay_file();
+                if !verify_ephemeral_overlay(backing, &overlay_path, &meta_path)? {
+                    recreate_ephemeral_overlay(&qemu_img.path, backing, &overlay_path, &meta_path)?;
+                }
+                Some(overlay_path)
+            } else {
+                let overlay_path = vp.raw_overlay_file();
+                if !verify_ephemeral_overlay(backing, &overlay_path, &meta_path)? {
+                    crucible_core::recreate_raw_overlay(
+                        backing,
+                        &overlay_path,
+                        &meta_path,
+                        caps.qemu_img.as_ref().map(|b| b.path.as_path()),
+                    )?;
+                }
+                Some(overlay_path)
             }
-            Some(overlay_path)
         } else {
             Some(backing.clone())
         }
@@ -1159,6 +1197,8 @@ struct VmmWorkerArgs {
     shares: Vec<String>,
     vsock_cid: Option<u64>,
     safe_2d: bool,
+    virgl_only: bool,
+    headless: bool,
     supervised: bool,
 }
 
@@ -1227,13 +1267,15 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
             vars_writable: true,
         },
         enable_rng: true,
-        enable_gpu: true,
-        enable_3d: !args.safe_2d,
-        enable_audio: true,
+        enable_gpu: !args.headless,
+        enable_3d: !args.headless && !args.safe_2d,
+        allow_venus: !args.virgl_only,
+        enable_audio: !args.headless,
         display_size: (1280, 800),
         disks,
         cdrom_iso: args.iso,
-        display_socket: Some(runtime.display_socket()),
+        display_socket: (!args.headless).then(|| runtime.display_socket()),
+        serial_log: Some(runtime.serial_log_file()),
         vhost_net_socket: args.passt_sock,
         vm_name: Some(args.vm.clone()),
         shared_fs,
@@ -1247,6 +1289,7 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
     let active_ctl: std::sync::Arc<std::sync::Mutex<Option<crucible_vmm::VmmControlHandle>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
     spawn_vmm_signal_watcher(std::sync::Arc::clone(&active_ctl));
+    let mut ctl_server_started = false;
 
     loop {
         let mut machine =
@@ -1256,6 +1299,10 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
             })?;
         let ctl = machine.control_handle();
         *active_ctl.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctl.clone());
+        if !ctl_server_started {
+            spawn_vmm_control_server(runtime.vmm_socket(), std::sync::Arc::clone(&active_ctl))?;
+            ctl_server_started = true;
+        }
 
         if env::var_os("CRUCIBLE_SERIAL_STDERR").is_some() {
             let serial_ctl = ctl;
@@ -1312,16 +1359,78 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
         })?;
         *active_ctl.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if summary.stop_reason == crucible_vmm::StopReason::Reset {
+            // Keep `swtpm` running across guest reboots so the next iteration can reconnect.
+            machine.preserve_tpm_on_drop();
             tracing::info!(vm = %args.vm, "guest requested reset; rebooting native VMM");
             continue;
         }
         break;
     }
 
+    let _ = fs::remove_file(runtime.vmm_socket());
     if !args.supervised {
         cleanup_runtime_files(&runtime);
     }
     Ok(exit_code::OK)
+}
+
+/// Spawns a 0%-idle-CPU multi-client `vmm.sock` control listener (`ping`, `powerdown`,
+/// `reset`, `quit`) so CLI/GUI and cross-PID-namespace Flatpak commands can query
+/// liveness and drive graceful ACPI shutdown without disturbing `display.sock`.
+fn spawn_vmm_control_server(
+    sock_path: PathBuf,
+    active_ctl: std::sync::Arc<std::sync::Mutex<Option<crucible_vmm::VmmControlHandle>>>,
+) -> crucible_core::Result<()> {
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).map_err(|e| Error::io(&sock_path, e))?;
+    let _ = std::thread::Builder::new()
+        .name("crucible-vmm-ctl".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() {
+                    let cmd = line.trim();
+                    let resp = match cmd {
+                        "ping" => "ok\n",
+                        "powerdown" => {
+                            if let Some(ctl) =
+                                active_ctl.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                            {
+                                ctl.request_power_button();
+                            }
+                            "ok\n"
+                        }
+                        "reset" => {
+                            if let Some(ctl) =
+                                active_ctl.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                            {
+                                ctl.request_reset();
+                            }
+                            "ok\n"
+                        }
+                        "quit" => {
+                            if let Some(ctl) =
+                                active_ctl.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                            {
+                                ctl.request_shutdown();
+                            }
+                            "ok\n"
+                        }
+                        _ => "err unknown command\n",
+                    };
+                    let mut stream = reader.into_inner();
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+    Ok(())
 }
 
 #[allow(

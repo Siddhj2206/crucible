@@ -260,7 +260,30 @@ impl VmSupervisor {
 
         fs::create_dir_all(runtime.dir()).map_err(|e| Error::io(runtime.dir(), e))?;
 
-        let qemu_spec = build_qemu_command(config, caps, &runtime, options)?;
+        let use_qemu = std::env::var("CRUCIBLE_ENGINE")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("qemu"))
+            || !config.extra_qemu_args.is_empty();
+
+        let (secure_boot, tpm, graphics_backend, qemu_spec_opt) = if use_qemu {
+            let spec = build_qemu_command(config, caps, &runtime, options)?;
+            (
+                spec.secure_boot,
+                spec.tpm,
+                spec.graphics_backend,
+                Some(spec),
+            )
+        } else {
+            let sb = caps.resolve_secure_boot(config.secure_boot)?;
+            let tpm_on = caps.resolve_tpm(config.tpm)?;
+            let gfx = if options.safe_2d {
+                GraphicsBackend::Safe2d
+            } else {
+                caps.resolve_graphics(config.graphics)
+            };
+            (sb, tpm_on, gfx, None)
+        };
+
         let mut guard = StartupGuard::new(runtime.clone());
         let mut virtiofsd_ids = Vec::new();
         let mut passt_id = None;
@@ -308,7 +331,7 @@ impl VmSupervisor {
         }
 
         // 2b. Spawn swtpm when TPM 2.0 is active.
-        if qemu_spec.tpm {
+        if tpm {
             let swtpm_bin = caps.swtpm.as_ref().ok_or_else(|| {
                 Error::MissingCapability("swtpm not found (required for TPM 2.0)".into())
             })?;
@@ -330,57 +353,125 @@ impl VmSupervisor {
             swtpm_id = Some(id);
         }
 
-        // 3. Spawn QEMU with stderr captured to a private tempfile so startup
-        // failures surface actionable diagnostics.
-        let _ = fs::remove_file(runtime.qmp_socket());
+        // 3. Spawn the hypervisor: Crucible's native `crucible-vmm` (`vmm-worker`) by default,
+        // or QEMU when explicitly requested via `CRUCIBLE_ENGINE=qemu` / `extra_qemu_args`.
         let mut stderr_file = tempfile::tempfile().map_err(|e| Error::io(runtime.dir(), e))?;
         let stderr_stdio = Stdio::from(
             stderr_file
                 .try_clone()
                 .map_err(|e| Error::io(runtime.dir(), e))?,
         );
-        let qemu_child = spawn_with_pdeathsig(&qemu_spec.program, &qemu_spec.args, stderr_stdio)?;
-        let qemu_id = ProcessIdentity::capture(qemu_child.id())?;
-        guard.qemu = Some(qemu_child);
 
-        // Wait for QEMU to bind `qmp.sock` (or exit with stderr diagnostics).
-        if let Some(ref mut qemu) = guard.qemu {
-            wait_for_path_or_exit(
-                &runtime.qmp_socket(),
-                qemu,
-                SOCKET_READY_TIMEOUT,
-                Some(&mut stderr_file),
-            )?;
-        }
+        let (vmm_id, embedded_display) = if let Some(qemu_spec) = qemu_spec_opt {
+            let _ = fs::remove_file(runtime.qmp_socket());
+            let qemu_child =
+                spawn_with_pdeathsig(&qemu_spec.program, &qemu_spec.args, stderr_stdio)?;
+            let qemu_id = ProcessIdentity::capture(qemu_child.id())?;
+            guard.qemu = Some(qemu_child);
 
-        // Confirm QMP handshake succeeds before publishing running state.
-        if let Err(qmp_err) = QmpClient::connect(&runtime.qmp_socket()) {
-            let stderr_text = read_tempfile_text(&mut stderr_file);
-            let detail = if stderr_text.is_empty() {
-                qmp_err.to_string()
-            } else {
-                format!("{qmp_err}; qemu stderr: {stderr_text}")
-            };
-            return Err(Error::CommandFailed {
-                program: qemu_spec.program.display().to_string(),
-                message: detail,
-            });
-        }
+            if let Some(ref mut qemu) = guard.qemu {
+                wait_for_path_or_exit(
+                    &runtime.qmp_socket(),
+                    qemu,
+                    SOCKET_READY_TIMEOUT,
+                    Some(&mut stderr_file),
+                )?;
+            }
+
+            if let Err(qmp_err) = QmpClient::connect(&runtime.qmp_socket()) {
+                let stderr_text = read_tempfile_text(&mut stderr_file);
+                let detail = if stderr_text.is_empty() {
+                    qmp_err.to_string()
+                } else {
+                    format!("{qmp_err}; qemu stderr: {stderr_text}")
+                };
+                return Err(Error::CommandFailed {
+                    program: qemu_spec.program.display().to_string(),
+                    message: detail,
+                });
+            }
+            let emb = !options.headless
+                && options.embedded_display
+                && caps.graphics.supports_dbus_display();
+            (qemu_id, emb)
+        } else {
+            let ovmf = caps.select_ovmf(secure_boot)?;
+            let self_exe =
+                std::env::current_exe().map_err(|e| Error::io(PathBuf::from("crucible"), e))?;
+            let _ = fs::remove_file(runtime.display_socket());
+
+            let mut args = vec![
+                "vmm-worker".to_owned(),
+                "--supervised".to_owned(),
+                "--vm".to_owned(),
+                config.name.clone(),
+                "--vcpus".to_owned(),
+                config.vcpus.to_string(),
+                "--memory-mib".to_owned(),
+                config.memory_mib.to_string(),
+                "--ovmf-code".to_owned(),
+                ovmf.code.display().to_string(),
+                "--ovmf-vars".to_owned(),
+                options.ovmf_vars.display().to_string(),
+            ];
+            if let Some(iso) = &config.iso {
+                args.push("--iso".to_owned());
+                args.push(iso.display().to_string());
+            }
+            if let Some(disk) = &options.effective_disk {
+                args.push("--disk".to_owned());
+                args.push(disk.display().to_string());
+            }
+            if secure_boot {
+                args.push("--secure-boot".to_owned());
+            }
+            if tpm {
+                args.push("--tpm-sock".to_owned());
+                args.push(runtime.swtpm_socket().display().to_string());
+            }
+            if config.network.online && caps.passt_vhost_user {
+                args.push("--passt-sock".to_owned());
+                args.push(runtime.passt_socket().display().to_string());
+            }
+            for folder in &config.shared_folders {
+                args.push("--share".to_owned());
+                args.push(format!(
+                    "{}={}",
+                    folder.tag,
+                    runtime.virtiofs_socket(&folder.tag).display()
+                ));
+            }
+            if graphics_backend == GraphicsBackend::Safe2d {
+                args.push("--safe-2d".to_owned());
+            }
+
+            let vmm_child = spawn_with_pdeathsig(&self_exe, &args, stderr_stdio)?;
+            let vmm_id = ProcessIdentity::capture(vmm_child.id())?;
+            guard.qemu = Some(vmm_child);
+
+            if let Some(ref mut vmm) = guard.qemu {
+                wait_for_path_or_exit(
+                    &runtime.display_socket(),
+                    vmm,
+                    SOCKET_READY_TIMEOUT,
+                    Some(&mut stderr_file),
+                )?;
+            }
+            (vmm_id, !options.headless && options.embedded_display)
+        };
 
         let state = RuntimeState {
             vm_name: config.name.clone(),
-            qemu: qemu_id,
+            qemu: vmm_id,
             passt: passt_id,
             swtpm: swtpm_id,
             virtiofsd: virtiofsd_ids,
             ephemeral,
             headless: options.headless,
-            embedded_display: !options.headless
-                && options.embedded_display
-                && caps.graphics.supports_dbus_display(),
-            secure_boot: qemu_spec.secure_boot,
-            tpm: qemu_spec.tpm,
-            graphics_backend: qemu_spec.graphics_backend,
+            embedded_display,
+            secure_boot,
+            tpm,
+            graphics_backend,
         };
         state.save(&runtime)?;
 
@@ -468,6 +559,9 @@ impl Drop for VmSupervisor {
 /// back to probing the shared `qmp.sock` Unix socket.
 pub fn is_vm_state_alive(state: &RuntimeState, runtime: &RuntimePaths) -> bool {
     if state.qemu.is_alive() {
+        return true;
+    }
+    if runtime.display_socket().exists() {
         return true;
     }
     runtime.qmp_socket().exists()

@@ -478,7 +478,16 @@ pub fn query_vm_status(name: &str, runtime: &RuntimePaths) -> Result<VmStatus> {
             let size = qmp.query_display_size().ok();
             (st, size)
         }
-        Err(_) => ("starting".into(), None),
+        Err(_) => {
+            // Native `crucible-vmm` exposes a SEQPACKET `display.sock` instead of QEMU's `qmp.sock`.
+            // `rt_state` was already verified alive above, and `state.json` is written only after
+            // `display.sock` is listening.
+            if runtime.display_socket().exists() {
+                ("running".into(), None)
+            } else {
+                ("starting".into(), None)
+            }
+        }
     };
 
     let guest_agent = runtime.qga_socket().exists()

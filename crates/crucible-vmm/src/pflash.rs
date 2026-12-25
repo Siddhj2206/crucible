@@ -32,6 +32,7 @@ pub struct CfiPflash01 {
     gpa_base: u64,
     data: Vec<u8>,
     backing_file: Option<File>,
+    smm_only_writes: bool,
     mode: FlashMode,
     status: u8,
     cfi_table: [u8; 0x40],
@@ -59,10 +60,35 @@ impl CfiPflash01 {
             gpa_base,
             data: initial_bytes,
             backing_file,
+            smm_only_writes: false,
             mode: FlashMode::ReadArray,
             status: 0x80, // Ready
             cfi_table,
         })
+    }
+
+    /// Gates CFI flash writes/commands so only vCPUs executing in SMM can modify NVRAM
+    /// (required for UEFI Secure Boot flash protection).
+    pub fn with_smm_only_writes(mut self, enabled: bool) -> Self {
+        self.smm_only_writes = enabled;
+        self
+    }
+
+    pub fn smm_only_writes(&self) -> bool {
+        self.smm_only_writes
+    }
+
+    /// Handles an MMIO write with SMM privilege enforcement.
+    /// When `smm_only_writes` is enabled and `in_smm` is `false`, writes are ignored
+    /// (matching QEMU `pflash_cfi01,secure=on`).
+    pub fn mmio_write_with_smm(&mut self, addr: u64, input: &[u8], in_smm: bool) -> bool {
+        if !self.contains(addr) {
+            return false;
+        }
+        if self.smm_only_writes && !in_smm {
+            return true;
+        }
+        self.mmio_write(addr, input)
     }
 
     pub fn gpa_base(&self) -> u64 {

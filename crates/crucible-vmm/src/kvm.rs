@@ -390,3 +390,120 @@ impl KvmSlotManager {
         Ok(())
     }
 }
+
+/// KVM Address Space ID for x86 System Management Mode (`KVM_CAP_MULTI_ADDRESS_SPACE`).
+pub const KVM_SMM_ADDRESS_SPACE: u32 = 1;
+
+/// Encodes a KVM `(slot, address_space_id)` pair for `kvm_userspace_memory_region.slot`.
+pub const fn kvm_slot_with_as(slot: u32, as_id: u32) -> u32 {
+    (slot & 0xffff) | (as_id << 16)
+}
+
+struct SmmMemState {
+    /// TSEG size currently split off from Low RAM Slot 0 in Address Space 0 (if any).
+    split_tseg_size: Option<u64>,
+    /// Whether Slot 2 (TSEG in Address Space 0) is currently mapped for non-SMM access.
+    tseg_mapped_in_as0: bool,
+    /// Whether `GEN_PMCON_1.SMI_LOCK` has been latched by firmware.
+    smi_locked: bool,
+}
+
+/// Coordinates x86 SMM / TSEG memory visibility between KVM Address Space 0 (non-SMM)
+/// and KVM Address Space 1 (SMM), driven by Q35 MCH `SMRAMC`/`ESMRAMC` writes.
+pub struct SmmController {
+    vm: Arc<VmFd>,
+    low_ram_host_ptr: u64,
+    low_ram_size: u64,
+    state: Mutex<SmmMemState>,
+}
+
+impl SmmController {
+    pub fn new(vm: Arc<VmFd>, low_ram_host_ptr: u64, low_ram_size: u64) -> Self {
+        Self {
+            vm,
+            low_ram_host_ptr,
+            low_ram_size,
+            state: Mutex::new(SmmMemState {
+                split_tseg_size: None,
+                tseg_mapped_in_as0: false,
+                smi_locked: false,
+            }),
+        }
+    }
+
+    pub fn set_smi_locked(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .smi_locked = true;
+    }
+
+    pub fn is_smi_locked(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .smi_locked
+    }
+
+    /// Updates KVM Address Space 0 (non-SMM) TSEG visibility when Q35 MCH `SMRAMC` / `ESMRAMC`
+    /// changes. Address Space 1 (SMM) always maps the full Low RAM including TSEG.
+    pub fn update_tseg(&self, tseg_size: u64, tseg_open_in_as0: bool) {
+        if tseg_size == 0 || tseg_size >= self.low_ram_size {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let want_open_in_as0 = tseg_open_in_as0;
+
+        // If TSEG has never been closed yet and caller wants it open, Slot 0 already maps all Low RAM.
+        if st.split_tseg_size.is_none() && want_open_in_as0 {
+            return;
+        }
+
+        // First time TSEG is enabled (during single-threaded OVMF PEI), split Low RAM Slot 0
+        // into Slot 0 (`0 .. low_ram_size - tseg_size`) and Slot 2 (`tseg_base .. low_ram_size`).
+        // Subsequent Open/Close transitions only toggle Slot 2 without touching Slot 0.
+        if st.split_tseg_size != Some(tseg_size) {
+            let main_size = self.low_ram_size - tseg_size;
+            if st.tseg_mapped_in_as0 {
+                let _ = self.set_as0_region(2, 0, 0, 0);
+                st.tseg_mapped_in_as0 = false;
+            }
+            // Delete and re-create Slot 0 with reduced size.
+            let _ = self.set_as0_region(0, 0, 0, 0);
+            let _ = self.set_as0_region(0, 0, main_size, self.low_ram_host_ptr);
+            st.split_tseg_size = Some(tseg_size);
+        }
+
+        let split_sz = st.split_tseg_size.unwrap_or(tseg_size);
+        let tseg_base = self.low_ram_size - split_sz;
+        if want_open_in_as0 && !st.tseg_mapped_in_as0 {
+            if self
+                .set_as0_region(2, tseg_base, split_sz, self.low_ram_host_ptr + tseg_base)
+                .is_ok()
+            {
+                st.tseg_mapped_in_as0 = true;
+            }
+        } else if !want_open_in_as0
+            && st.tseg_mapped_in_as0
+            && self.set_as0_region(2, tseg_base, 0, 0).is_ok()
+        {
+            st.tseg_mapped_in_as0 = false;
+        }
+    }
+
+    fn set_as0_region(&self, slot: u32, gpa: u64, size: u64, host_addr: u64) -> Result<()> {
+        let region = kvm_userspace_memory_region {
+            slot: kvm_slot_with_as(slot, 0),
+            flags: 0,
+            guest_phys_addr: gpa,
+            memory_size: size,
+            userspace_addr: host_addr,
+        };
+        // SAFETY: `low_ram_host_ptr` is backed by `SharedPlatform::memory` for the VM's lifetime.
+        unsafe {
+            self.vm
+                .set_user_memory_region(region)
+                .map_err(|e| map_kvm_err("KVM_SET_USER_MEMORY_REGION(tseg)", e))
+        }
+    }
+}

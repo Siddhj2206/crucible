@@ -239,7 +239,7 @@ pub enum Command {
         /// Bootable ISO image attached as VirtIO-SCSI CD-ROM.
         #[arg(long)]
         iso: Option<PathBuf>,
-        /// Primary raw disk image attached as VirtIO-Blk.
+        /// Primary disk image attached as VirtIO-Blk.
         #[arg(long)]
         disk: Option<PathBuf>,
         /// Number of vCPUs.
@@ -248,12 +248,33 @@ pub enum Command {
         /// Guest RAM in MiB.
         #[arg(long, default_value_t = DEFAULT_MEMORY_MIB as u32)]
         memory_mib: u32,
+        /// Optional OVMF code flash image path (defaults to probed host OVMF).
+        #[arg(long)]
+        ovmf_code: Option<PathBuf>,
+        /// Optional OVMF NVRAM variables image path.
+        #[arg(long)]
+        ovmf_vars: Option<PathBuf>,
+        /// Enable UEFI Secure Boot (SMM + Q35 TSEG + SMM-gated pflash01).
+        #[arg(long)]
+        secure_boot: bool,
+        /// Optional `swtpm` Unix control socket path for TPM 2.0 CRB.
+        #[arg(long)]
+        tpm_sock: Option<PathBuf>,
         /// Optional `passt --vhost-user` socket path (`virtio-net`).
         #[arg(long)]
         passt_sock: Option<PathBuf>,
+        /// Repeatable `virtiofsd` shared folder (`tag=socket_path`).
+        #[arg(long = "share")]
+        shares: Vec<String>,
         /// Optional guest CID (>= 3) for kernel `/dev/vhost-vsock`.
         #[arg(long)]
         vsock_cid: Option<u64>,
+        /// Disable 3D acceleration and use safe 2D VirtIO-GPU.
+        #[arg(long)]
+        safe_2d: bool,
+        /// Run under `VmSupervisor` (skip re-acquiring lifecycle lock and state.json writes).
+        #[arg(long, hide = true)]
+        supervised: bool,
     },
 }
 
@@ -388,9 +409,31 @@ fn run_command(cli: Cli) -> crucible_core::Result<u8> {
             disk,
             vcpus,
             memory_mib,
+            ovmf_code,
+            ovmf_vars,
+            secure_boot,
+            tpm_sock,
             passt_sock,
+            shares,
             vsock_cid,
-        } => cmd_vmm_worker(&vm, iso, disk, vcpus, memory_mib, passt_sock, vsock_cid),
+            safe_2d,
+            supervised,
+        } => cmd_vmm_worker(VmmWorkerArgs {
+            vm,
+            iso,
+            disk,
+            vcpus,
+            memory_mib,
+            ovmf_code,
+            ovmf_vars,
+            secure_boot,
+            tpm_sock,
+            passt_sock,
+            shares,
+            vsock_cid,
+            safe_2d,
+            supervised,
+        }),
     }
 }
 
@@ -1102,63 +1145,108 @@ fn print_json<T: Serialize>(value: &T) -> crucible_core::Result<()> {
     Ok(())
 }
 
-fn cmd_vmm_worker(
-    vm: &str,
+struct VmmWorkerArgs {
+    vm: String,
     iso: Option<PathBuf>,
     disk: Option<PathBuf>,
     vcpus: u32,
     memory_mib: u32,
+    ovmf_code: Option<PathBuf>,
+    ovmf_vars: Option<PathBuf>,
+    secure_boot: bool,
+    tpm_sock: Option<PathBuf>,
     passt_sock: Option<PathBuf>,
+    shares: Vec<String>,
     vsock_cid: Option<u64>,
-) -> crucible_core::Result<u8> {
+    safe_2d: bool,
+    supervised: bool,
+}
+
+fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
     crucible_vmm::virtio::virgl::ensure_host_graphics_env();
     let layout = StorageLayout::from_env()?;
-    let runtime = layout.ensure_runtime_dir(vm)?;
-    let _lock = VmLifecycleLock::try_acquire(vm, &runtime)?;
-    let caps = HostCapabilities::probe();
-
-    let ovmf = caps.ovmf.as_ref().ok_or_else(|| {
-        Error::MissingCapability("OVMF UEFI firmware not found (required for native VMM)".into())
-    })?;
-    let vm_paths = layout.vm_paths(vm)?;
-    let vars_path = if vm_paths.dir().is_dir() {
-        vm_paths.ovmf_vars_file()
+    let runtime = layout.ensure_runtime_dir(&args.vm)?;
+    let _lock = if args.supervised {
+        None
     } else {
-        runtime.runtime_ovmf_vars_file()
+        Some(VmLifecycleLock::try_acquire(&args.vm, &runtime)?)
     };
-    prepare_ovmf_vars(&ovmf.vars_template, &vars_path, !vm_paths.dir().is_dir())?;
+
+    let (code_path, vars_path) = match (args.ovmf_code, args.ovmf_vars) {
+        (Some(code), Some(vars)) => (code, vars),
+        (code_opt, vars_opt) => {
+            let caps = HostCapabilities::probe();
+            let ovmf = caps.select_ovmf(args.secure_boot)?;
+            let code = code_opt.unwrap_or_else(|| ovmf.code.clone());
+            let vars = match vars_opt {
+                Some(v) => v,
+                None => {
+                    let vm_paths = layout.vm_paths(&args.vm)?;
+                    let p = if vm_paths.dir().is_dir() {
+                        vm_paths.ovmf_vars_file()
+                    } else {
+                        runtime.runtime_ovmf_vars_file()
+                    };
+                    prepare_ovmf_vars(&ovmf.vars_template, &p, !vm_paths.dir().is_dir())?;
+                    p
+                }
+            };
+            (code, vars)
+        }
+    };
 
     let mut disks = Vec::new();
-    if let Some(disk_path) = disk {
+    if let Some(disk_path) = args.disk {
         disks.push(crucible_vmm::DiskSpec {
             path: disk_path,
             read_only: false,
-            serial: format!("crucible-{vm}"),
+            serial: format!("crucible-{}", args.vm),
+        });
+    }
+
+    let mut shared_fs = Vec::new();
+    for entry in &args.shares {
+        let (tag, sock) = entry.split_once('=').ok_or_else(|| {
+            Error::Validation(format!(
+                "invalid --share '{entry}' (expected tag=socket_path)"
+            ))
+        })?;
+        shared_fs.push(crucible_vmm::SharedFsSpec {
+            tag: tag.to_owned(),
+            socket_path: PathBuf::from(sock),
         });
     }
 
     let spec = crucible_vmm::VmSpec {
-        vcpus,
-        memory_mib,
+        vcpus: args.vcpus,
+        memory_mib: args.memory_mib,
         os_family: crucible_vmm::GuestOsFamily::LinuxKvm,
         boot: crucible_vmm::BootSource::UefiFirmware {
-            code: ovmf.code.clone(),
+            code: code_path,
             vars: vars_path,
             vars_writable: true,
         },
         enable_rng: true,
         enable_gpu: true,
-        enable_3d: true,
+        enable_3d: !args.safe_2d,
         enable_audio: true,
         display_size: (1280, 800),
         disks,
-        cdrom_iso: iso,
+        cdrom_iso: args.iso,
         display_socket: Some(runtime.display_socket()),
-        vhost_net_socket: passt_sock,
-        vm_name: Some(vm.to_owned()),
-        shared_fs: Vec::new(),
-        vsock_cid,
+        vhost_net_socket: args.passt_sock,
+        vm_name: Some(args.vm.clone()),
+        shared_fs,
+        vsock_cid: args.vsock_cid,
+        enable_smm: args.secure_boot,
+        tpm_socket: args.tpm_sock,
     };
+
+    // Block SIGTERM/SIGINT so a dedicated `sigwait` thread can trigger clean VMM shutdown
+    // (flushing pflash NVRAM and sending swtpm PTM_SHUTDOWN) with 0% idle CPU.
+    let active_ctl: std::sync::Arc<std::sync::Mutex<Option<crucible_vmm::VmmControlHandle>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    spawn_vmm_signal_watcher(std::sync::Arc::clone(&active_ctl));
 
     loop {
         let mut machine =
@@ -1166,8 +1254,11 @@ fn cmd_vmm_worker(
                 program: "crucible-vmm".into(),
                 message: e.to_string(),
             })?;
+        let ctl = machine.control_handle();
+        *active_ctl.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctl.clone());
+
         if env::var_os("CRUCIBLE_SERIAL_STDERR").is_some() {
-            let ctl = machine.control_handle();
+            let serial_ctl = ctl;
             std::thread::spawn(move || {
                 use std::io::Read as _;
                 let mut stdin = std::io::stdin().lock();
@@ -1176,12 +1267,15 @@ fn cmd_vmm_worker(
                     if n == 0 {
                         break;
                     }
-                    ctl.send_serial_input(&buf[..n]);
+                    serial_ctl.send_serial_input(&buf[..n]);
                 }
             });
         }
-        // Publish RuntimeState so Triton GUI's `ViewportManager` discovers and attaches to `display.sock`.
-        if let Ok(self_id) = crucible_core::ProcessIdentity::capture(std::process::id()) {
+        // When launched directly (not via `VmSupervisor`), publish RuntimeState so Triton GUI's
+        // `ViewportManager` discovers and attaches to `display.sock`.
+        if !args.supervised
+            && let Ok(self_id) = crucible_core::ProcessIdentity::capture(std::process::id())
+        {
             let graphics_backend = if machine.has_venus() {
                 crucible_core::GraphicsBackend::Venus
             } else if machine.has_3d() {
@@ -1190,7 +1284,7 @@ fn cmd_vmm_worker(
                 crucible_core::GraphicsBackend::Safe2d
             };
             let rt_state = RuntimeState {
-                vm_name: vm.to_owned(),
+                vm_name: args.vm.clone(),
                 qemu: self_id,
                 passt: None,
                 swtpm: None,
@@ -1198,8 +1292,8 @@ fn cmd_vmm_worker(
                 ephemeral: false,
                 headless: false,
                 embedded_display: true,
-                secure_boot: false,
-                tpm: false,
+                secure_boot: spec.enable_smm,
+                tpm: spec.tpm_socket.is_some(),
                 graphics_backend,
             };
             let _ = rt_state.save(&runtime);
@@ -1216,15 +1310,51 @@ fn cmd_vmm_worker(
             program: "crucible-vmm".into(),
             message: e.to_string(),
         })?;
+        *active_ctl.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if summary.stop_reason == crucible_vmm::StopReason::Reset {
-            tracing::info!(vm, "guest requested reset; rebooting native VMM");
+            tracing::info!(vm = %args.vm, "guest requested reset; rebooting native VMM");
             continue;
         }
         break;
     }
 
-    cleanup_runtime_files(&runtime);
+    if !args.supervised {
+        cleanup_runtime_files(&runtime);
+    }
     Ok(exit_code::OK)
+}
+
+#[allow(
+    unsafe_code,
+    reason = "POSIX pthread_sigmask + sigwait thread for clean SIGTERM/SIGINT VMM shutdown"
+)]
+fn spawn_vmm_signal_watcher(
+    active_ctl: std::sync::Arc<std::sync::Mutex<Option<crucible_vmm::VmmControlHandle>>>,
+) {
+    // SAFETY: Standard POSIX sigset manipulation before spawning VMM threads.
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is initialized above; blocking SIGTERM/SIGINT on the main thread ensures
+    // all subsequently spawned threads inherit the mask so `crucible-sigwait` receives them.
+    unsafe {
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        let _ = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+    let _ = std::thread::Builder::new()
+        .name("crucible-sigwait".into())
+        .spawn(move || {
+            let mut sig: libc::c_int = 0;
+            // SAFETY: `set` and `sig` are valid stack variables; `sigwait` blocks with 0% CPU.
+            if unsafe { libc::sigwait(&set, &mut sig) } == 0
+                && let Some(ctl) = active_ctl
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+            {
+                ctl.request_shutdown();
+            }
+        });
 }
 
 fn print_binary(label: &str, info: Option<&crucible_core::BinaryInfo>) {

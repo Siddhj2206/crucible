@@ -17,6 +17,7 @@ pub mod pci;
 pub mod pflash;
 pub mod serial;
 pub mod smbios;
+pub mod tpm;
 pub mod virtio;
 
 pub use cua::{

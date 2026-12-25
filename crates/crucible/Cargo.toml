@@ -14,6 +14,7 @@ workspace = true
 clap.workspace = true
 crucible-core.workspace = true
 crucible-vmm.workspace = true
+libc.workspace = true
 notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true

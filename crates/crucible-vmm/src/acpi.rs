@@ -1,5 +1,6 @@
 use crate::memory::{HIGH_RAM_START, PCI_MMIO_HOLE_START};
 use crate::pci::{ACPI_PM_IO_BASE, ACPI_PM_TIMER_PORT, ACPI_PM1A_CNT_PORT, PCIE_ECAM_BASE};
+use crate::tpm::{TPM_CRB_BASE, TPM_CRB_CTRL_AREA_ADDR, TPM_CRB_SIZE};
 
 /// Standard x86 PCI Reset Control Register (`0xCF9`).
 pub const PCI_RESET_PORT: u16 = 0x0cf9;
@@ -175,17 +176,37 @@ fn res_qword_memory(cacheable: bool, min: u64, max: u64) -> Vec<u8> {
     out
 }
 
+fn aml_string(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() + 2);
+    out.push(0x0d); // StringPrefix
+    out.extend_from_slice(s.as_bytes());
+    out.push(0x00);
+    out
+}
+
+fn res_memory32_fixed(read_write: bool, base: u32, len: u32) -> Vec<u8> {
+    let mut out = vec![0x86, 0x09, 0x00, u8::from(read_write)];
+    out.extend_from_slice(&base.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out
+}
+
 /// Builds an ACPI DSDT containing:
 /// - `\_S5_` sleep package (clean Linux/Windows `poweroff`)
 /// - `\_SB_.PWRB` (`PNP0C0C` ACPI Power Button)
 /// - `\_SB_.PCI0` (`PNP0A08` PCIe Root Bridge with 32-bit and 64-bit `_CRS` windows)
+/// - Optional `\_SB_.TPM0` (`MSFT0101` TPM 2.0 CRB device at `0xFED4_0000..0xFED4_5000`)
 pub fn build_dsdt(ram_bytes: u64) -> Vec<u8> {
+    build_dsdt_with_options(ram_bytes, false)
+}
+
+pub fn build_dsdt_with_options(ram_bytes: u64, enable_tpm: bool) -> Vec<u8> {
     let mut aml = Vec::new();
 
     // 1. Name(_S5_, Package(4) { 0x05, 0x00, 0x00, 0x00 })
     aml.extend_from_slice(&[
         0x08, b'_', b'S', b'5', b'_', // NameOp "_S5_"
-        0x12, 0x08, 0x04, // PackageOp, PkgLength=8, NumElements=4
+        0x12, 0x07, 0x04, // PackageOp, PkgLength=7, NumElements=4
         0x0a, 0x05, // BytePrefix 0x05 (SLP_TYP_A)
         0x00, // ZeroOp (SLP_TYP_B)
         0x00, // ZeroOp
@@ -244,6 +265,18 @@ pub fn build_dsdt(ram_bytes: u64) -> Vec<u8> {
     pci0_body.extend_from_slice(&aml_name_obj(b"_PRT", &aml_package(30, &prt_entries)));
 
     sb_body.extend_from_slice(&aml_device(b"PCI0", &pci0_body));
+
+    if enable_tpm {
+        let mut tpm_body = Vec::new();
+        tpm_body.extend_from_slice(&aml_name_obj(b"_HID", &aml_string("MSFT0101")));
+        tpm_body.extend_from_slice(&aml_name_obj(b"_UID", &[0x01])); // OneOp
+        tpm_body.extend_from_slice(&aml_name_obj(b"_STA", &[0x0a, 0x0f])); // Present, enabled, functional
+        let mut tpm_crs = res_memory32_fixed(true, TPM_CRB_BASE as u32, TPM_CRB_SIZE as u32);
+        tpm_crs.extend_from_slice(&[0x79, 0x00]); // EndTag
+        tpm_body.extend_from_slice(&aml_name_obj(b"_CRS", &aml_buffer(&tpm_crs)));
+        sb_body.extend_from_slice(&aml_device(b"TPM0", &tpm_body));
+    }
+
     aml.extend_from_slice(&aml_scope(b"_SB_", &sb_body));
 
     let mut table = build_sdt_header(b"DSDT", (36 + aml.len()) as u32, 2);
@@ -251,11 +284,26 @@ pub fn build_dsdt(ram_bytes: u64) -> Vec<u8> {
     finalize_sdt(table)
 }
 
+/// Builds a 64-byte ACPI FACS (Firmware ACPI Control Structure) table required by FADT rev 4.
+pub fn build_facs() -> Vec<u8> {
+    let mut table = vec![0u8; 64];
+    table[0..4].copy_from_slice(b"FACS");
+    table[4..8].copy_from_slice(&64u32.to_le_bytes());
+    table[32] = 2; // FACS version 2
+    table
+}
+
 /// Builds an ACPI 2.0+ FADT (`FACP`) with PM Timer (`0x608`), PM1a_CNT (`0x604`),
 /// and `RESET_REG` (`0xCF9` = `0x06`).
-/// `dsdt_offset` is filled as a relative offset inside `etc/acpi/tables` and patched by OVMF.
+/// `facs_offset` and `dsdt_offset` are relative offsets inside `etc/acpi/tables`, patched by OVMF.
 pub fn build_fadt(dsdt_offset: u32) -> Vec<u8> {
-    let mut table = build_sdt_header(b"FACP", 244, 4);
+    build_fadt_with_facs(0, dsdt_offset)
+}
+
+pub fn build_fadt_with_facs(facs_offset: u32, dsdt_offset: u32) -> Vec<u8> {
+    let mut table = build_sdt_header(b"FACP", 244, 3);
+    // 32-bit FIRMWARE_CTRL (FACS) pointer (offset 36); leave X_FIRMWARE_CTRL = 0 per ACPI spec.
+    table[36..40].copy_from_slice(&facs_offset.to_le_bytes());
     // 32-bit DSDT pointer (offset 40)
     table[40..44].copy_from_slice(&dsdt_offset.to_le_bytes());
     // SCI_INT = 9 (offset 46)
@@ -294,6 +342,16 @@ fn write_io_gas(dst: &mut [u8], bit_width: u8, access_size: u8, addr: u64) {
     dst[2] = 0; // BitOffset
     dst[3] = access_size;
     dst[4..12].copy_from_slice(&addr.to_le_bytes());
+}
+
+/// Builds an ACPI `TPM2` table (rev 4, StartMethod = 7 CRB, ControlArea = `0xFED4_0040`).
+pub fn build_tpm2() -> Vec<u8> {
+    let mut table = build_sdt_header(b"TPM2", 52, 4);
+    table[36..38].copy_from_slice(&0u16.to_le_bytes()); // Platform Class = Client (0)
+    table[38..40].copy_from_slice(&0u16.to_le_bytes()); // Reserved
+    table[40..48].copy_from_slice(&TPM_CRB_CTRL_AREA_ADDR.to_le_bytes());
+    table[48..52].copy_from_slice(&7u32.to_le_bytes()); // Start Method = 7 (CRB)
+    finalize_sdt(table)
 }
 
 /// Builds an ACPI MCFG table describing the PCIe ECAM window at `PCIE_ECAM_BASE`.
@@ -371,6 +429,15 @@ const RSDP_FILE: &str = "etc/acpi/rsdp";
 
 /// Builds the full ACPI table set and QEMU/OVMF `etc/table-loader` linker script.
 pub fn build_fw_cfg_bundle(num_vcpus: u8, ram_bytes: u64) -> AcpiFwCfgBundle {
+    build_fw_cfg_bundle_with_options(num_vcpus, ram_bytes, false)
+}
+
+/// Builds the full ACPI table set with optional TPM 2.0 CRB (`TPM2` + DSDT `TPM0`).
+pub fn build_fw_cfg_bundle_with_options(
+    num_vcpus: u8,
+    ram_bytes: u64,
+    enable_tpm: bool,
+) -> AcpiFwCfgBundle {
     let mut tables = Vec::new();
     let mut loader = Vec::new();
 
@@ -378,23 +445,59 @@ pub fn build_fw_cfg_bundle(num_vcpus: u8, ram_bytes: u64) -> AcpiFwCfgBundle {
     push_loader_allocate(&mut loader, TABLES_FILE, 64, 1);
     push_loader_allocate(&mut loader, RSDP_FILE, 16, 2);
 
-    // 2. Pack DSDT, FADT, MADT, MCFG, XSDT into `etc/acpi/tables` (16-byte aligned)
-    let dsdt_off = append_aligned(&mut tables, &build_dsdt(ram_bytes));
-    let fadt = build_fadt(dsdt_off as u32);
+    // 2. Pack FACS (64-byte aligned at offset 0), DSDT, FADT, MADT, MCFG, optional TPM2, and XSDT
+    let facs_off = append_aligned(&mut tables, &build_facs());
+    let dsdt_off = append_aligned(&mut tables, &build_dsdt_with_options(ram_bytes, enable_tpm));
+    let mut fadt = build_fadt_with_facs(facs_off as u32, dsdt_off as u32);
+    // Clear the checksum byte before OVMF's COMMAND_ADD_CHECKSUM runs (some OVMF
+    // builds write `CalculateCheckSum8` directly instead of subtracting in place).
+    fadt[9] = 0;
     let fadt_len = fadt.len() as u32;
     let fadt_off = append_aligned(&mut tables, &fadt);
     let madt_off = append_aligned(&mut tables, &build_madt(num_vcpus));
     let mcfg_off = append_aligned(&mut tables, &build_mcfg());
+    let mut rsdt_entries = vec![fadt_off as u32, madt_off as u32, mcfg_off as u32];
+    if enable_tpm {
+        let tpm2_off = append_aligned(&mut tables, &build_tpm2());
+        rsdt_entries.push(tpm2_off as u32);
+    }
 
-    // XSDT with 3 entries: FADT, MADT, MCFG (relative offsets patched by OVMF)
-    let xsdt_len = 36 + 3 * 8;
-    let mut xsdt = build_sdt_header(b"XSDT", xsdt_len, 1);
-    xsdt[36..44].copy_from_slice(&(fadt_off as u64).to_le_bytes());
-    xsdt[44..52].copy_from_slice(&(madt_off as u64).to_le_bytes());
-    xsdt[52..60].copy_from_slice(&(mcfg_off as u64).to_le_bytes());
-    let xsdt_off = append_aligned(&mut tables, &xsdt);
+    // RSDT with entries: FADT, MADT, MCFG, [TPM2] (32-bit relative offsets patched by OVMF).
+    // OVMF's AcpiTableDxe automatically builds the 64-bit XSDT from every table installed via RSDT.
+    let rsdt_len = (36 + rsdt_entries.len() * 4) as u32;
+    let mut rsdt = build_sdt_header(b"RSDT", rsdt_len, 1);
+    for (idx, &entry_off) in rsdt_entries.iter().enumerate() {
+        let pos = 36 + idx * 4;
+        rsdt[pos..pos + 4].copy_from_slice(&entry_off.to_le_bytes());
+    }
+    let rsdt_off = append_aligned(&mut tables, &rsdt);
 
-    // 3. Patch FADT -> DSDT pointers and recompute FADT checksum
+    // 3. Patch RSDT -> FADT/MADT/MCFG/[TPM2] pointers first, then FADT -> FACS & DSDT pointers.
+    for i in 0..(rsdt_entries.len() as u32) {
+        push_loader_add_pointer(
+            &mut loader,
+            TABLES_FILE,
+            TABLES_FILE,
+            (rsdt_off as u32) + 36 + i * 4,
+            4,
+        );
+    }
+    push_loader_add_checksum(
+        &mut loader,
+        TABLES_FILE,
+        (rsdt_off + 9) as u32,
+        rsdt_off as u32,
+        rsdt_len,
+    );
+
+    // 4. Patch FADT -> FACS (32-bit) & DSDT (32-bit + 64-bit) pointers and recompute FADT checksum
+    push_loader_add_pointer(
+        &mut loader,
+        TABLES_FILE,
+        TABLES_FILE,
+        (fadt_off + 36) as u32,
+        4,
+    );
     push_loader_add_pointer(
         &mut loader,
         TABLES_FILE,
@@ -417,33 +520,15 @@ pub fn build_fw_cfg_bundle(num_vcpus: u8, ram_bytes: u64) -> AcpiFwCfgBundle {
         fadt_len,
     );
 
-    // 4. Patch XSDT -> FADT/MADT/MCFG pointers and recompute XSDT checksum
-    for i in 0..3u32 {
-        push_loader_add_pointer(
-            &mut loader,
-            TABLES_FILE,
-            TABLES_FILE,
-            (xsdt_off as u32) + 36 + i * 8,
-            8,
-        );
-    }
-    push_loader_add_checksum(
-        &mut loader,
-        TABLES_FILE,
-        (xsdt_off + 9) as u32,
-        xsdt_off as u32,
-        xsdt_len,
-    );
-
-    // 5. Build RSDP with relative XSDT offset, patch pointer, and recompute v1+v2 checksums
+    // 5. Build RSDP with relative RSDT offset, patch pointer, and recompute v1+v2 checksums
     let mut rsdp = vec![0u8; 36];
     rsdp[0..8].copy_from_slice(b"RSD PTR ");
     rsdp[9..15].copy_from_slice(b"CRUCBL");
     rsdp[15] = 2;
+    rsdp[16..20].copy_from_slice(&(rsdt_off as u32).to_le_bytes());
     rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
-    rsdp[24..32].copy_from_slice(&(xsdt_off as u64).to_le_bytes());
 
-    push_loader_add_pointer(&mut loader, RSDP_FILE, TABLES_FILE, 24, 8);
+    push_loader_add_pointer(&mut loader, RSDP_FILE, TABLES_FILE, 16, 4);
     push_loader_add_checksum(&mut loader, RSDP_FILE, 8, 0, 20);
     push_loader_add_checksum(&mut loader, RSDP_FILE, 32, 0, 36);
 
@@ -542,5 +627,15 @@ mod tests {
         assert!(bundle.table_loader.len().is_multiple_of(128));
         assert!(!bundle.tables.is_empty());
         assert_eq!(bundle.rsdp.len(), 36);
+
+        let tpm2 = build_tpm2();
+        assert_eq!(acpi_checksum(&tpm2), 0);
+        assert_eq!(&tpm2[0..4], b"TPM2");
+        assert_eq!(tpm2.len(), 52);
+
+        let dsdt_tpm = build_dsdt_with_options(4 * 1024 * 1024 * 1024, true);
+        assert_eq!(acpi_checksum(&dsdt_tpm), 0);
+        assert!(dsdt_tpm.windows(4).any(|w| w == b"TPM0"));
+        assert!(dsdt_tpm.windows(8).any(|w| w == b"MSFT0101"));
     }
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::error::Result;
-use crate::kvm::IrqRouter;
+use crate::kvm::{IrqRouter, SmmController};
 use crate::memory::GuestMemory;
 use crate::virtio::VirtioDevice;
 use crate::virtio::pci::{VIRTIO_PCI_BAR_SIZE, VirtioPciDevice};
@@ -21,6 +21,198 @@ pub const PCI_CONFIG_DATA_PORT: u16 = 0xcfc;
 pub const ACPI_PM_IO_BASE: u16 = 0x0600;
 pub const ACPI_PM1A_CNT_PORT: u16 = ACPI_PM_IO_BASE + 0x04;
 pub const ACPI_PM_TIMER_PORT: u16 = ACPI_PM_IO_BASE + 0x08;
+pub const ACPI_SMI_EN_PORT: u16 = ACPI_PM_IO_BASE + 0x30;
+pub const ACPI_SMI_STS_PORT: u16 = ACPI_PM_IO_BASE + 0x34;
+
+// Q35 MCH (`00:00.0`) SMRAM / TSEG register offsets and bits.
+const MCH_EXT_TSEG_MBYTES: usize = 0x50;
+const MCH_SMRAM_DWORD: usize = 0x9c; // byte 1 = SMRAMC (0x9D), byte 2 = ESMRAMC (0x9E)
+const SMRAMC_G_SMRAME: u8 = 1 << 3;
+const SMRAMC_D_LCK: u8 = 1 << 4;
+const SMRAMC_D_OPEN: u8 = 1 << 6;
+const SMRAMC_C_BASE_SEG: u8 = 0x02;
+const ESMRAMC_T_EN: u8 = 1 << 0;
+const ESMRAMC_TSEG_SZ_MASK: u8 = 0x06;
+const ESMRAMC_DEFAULT: u8 = 0x38; // SM_CACHE | SM_L1 | SM_L2 (read-only 1 on Intel Q35)
+
+// ICH9 LPC (`00:1f.0`) GEN_PMCON_1 offset and SMI_LOCK bit (bit 4 = 0x10).
+const ICH9_LPC_GEN_PMCON_1: usize = 0xa0;
+const ICH9_LPC_SMI_LOCK: u16 = 1 << 4;
+
+/// Q35 MCH Host Bridge (`00:00.0`, `8086:29c0`) with PCIEXBAR and optional SMM/TSEG registers.
+struct Q35HostBridge {
+    func: PciFunction,
+    smm: Option<Arc<SmmController>>,
+    ext_tseg_mbytes: u16,
+    smramc: u8,
+    esmramc: u8,
+}
+
+impl Q35HostBridge {
+    fn new(smm: Option<Arc<SmmController>>) -> Self {
+        let mut func = PciFunction::new(0, 0, 0, 0x8086, 0x29c0);
+        func.set_class(0x06, 0x00, 0x00, 0x00);
+        func.set_subsystem(0x1af4, 0x1100);
+        // PCIEXBAR (0x60): base address + enable bit (bit 0)
+        func.write_u32_raw(0x60, (PCIE_ECAM_BASE as u32) | 0x01);
+        // Reset values on Intel Q35 MCH: SMRAMC (0x9D) = C_BASE_SEG (0x02),
+        // ESMRAMC (0x9E) = SM_CACHE | SM_L1 | SM_L2 (0x38).
+        let smramc = SMRAMC_C_BASE_SEG;
+        let esmramc = ESMRAMC_DEFAULT;
+        func.write_u32_raw(MCH_SMRAM_DWORD, u32::from_le_bytes([0, smramc, esmramc, 0]));
+        Self {
+            func,
+            smm,
+            ext_tseg_mbytes: 0,
+            smramc,
+            esmramc,
+        }
+    }
+
+    fn tseg_size_bytes(&self) -> u64 {
+        match (self.esmramc & ESMRAMC_TSEG_SZ_MASK) >> 1 {
+            0 => 1024 * 1024,
+            1 => 2 * 1024 * 1024,
+            2 => 8 * 1024 * 1024,
+            3 => {
+                let mb = u64::from(self.ext_tseg_mbytes);
+                if (1..=64).contains(&mb) {
+                    mb * 1024 * 1024
+                } else {
+                    8 * 1024 * 1024
+                }
+            }
+            _ => 8 * 1024 * 1024,
+        }
+    }
+
+    fn is_locked(&self) -> bool {
+        (self.smramc & SMRAMC_D_LCK) != 0
+    }
+}
+
+impl PciEndpoint for Q35HostBridge {
+    fn bdf(&self) -> (u8, u8, u8) {
+        self.func.bdf()
+    }
+
+    fn config_read(&self, offset: usize) -> u32 {
+        let aligned = offset & !3;
+        if aligned == MCH_EXT_TSEG_MBYTES {
+            let cur = self.func.read_u32(aligned);
+            return (cur & 0xffff_0000) | u32::from(self.ext_tseg_mbytes);
+        }
+        if aligned == MCH_SMRAM_DWORD {
+            let mut bytes = self.func.read_u32(aligned).to_le_bytes();
+            bytes[1] = self.smramc;
+            bytes[2] = self.esmramc;
+            return u32::from_le_bytes(bytes);
+        }
+        self.func.read_u32(aligned)
+    }
+
+    fn config_write(&mut self, offset: usize, val: u32) {
+        let aligned = offset & !3;
+        if aligned == MCH_EXT_TSEG_MBYTES {
+            if self.smm.is_some() && !self.is_locked() {
+                let req = (val & 0xffff) as u16;
+                // OVMF probes extended TSEG support by writing 0xFFFF and reading it back.
+                self.ext_tseg_mbytes = if req == 0xffff { req } else { req.min(64) };
+            }
+            let cur = self.func.read_u32(aligned);
+            self.func.write_u32_raw(
+                aligned,
+                (cur & 0xffff_0000) | u32::from(self.ext_tseg_mbytes),
+            );
+            return;
+        }
+        if aligned == MCH_SMRAM_DWORD {
+            let bytes = val.to_le_bytes();
+            let mut new_smramc = bytes[1];
+            let mut new_esmramc = bytes[2];
+            if self.is_locked() {
+                // Once D_LCK is set, SMRAMC and ESMRAMC TSEG bits are immutable until reset.
+                new_smramc = self.smramc;
+                new_esmramc = self.esmramc;
+            } else {
+                // Preserve C_BASE_SEG = 0b010; setting D_LCK automatically clears D_OPEN.
+                new_smramc = (new_smramc & !0x07) | SMRAMC_C_BASE_SEG;
+                if (new_smramc & SMRAMC_D_LCK) != 0 {
+                    new_smramc &= !SMRAMC_D_OPEN;
+                }
+                // Preserve read-only Q35 ESMRAMC cache bits (0x38).
+                new_esmramc = (new_esmramc & !ESMRAMC_DEFAULT) | ESMRAMC_DEFAULT;
+            }
+            self.smramc = new_smramc;
+            self.esmramc = new_esmramc;
+            let mut stored = val.to_le_bytes();
+            stored[1] = self.smramc;
+            stored[2] = self.esmramc;
+            self.func.write_u32_raw(aligned, u32::from_le_bytes(stored));
+
+            if let Some(smm) = &self.smm {
+                // On Intel Q35 MCH, TSEG is hidden from non-SMM (AS 0) iff BOTH
+                // SMRAMC.G_SMRAME (bit 3) AND ESMRAMC.T_EN (bit 0) are set.
+                // OVMF SmmAccess.Open() clears ESMRAMC.T_EN to expose TSEG to DXE,
+                // and SmmAccess.Close() sets ESMRAMC.T_EN to hide it again.
+                let tseg_closed =
+                    (self.esmramc & ESMRAMC_T_EN) != 0 && (self.smramc & SMRAMC_G_SMRAME) != 0;
+                smm.update_tseg(self.tseg_size_bytes(), !tseg_closed);
+            }
+            return;
+        }
+        self.func.write_u32(aligned, val);
+    }
+}
+
+/// ICH9 LPC Bridge (`00:1f.0`, `8086:2918`) with ACPI `PMBASE` and `GEN_PMCON_1.SMI_LOCK`.
+struct Ich9LpcBridge {
+    func: PciFunction,
+    smm: Option<Arc<SmmController>>,
+}
+
+impl Ich9LpcBridge {
+    fn new(smm: Option<Arc<SmmController>>) -> Self {
+        let mut func = PciFunction::new(0, 0x1f, 0, 0x8086, 0x2918);
+        func.set_class(0x06, 0x01, 0x00, 0x02); // ISA/LPC bridge
+        func.set_header_type(0x80); // Multi-function
+        // PMBASE (0x40): ACPI PM I/O base | I/O space bit (bit 0)
+        func.write_u32_raw(0x40, u32::from(ACPI_PM_IO_BASE) | 0x01);
+        // ACPI_CNTL (0x44): bit 7 enables ACPI I/O space
+        func.write_u32_raw(0x44, 0x80);
+        Self { func, smm }
+    }
+}
+
+impl PciEndpoint for Ich9LpcBridge {
+    fn bdf(&self) -> (u8, u8, u8) {
+        self.func.bdf()
+    }
+
+    fn config_read(&self, offset: usize) -> u32 {
+        self.func.read_u32(offset)
+    }
+
+    fn config_write(&mut self, offset: usize, val: u32) {
+        let aligned = offset & !3;
+        if aligned == ICH9_LPC_GEN_PMCON_1 {
+            let cur = self.func.read_u32(aligned);
+            // SMI_LOCK (bit 1) is write-once until reset.
+            let mut next = val;
+            if (cur as u16 & ICH9_LPC_SMI_LOCK) != 0 {
+                next |= u32::from(ICH9_LPC_SMI_LOCK);
+            }
+            if (next as u16 & ICH9_LPC_SMI_LOCK) != 0
+                && let Some(smm) = &self.smm
+            {
+                smm.set_smi_locked();
+            }
+            self.func.write_u32_raw(aligned, next);
+            return;
+        }
+        self.func.write_u32(aligned, val);
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 struct BarInfo {
@@ -293,19 +485,13 @@ impl PciBus {
     /// - `00:00.0` Intel Q35 MCH Host Bridge (`8086:29c0`) with PCIEXBAR pointing to `PCIE_ECAM_BASE`
     /// - `00:1f.0` Intel ICH9 LPC Bridge (`8086:2918`) with ACPI `PMBASE = 0x0600`
     pub fn new_q35_modern() -> Self {
-        let mut host_bridge = PciFunction::new(0, 0, 0, 0x8086, 0x29c0);
-        host_bridge.set_class(0x06, 0x00, 0x00, 0x00); // Host bridge
-        host_bridge.set_subsystem(0x1af4, 0x1100);
-        // PCIEXBAR (0x60): base address + enable bit (bit 0)
-        host_bridge.write_u32_raw(0x60, (PCIE_ECAM_BASE as u32) | 0x01);
+        Self::new_q35_modern_with_smm(None)
+    }
 
-        let mut lpc_bridge = PciFunction::new(0, 0x1f, 0, 0x8086, 0x2918);
-        lpc_bridge.set_class(0x06, 0x01, 0x00, 0x02); // ISA/LPC bridge
-        lpc_bridge.set_header_type(0x80); // Multi-function
-        // PMBASE (0x40): ACPI PM I/O base | I/O space bit (bit 0)
-        lpc_bridge.write_u32_raw(0x40, u32::from(ACPI_PM_IO_BASE) | 0x01);
-        // ACPI_CNTL (0x44): bit 7 enables ACPI I/O space
-        lpc_bridge.write_u32_raw(0x44, 0x80);
+    /// Creates a Q35 PCIe topology with optional SMM/TSEG controller wired to MCH & ICH9 LPC.
+    pub fn new_q35_modern_with_smm(smm: Option<Arc<SmmController>>) -> Self {
+        let host_bridge = Q35HostBridge::new(smm.clone());
+        let lpc_bridge = Ich9LpcBridge::new(smm);
 
         Self {
             config_address: 0,

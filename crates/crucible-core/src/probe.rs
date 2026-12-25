@@ -318,10 +318,9 @@ impl HostCapabilities {
     }
 
     /// Whether the minimum requirements to boot a KVM UEFI VM are satisfied.
+    /// Crucible's native `crucible-vmm` engine only requires `/dev/kvm` and OVMF UEFI firmware.
     pub fn is_ready_to_boot(&self) -> bool {
-        self.kvm.accessible
-            && self.qemu.is_some()
-            && (self.ovmf.is_some() || self.ovmf_secure_boot.is_some())
+        self.kvm.accessible && (self.ovmf.is_some() || self.ovmf_secure_boot.is_some())
     }
 
     /// Resolve whether Secure Boot should be active for a VM launch.

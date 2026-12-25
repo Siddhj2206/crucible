@@ -1,10 +1,23 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::acpi::build_fw_cfg_bundle;
+use crate::acpi::build_fw_cfg_bundle_with_options;
 use crate::error::Result;
 use crate::memory::{GuestMemory, HIGH_RAM_START, PCI_MMIO_HOLE_START};
-use crate::pci::{ACPI_PM_TIMER_PORT, ACPI_PM1A_CNT_PORT};
+use crate::pci::{
+    ACPI_PM_IO_BASE, ACPI_PM_TIMER_PORT, ACPI_PM1A_CNT_PORT, ACPI_SMI_EN_PORT, ACPI_SMI_STS_PORT,
+};
 use crate::smbios::build_smbios_bundle;
+
+/// Standard x86 APM Control / Status I/O ports (`0xB2` triggers software SMI for SMM).
+pub const APM_CNT_PORT: u16 = 0x00b2;
+pub const APM_STS_PORT: u16 = 0x00b3;
+
+const SMI_EN_GBL_SMI_EN: u32 = 1 << 0;
+const SMI_EN_APMC_EN: u32 = 1 << 5;
+const SMI_STS_APM_STS: u32 = 1 << 5;
+
+/// QEMU/OVMF ICH9 SMI feature negotiation bit 0: broadcast SMI to all vCPUs.
+const ICH9_LPC_SMI_F_BROADCAST: u64 = 1 << 0;
 
 /// Standard x86 CMOS/RTC I/O ports.
 pub const CMOS_INDEX_PORT: u16 = 0x70;
@@ -155,10 +168,24 @@ fn read_host_utc_bcd(reg: u8) -> u8 {
     }
 }
 
-/// ACPI PM Timer (3.579545 MHz) and PM1a_CNT S5 shutdown register.
+/// Outcome of a write to ACPI PM / ICH9 SMI / APM I/O ports.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AcpiPmWriteOutcome {
+    pub handled: bool,
+    pub shutdown: bool,
+    pub trigger_smi: bool,
+}
+
+/// ACPI PM Timer (3.579545 MHz), PM1a_EVT/CNT S5 shutdown registers, and ICH9 SMI/APM registers.
 pub struct AcpiPm {
     epoch: Instant,
+    pm1_sts: u16,
+    pm1_en: u16,
     pm1a_cnt: u16,
+    smi_en: u32,
+    smi_sts: u32,
+    apm_cnt: u8,
+    apm_sts: u8,
 }
 
 impl Default for AcpiPm {
@@ -171,11 +198,32 @@ impl AcpiPm {
     pub fn new() -> Self {
         Self {
             epoch: Instant::now(),
-            pm1a_cnt: 0,
+            pm1_sts: 0,
+            pm1_en: 0,
+            // Bit 0 (SCI_EN) = 1: platform starts in ACPI mode so Linux ACPICA's
+            // `acpi_enable()` succeeds without requiring legacy SMI_CMD handoff.
+            pm1a_cnt: 0x0001,
+            smi_en: 0,
+            smi_sts: 0,
+            apm_cnt: 0,
+            apm_sts: 0,
         }
     }
 
     pub fn read(&self, port: u16, data: &mut [u8]) -> bool {
+        if port == ACPI_PM_IO_BASE {
+            let val = u32::from(self.pm1_sts) | (u32::from(self.pm1_en) << 16);
+            let bytes = val.to_le_bytes();
+            let n = data.len().min(4);
+            data[..n].copy_from_slice(&bytes[..n]);
+            return true;
+        }
+        if port == ACPI_PM_IO_BASE + 2 {
+            let bytes = self.pm1_en.to_le_bytes();
+            let n = data.len().min(2);
+            data[..n].copy_from_slice(&bytes[..n]);
+            return true;
+        }
         if port == ACPI_PM_TIMER_PORT {
             // 3,579,545 Hz monotonic counter
             let nanos = self.epoch.elapsed().as_nanos();
@@ -191,20 +239,119 @@ impl AcpiPm {
             data[..n].copy_from_slice(&bytes[..n]);
             return true;
         }
+        if port == ACPI_SMI_EN_PORT {
+            let bytes = self.smi_en.to_le_bytes();
+            let n = data.len().min(4);
+            data[..n].copy_from_slice(&bytes[..n]);
+            return true;
+        }
+        if port == ACPI_SMI_STS_PORT {
+            let bytes = self.smi_sts.to_le_bytes();
+            let n = data.len().min(4);
+            data[..n].copy_from_slice(&bytes[..n]);
+            return true;
+        }
+        if port == APM_CNT_PORT {
+            data.fill(self.apm_cnt);
+            return true;
+        }
+        if port == APM_STS_PORT {
+            data.fill(self.apm_sts);
+            return true;
+        }
         false
     }
 
-    /// Returns `true` if the guest requested ACPI S5 poweroff (`SLP_EN` bit 13 set).
-    pub fn write(&mut self, port: u16, data: &[u8]) -> (bool, bool) {
+    /// Handles writes to `PM1a_EVT`, `PM1a_CNT`, `SMI_EN`, `SMI_STS`, `APM_CNT` (`0xB2`), and `APM_STS` (`0xB3`).
+    pub fn write(&mut self, port: u16, data: &[u8], smi_locked: bool) -> AcpiPmWriteOutcome {
+        if port == ACPI_PM_IO_BASE {
+            if data.len() >= 2 {
+                // PM1_STS is write-1-to-clear.
+                let w1c = u16::from_le_bytes([data[0], data[1]]);
+                self.pm1_sts &= !w1c;
+            }
+            if data.len() >= 4 {
+                self.pm1_en = u16::from_le_bytes([data[2], data[3]]);
+            }
+            return AcpiPmWriteOutcome {
+                handled: true,
+                shutdown: false,
+                trigger_smi: false,
+            };
+        }
+        if port == ACPI_PM_IO_BASE + 2 {
+            let mut bytes = self.pm1_en.to_le_bytes();
+            let n = data.len().min(2);
+            bytes[..n].copy_from_slice(&data[..n]);
+            self.pm1_en = u16::from_le_bytes(bytes);
+            return AcpiPmWriteOutcome {
+                handled: true,
+                shutdown: false,
+                trigger_smi: false,
+            };
+        }
         if port == ACPI_PM1A_CNT_PORT {
             let mut bytes = self.pm1a_cnt.to_le_bytes();
             let n = data.len().min(2);
             bytes[..n].copy_from_slice(&data[..n]);
             self.pm1a_cnt = u16::from_le_bytes(bytes);
             let shutdown = (self.pm1a_cnt & (1 << 13)) != 0;
-            return (true, shutdown);
+            return AcpiPmWriteOutcome {
+                handled: true,
+                shutdown,
+                trigger_smi: false,
+            };
         }
-        (false, false)
+        if port == ACPI_SMI_EN_PORT {
+            let mut bytes = self.smi_en.to_le_bytes();
+            let n = data.len().min(4);
+            bytes[..n].copy_from_slice(&data[..n]);
+            let mut next = u32::from_le_bytes(bytes);
+            if smi_locked {
+                // GBL_SMI_EN (bit 0) cannot be cleared once GEN_PMCON_1.SMI_LOCK is set.
+                next = (next & !SMI_EN_GBL_SMI_EN) | (self.smi_en & SMI_EN_GBL_SMI_EN);
+            }
+            self.smi_en = next;
+            return AcpiPmWriteOutcome {
+                handled: true,
+                shutdown: false,
+                trigger_smi: false,
+            };
+        }
+        if port == ACPI_SMI_STS_PORT {
+            let mut bytes = [0u8; 4];
+            let n = data.len().min(4);
+            bytes[..n].copy_from_slice(&data[..n]);
+            // Write-1-to-clear.
+            self.smi_sts &= !u32::from_le_bytes(bytes);
+            return AcpiPmWriteOutcome {
+                handled: true,
+                shutdown: false,
+                trigger_smi: false,
+            };
+        }
+        if port == APM_CNT_PORT {
+            self.apm_cnt = data.first().copied().unwrap_or(0);
+            let trigger_smi = (self.smi_en & (SMI_EN_GBL_SMI_EN | SMI_EN_APMC_EN))
+                == (SMI_EN_GBL_SMI_EN | SMI_EN_APMC_EN);
+            if trigger_smi {
+                self.smi_sts |= SMI_STS_APM_STS;
+            }
+            return AcpiPmWriteOutcome {
+                handled: true,
+                shutdown: false,
+                trigger_smi,
+            };
+        }
+        if port == APM_STS_PORT {
+            self.apm_sts = data.first().copied().unwrap_or(0);
+            return AcpiPmWriteOutcome {
+                handled: true,
+                shutdown: false,
+                trigger_smi: false,
+            };
+        }
+        AcpiPmWriteOutcome::default()
     }
 }
 
@@ -212,6 +359,7 @@ struct FwCfgFile {
     name: String,
     selector: u16,
     data: Vec<u8>,
+    writable: bool,
 }
 
 /// Minimal `fw_cfg` device (classic PIO + DMA) so OVMF discovers RAM (`etc/e820`) and CPUs.
@@ -220,16 +368,27 @@ pub struct FwCfg {
     offset: usize,
     dma_addr_hi: u32,
     num_cpus: u16,
+    broadcast_smi: bool,
     files: Vec<FwCfgFile>,
 }
 
 impl FwCfg {
     pub fn new(num_cpus: u16, ram_bytes: u64) -> Self {
+        Self::new_with_options(num_cpus, ram_bytes, false, false)
+    }
+
+    pub fn new_with_options(
+        num_cpus: u16,
+        ram_bytes: u64,
+        enable_tpm: bool,
+        enable_smm: bool,
+    ) -> Self {
         let mut cfg = Self {
             selector: 0,
             offset: 0,
             dma_addr_hi: 0,
             num_cpus,
+            broadcast_smi: false,
             files: Vec::new(),
         };
 
@@ -248,7 +407,7 @@ impl FwCfg {
         cfg.add_file("etc/e820", e820);
 
         // Expose ACPI tables + QEMU/OVMF table-loader so AcpiPlatformDxe installs ACPI cleanly.
-        let acpi = build_fw_cfg_bundle(num_cpus.min(255) as u8, ram_bytes);
+        let acpi = build_fw_cfg_bundle_with_options(num_cpus.min(255) as u8, ram_bytes, enable_tpm);
         cfg.add_file("etc/acpi/tables", acpi.tables);
         cfg.add_file("etc/acpi/rsdp", acpi.rsdp);
         cfg.add_file("etc/table-loader", acpi.table_loader);
@@ -261,7 +420,21 @@ impl FwCfg {
         // Advertise a 16 GiB 64-bit PCIe MMIO aperture to OVMF (matching ACPI DSDT `_CRS`)
         // so large 64-bit prefetchable BARs (4 GiB `virtio-gpu` RESOURCE_BLOB BAR2) allocate cleanly.
         cfg.add_file("opt/ovmf/X-PciMmio64Mb", b"16384\0".to_vec());
+
+        // When SMM is enabled, advertise broadcast SMI feature negotiation to OVMF SmmControl2Dxe.
+        if enable_smm {
+            cfg.add_file(
+                "etc/smi/supported-features",
+                ICH9_LPC_SMI_F_BROADCAST.to_le_bytes().to_vec(),
+            );
+            cfg.add_writable_file("etc/smi/requested-features", 0u64.to_le_bytes().to_vec());
+            cfg.add_file("etc/smi/features-ok", vec![0u8]);
+        }
         cfg
+    }
+
+    pub fn broadcast_smi_enabled(&self) -> bool {
+        self.broadcast_smi
     }
 
     /// Exposes an OpenFirmware `bootorder` file (`\n`-separated device paths) to OVMF BDS.
@@ -280,6 +453,17 @@ impl FwCfg {
             name: name.into(),
             selector,
             data,
+            writable: false,
+        });
+    }
+
+    pub fn add_writable_file(&mut self, name: impl Into<String>, data: Vec<u8>) {
+        let selector = FW_CFG_FILE_FIRST + (self.files.len() as u16);
+        self.files.push(FwCfgFile {
+            name: name.into(),
+            selector,
+            data,
+            writable: true,
         });
     }
 
@@ -392,8 +576,52 @@ impl FwCfg {
         } else if (control & FW_CFG_DMA_CTL_SKIP) != 0 {
             self.offset = self.offset.saturating_add(length);
         } else if (control & FW_CFG_DMA_CTL_WRITE) != 0 {
-            // Read-only fw_cfg entries reject writes cleanly.
-            status |= FW_CFG_DMA_CTL_ERROR;
+            let mut wrote_smi_req = None;
+            if let Some(file) = self
+                .files
+                .iter_mut()
+                .find(|f| f.selector == self.selector && f.writable)
+            {
+                let mut incoming = vec![0u8; length];
+                if mem.read_slice(address, &mut incoming).is_err() {
+                    status |= FW_CFG_DMA_CTL_ERROR;
+                } else {
+                    for (i, &b) in incoming.iter().enumerate() {
+                        if let Some(dst) = file.data.get_mut(self.offset + i) {
+                            *dst = b;
+                        }
+                    }
+                    self.offset = self.offset.saturating_add(length);
+                    if file.name == "etc/smi/requested-features" && file.data.len() >= 8 {
+                        wrote_smi_req = Some(u64::from_le_bytes([
+                            file.data[0],
+                            file.data[1],
+                            file.data[2],
+                            file.data[3],
+                            file.data[4],
+                            file.data[5],
+                            file.data[6],
+                            file.data[7],
+                        ]));
+                    }
+                }
+            } else {
+                // Read-only fw_cfg entries reject writes cleanly.
+                status |= FW_CFG_DMA_CTL_ERROR;
+            }
+            if let Some(req) = wrote_smi_req {
+                let ok = (req & !ICH9_LPC_SMI_F_BROADCAST) == 0;
+                if ok {
+                    self.broadcast_smi = (req & ICH9_LPC_SMI_F_BROADCAST) != 0;
+                }
+                if let Some(ok_file) = self
+                    .files
+                    .iter_mut()
+                    .find(|f| f.name == "etc/smi/features-ok")
+                {
+                    ok_file.data = vec![u8::from(ok)];
+                }
+            }
         }
 
         mem.write_slice(desc_gpa, &status.to_be_bytes())?;

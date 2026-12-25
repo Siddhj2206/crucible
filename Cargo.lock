@@ -322,6 +322,7 @@ dependencies = [
  "clap",
  "crucible-core",
  "crucible-vmm",
+ "libc",
  "notify",
  "serde",
  "serde_json",

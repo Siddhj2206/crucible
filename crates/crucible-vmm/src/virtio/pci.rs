@@ -1,4 +1,5 @@
-//! Modern VirtIO 1.1+ PCIe transport with MSI-X (`KVM_SIGNAL_MSI`) and INTx fallback.
+//! Modern VirtIO 1.1+ PCIe endpoint (`PciEndpoint`) with `KVM_IOEVENTFD` queue kicks
+//! and `KVM_IRQFD` + `KVM_SET_GSI_ROUTING` MSI-X interrupt delivery.
 //!
 //! Layout inside 64 KiB 64-bit MMIO BAR4:
 //! - `0x0000..0x1000`: Common Configuration (`VIRTIO_PCI_CAP_COMMON_CFG`)
@@ -8,9 +9,22 @@
 //! - `0x4000..0x5000`: MSI-X Vector Table (16 vectors × 16 bytes)
 //! - `0x5000..0x6000`: MSI-X Pending Bit Array
 
+#![allow(
+    unsafe_code,
+    reason = "Audited epoll_create1/epoll_ctl/epoll_wait for zero-CPU-idle ioeventfd worker"
+)]
+
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use vmm_sys_util::eventfd::EventFd;
+
 use crate::error::Result;
+use crate::kvm::IrqRouter;
 use crate::memory::GuestMemory;
-use crate::pci::{PciFunction, PciInterrupt};
+use crate::pci::{PciEndpoint, PciFunction};
 use crate::virtio::{VirtQueue, VirtioDevice};
 
 pub const VIRTIO_PCI_BAR_INDEX: usize = 4;
@@ -35,6 +49,7 @@ const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
 const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 
 const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
+const EPOLL_TOKEN_STOP: u64 = u64::MAX;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct MsixEntry {
@@ -44,11 +59,13 @@ struct MsixEntry {
     vector_ctrl: u32, // bit 0 = masked (starts masked per PCIe spec)
 }
 
-/// Modern VirtIO 1.1+ PCIe transport wrapping any `VirtioDevice`.
-pub struct VirtioPciTransport {
-    pub slot: u8,
-    pub irq: u32,
-    pub msix_cap_offset: u8,
+struct MsixBinding {
+    gsi: u32,
+    irqfd: EventFd,
+}
+
+struct VirtioDeviceState {
+    irq: u32,
     device: Box<dyn VirtioDevice>,
     queues: Vec<VirtQueue>,
     queue_msix_vectors: Vec<u16>,
@@ -61,12 +78,104 @@ pub struct VirtioPciTransport {
     config_generation: u8,
     isr_status: u8,
     msix_table: [MsixEntry; MSIX_MAX_VECTORS],
+    msix_bindings: Vec<Option<MsixBinding>>,
     msix_pba: u64,
 }
 
-impl VirtioPciTransport {
-    /// Creates a `VirtioPciTransport` and populates the corresponding `PciFunction`
-    /// with VirtIO 1.1+ capabilities, MSI-X capability, and 64-bit BAR4.
+impl VirtioDeviceState {
+    fn sync_msix_binding(&mut self, idx: usize, irqs: &IrqRouter) {
+        let Some(entry) = self.msix_table.get(idx).copied() else {
+            return;
+        };
+        let addr = (u64::from(entry.msg_addr_hi) << 32) | u64::from(entry.msg_addr_lo);
+        if addr == 0 {
+            return;
+        }
+        if let Some(binding) = &self.msix_bindings[idx] {
+            let _ = irqs.update_msi_route(binding.gsi, addr, entry.msg_data);
+        } else if let Ok((gsi, irqfd)) = irqs.allocate_msi_irqfd(addr, entry.msg_data) {
+            self.msix_bindings[idx] = Some(MsixBinding { gsi, irqfd });
+        }
+    }
+
+    fn signal_queue_irq(
+        &mut self,
+        qidx: usize,
+        msix_enabled: bool,
+        msix_func_masked: bool,
+        irqs: &IrqRouter,
+    ) {
+        if msix_enabled {
+            let vec = self
+                .queue_msix_vectors
+                .get(qidx)
+                .copied()
+                .unwrap_or(VIRTIO_MSI_NO_VECTOR);
+            if vec != VIRTIO_MSI_NO_VECTOR && usize::from(vec) < MSIX_MAX_VECTORS {
+                let idx = usize::from(vec);
+                let entry = self.msix_table[idx];
+                if msix_func_masked || (entry.vector_ctrl & 1) != 0 {
+                    self.msix_pba |= 1u64 << vec;
+                    return;
+                }
+                if let Some(binding) = &self.msix_bindings[idx] {
+                    // Fast path: write directly into KVM's kernel irqfd.
+                    let _ = binding.irqfd.write(1);
+                    return;
+                }
+                let addr = (u64::from(entry.msg_addr_hi) << 32) | u64::from(entry.msg_addr_lo);
+                if addr != 0 {
+                    let _ = irqs.signal_msi(addr, entry.msg_data);
+                }
+            }
+            return;
+        }
+        self.isr_status |= 0x01;
+        let _ = irqs.pulse_irq(self.irq);
+    }
+}
+
+struct RegisteredIoevent {
+    mmio_addr: u64,
+    evt: EventFd,
+}
+
+struct QueueWorker {
+    epoll_fd: OwnedFd,
+    stop_evt: EventFd,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for QueueWorker {
+    fn drop(&mut self) {
+        let _ = self.stop_evt.write(1);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Modern VirtIO 1.1+ PCIe endpoint wrapping any `VirtioDevice`.
+pub struct VirtioPciDevice {
+    func: PciFunction,
+    msix_cap_offset: u8,
+    msix_enabled: Arc<AtomicBool>,
+    msix_func_masked: Arc<AtomicBool>,
+    state: Arc<Mutex<VirtioDeviceState>>,
+    ioevents: Vec<Option<RegisteredIoevent>>,
+    irqs: Option<Arc<IrqRouter>>,
+    worker: Option<QueueWorker>,
+}
+
+impl Drop for VirtioPciDevice {
+    fn drop(&mut self) {
+        self.unregister_all_ioevents();
+        self.worker = None;
+    }
+}
+
+impl VirtioPciDevice {
+    /// Creates a `VirtioPciDevice` with VirtIO 1.1+ capabilities, MSI-X capability, and 64-bit BAR4.
     pub fn new(
         slot: u8,
         bar_base: u64,
@@ -74,7 +183,7 @@ impl VirtioPciTransport {
         class: u8,
         subclass: u8,
         device: Box<dyn VirtioDevice>,
-    ) -> (PciFunction, Self) {
+    ) -> Self {
         let virtio_id = device.device_id() as u16;
         let mut func = PciFunction::new(0, slot, 0, 0x1af4, 0x1040 + virtio_id);
         // Revision 1 = VirtIO 1.0+ non-transitional modern device
@@ -132,16 +241,17 @@ impl VirtioPciTransport {
             .iter()
             .map(|&max| VirtQueue::new(max))
             .collect();
-        let queue_msix_vectors = vec![VIRTIO_MSI_NO_VECTOR; queues.len()];
+        let num_queues = queues.len();
+        let queue_msix_vectors = vec![VIRTIO_MSI_NO_VECTOR; num_queues];
         let mut msix_table = [MsixEntry::default(); MSIX_MAX_VECTORS];
         for entry in &mut msix_table {
             entry.vector_ctrl = 1; // Masked by default
         }
+        let mut msix_bindings = Vec::with_capacity(MSIX_MAX_VECTORS);
+        msix_bindings.resize_with(MSIX_MAX_VECTORS, || None);
 
-        let transport = Self {
-            slot,
+        let state = Arc::new(Mutex::new(VirtioDeviceState {
             irq,
-            msix_cap_offset,
             device,
             queues,
             queue_msix_vectors,
@@ -154,160 +264,226 @@ impl VirtioPciTransport {
             config_generation: 0,
             isr_status: 0,
             msix_table,
+            msix_bindings,
             msix_pba: 0,
+        }));
+
+        let mut ioevents = Vec::with_capacity(num_queues);
+        ioevents.resize_with(num_queues, || None);
+
+        Self {
+            func,
+            msix_cap_offset,
+            msix_enabled: Arc::new(AtomicBool::new(false)),
+            msix_func_masked: Arc::new(AtomicBool::new(false)),
+            state,
+            ioevents,
+            irqs: None,
+            worker: None,
+        }
+    }
+
+    fn ensure_worker(&mut self, mem: &Arc<GuestMemory>, irqs: &Arc<IrqRouter>) -> bool {
+        if self.worker.is_some() {
+            return true;
+        }
+        // SAFETY: `epoll_create1(EPOLL_CLOEXEC)` is a standard Linux syscall.
+        let raw_ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if raw_ep < 0 {
+            return false;
+        }
+        // SAFETY: `raw_ep` is a valid newly created epoll fd.
+        let epoll_fd = unsafe { OwnedFd::from_raw_fd(raw_ep) };
+        let Ok(stop_evt) = EventFd::new(libc::EFD_NONBLOCK) else {
+            return false;
         };
-
-        (func, transport)
-    }
-
-    pub fn bar_read(&mut self, offset: u64, data: &mut [u8]) {
-        if offset < u64::from(COMMON_CFG_OFFSET + COMMON_CFG_LEN) {
-            self.read_common_cfg(offset, data);
-        } else if (u64::from(ISR_CFG_OFFSET)..u64::from(ISR_CFG_OFFSET + ISR_CFG_LEN))
-            .contains(&offset)
+        let mut ev = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: EPOLL_TOKEN_STOP,
+        };
+        // SAFETY: `epoll_fd` and `stop_evt` are valid fds; `ev` is valid for the call.
+        if unsafe {
+            libc::epoll_ctl(
+                epoll_fd.as_raw_fd(),
+                libc::EPOLL_CTL_ADD,
+                stop_evt.as_raw_fd(),
+                &mut ev,
+            )
+        } < 0
         {
-            if let Some(first) = data.first_mut() {
-                *first = self.isr_status;
-                self.isr_status = 0; // Read-to-clear
-            }
-            for b in data.iter_mut().skip(1) {
-                *b = 0;
-            }
-        } else if (u64::from(DEVICE_CFG_OFFSET)..u64::from(DEVICE_CFG_OFFSET + DEVICE_CFG_LEN))
-            .contains(&offset)
-        {
-            self.device
-                .config_read(offset - u64::from(DEVICE_CFG_OFFSET), data);
-        } else if (u64::from(MSIX_TABLE_OFFSET)..u64::from(MSIX_TABLE_OFFSET + 0x1000))
-            .contains(&offset)
-        {
-            self.read_msix_table(offset - u64::from(MSIX_TABLE_OFFSET), data);
-        } else if (u64::from(MSIX_PBA_OFFSET)..u64::from(MSIX_PBA_OFFSET + 0x1000))
-            .contains(&offset)
-        {
-            let bytes = self.msix_pba.to_le_bytes();
-            let rel = (offset - u64::from(MSIX_PBA_OFFSET)) as usize;
-            for (i, dst) in data.iter_mut().enumerate() {
-                *dst = bytes.get(rel + i).copied().unwrap_or(0);
-            }
-        } else {
-            data.fill(0);
+            return false;
         }
-    }
 
-    pub fn bar_write(
-        &mut self,
-        offset: u64,
-        data: &[u8],
-        mem: &GuestMemory,
-        msix_enabled: bool,
-        msix_func_masked: bool,
-    ) -> Result<Option<PciInterrupt>> {
-        if offset < u64::from(COMMON_CFG_OFFSET + COMMON_CFG_LEN) {
-            self.write_common_cfg(offset, data);
-            return Ok(None);
-        }
-        if (u64::from(NOTIFY_CFG_OFFSET)..u64::from(NOTIFY_CFG_OFFSET + NOTIFY_CFG_LEN))
-            .contains(&offset)
-        {
-            let rel = offset - u64::from(NOTIFY_CFG_OFFSET);
-            let qidx = if data.len() >= 2 {
-                let val = u16::from_le_bytes([data[0], data[1]]) as usize;
-                if val < self.queues.len() {
-                    val
-                } else {
-                    (rel / u64::from(NOTIFY_OFF_MULTIPLIER)) as usize
+        let ep_raw = epoll_fd.as_raw_fd();
+        let state = Arc::clone(&self.state);
+        let mem_clone = Arc::clone(mem);
+        let irqs_clone = Arc::clone(irqs);
+        let msix_enabled = Arc::clone(&self.msix_enabled);
+        let msix_func_masked = Arc::clone(&self.msix_func_masked);
+        let slot = self.func.device;
+
+        let handle = thread::Builder::new()
+            .name(format!("crucible-virtio-{slot}"))
+            .spawn(move || {
+                let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+                loop {
+                    // SAFETY: `ep_raw` is owned by `QueueWorker` and stays open until thread exits.
+                    let n = unsafe {
+                        libc::epoll_wait(ep_raw, events.as_mut_ptr(), events.len() as i32, -1)
+                    };
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        break;
+                    }
+                    for ev in &events[..n as usize] {
+                        if ev.u64 == EPOLL_TOKEN_STOP {
+                            return;
+                        }
+                        let qidx = (ev.u64 & 0xffff) as usize;
+                        let fd = (ev.u64 >> 32) as i32;
+                        let mut counter = 0u64;
+                        // Drain eventfd counter (non-blocking).
+                        // SAFETY: `fd` is a valid non-blocking EventFd; `counter` is 8 bytes.
+                        let _ = unsafe {
+                            libc::read(fd, (&mut counter as *mut u64).cast::<libc::c_void>(), 8)
+                        };
+
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let raised = {
+                            let VirtioDeviceState { device, queues, .. } = &mut *guard;
+                            queues
+                                .get_mut(qidx)
+                                .and_then(|q| device.process_queue(qidx, q, &mem_clone).ok())
+                                .unwrap_or(false)
+                        };
+                        if raised {
+                            guard.signal_queue_irq(
+                                qidx,
+                                msix_enabled.load(Ordering::Acquire),
+                                msix_func_masked.load(Ordering::Acquire),
+                                &irqs_clone,
+                            );
+                        }
+                    }
                 }
-            } else {
-                (rel / u64::from(NOTIFY_OFF_MULTIPLIER)) as usize
-            };
+            })
+            .ok();
 
-            if let Some(q) = self.queues.get_mut(qidx)
-                && self.device.process_queue(qidx, q, mem)?
-            {
-                return Ok(self.signal_queue_irq(qidx, msix_enabled, msix_func_masked));
-            }
-            return Ok(None);
-        }
-        if (u64::from(DEVICE_CFG_OFFSET)..u64::from(DEVICE_CFG_OFFSET + DEVICE_CFG_LEN))
-            .contains(&offset)
-        {
-            self.device
-                .config_write(offset - u64::from(DEVICE_CFG_OFFSET), data);
-            return Ok(None);
-        }
-        if (u64::from(MSIX_TABLE_OFFSET)..u64::from(MSIX_TABLE_OFFSET + 0x1000)).contains(&offset) {
-            self.write_msix_table(offset - u64::from(MSIX_TABLE_OFFSET), data);
-        }
-        Ok(None)
+        self.worker = Some(QueueWorker {
+            epoll_fd,
+            stop_evt,
+            handle,
+        });
+        true
     }
 
-    fn signal_queue_irq(
+    fn register_queue_ioevent(
         &mut self,
         qidx: usize,
-        msix_enabled: bool,
-        msix_func_masked: bool,
-    ) -> Option<PciInterrupt> {
-        if msix_enabled {
-            let vec = self
-                .queue_msix_vectors
-                .get(qidx)
-                .copied()
-                .unwrap_or(VIRTIO_MSI_NO_VECTOR);
-            if vec != VIRTIO_MSI_NO_VECTOR && usize::from(vec) < MSIX_MAX_VECTORS {
-                let entry = self.msix_table[usize::from(vec)];
-                if msix_func_masked || (entry.vector_ctrl & 1) != 0 {
-                    self.msix_pba |= 1u64 << vec;
-                    return None;
-                }
-                let addr = (u64::from(entry.msg_addr_hi) << 32) | u64::from(entry.msg_addr_lo);
-                if addr != 0 {
-                    return Some(PciInterrupt::Msi {
-                        addr,
-                        data: entry.msg_data,
-                    });
-                }
-            }
-            return None;
+        mem: &Arc<GuestMemory>,
+        irqs: &Arc<IrqRouter>,
+    ) {
+        if qidx >= self.ioevents.len() || self.ioevents[qidx].is_some() {
+            return;
         }
-        self.isr_status |= 0x01;
-        Some(PciInterrupt::Intx(self.irq))
+        let bar_base = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
+        if bar_base == 0 {
+            return;
+        }
+        if !self.ensure_worker(mem, irqs) {
+            return;
+        }
+        let Ok(evt) = EventFd::new(libc::EFD_NONBLOCK) else {
+            return;
+        };
+        let mmio_addr = bar_base
+            + u64::from(NOTIFY_CFG_OFFSET)
+            + (qidx as u64) * u64::from(NOTIFY_OFF_MULTIPLIER);
+        if irqs.register_ioeventfd(&evt, mmio_addr).is_err() {
+            return;
+        }
+        if let Some(worker) = &self.worker {
+            let token = ((evt.as_raw_fd() as u64) << 32) | (qidx as u64);
+            let mut ev = libc::epoll_event {
+                events: libc::EPOLLIN as u32,
+                u64: token,
+            };
+            // SAFETY: `worker.epoll_fd` and `evt` are valid fds.
+            let added = unsafe {
+                libc::epoll_ctl(
+                    worker.epoll_fd.as_raw_fd(),
+                    libc::EPOLL_CTL_ADD,
+                    evt.as_raw_fd(),
+                    &mut ev,
+                )
+            };
+            if added < 0 {
+                let _ = irqs.unregister_ioeventfd(&evt, mmio_addr);
+                return;
+            }
+        }
+        self.irqs = Some(Arc::clone(irqs));
+        self.ioevents[qidx] = Some(RegisteredIoevent { mmio_addr, evt });
     }
 
-    fn read_common_cfg(&self, offset: u64, data: &mut [u8]) {
-        let qidx = usize::from(self.queue_select);
-        let q = self.queues.get(qidx);
+    fn unregister_all_ioevents(&mut self) {
+        for slot in &mut self.ioevents {
+            if let Some(reg) = slot.take() {
+                if let Some(worker) = &self.worker {
+                    // SAFETY: `worker.epoll_fd` and `reg.evt` are valid fds.
+                    unsafe {
+                        let _ = libc::epoll_ctl(
+                            worker.epoll_fd.as_raw_fd(),
+                            libc::EPOLL_CTL_DEL,
+                            reg.evt.as_raw_fd(),
+                            std::ptr::null_mut(),
+                        );
+                    }
+                }
+                if let Some(irqs) = &self.irqs {
+                    let _ = irqs.unregister_ioeventfd(&reg.evt, reg.mmio_addr);
+                }
+            }
+        }
+    }
+
+    fn read_common_cfg(st: &VirtioDeviceState, offset: u64, data: &mut [u8]) {
+        let qidx = usize::from(st.queue_select);
+        let q = st.queues.get(qidx);
         let val_u64: u64 = match offset {
-            0x00 => u64::from(self.device_feature_select),
+            0x00 => u64::from(st.device_feature_select),
             0x04 => {
-                let f = self.device.features();
-                if self.device_feature_select == 0 {
+                let f = st.device.features();
+                if st.device_feature_select == 0 {
                     f & 0xffff_ffff
                 } else {
                     f >> 32
                 }
             }
-            0x08 => u64::from(self.driver_feature_select),
+            0x08 => u64::from(st.driver_feature_select),
             0x0c => {
-                if self.driver_feature_select == 0 {
-                    self.driver_features & 0xffff_ffff
+                if st.driver_feature_select == 0 {
+                    st.driver_features & 0xffff_ffff
                 } else {
-                    self.driver_features >> 32
+                    st.driver_features >> 32
                 }
             }
-            0x10 => u64::from(self.msix_config_vector),
-            0x12 => self.queues.len() as u64,
-            0x14 => u64::from(self.device_status),
-            0x15 => u64::from(self.config_generation),
-            0x16 => u64::from(self.queue_select),
+            0x10 => u64::from(st.msix_config_vector),
+            0x12 => st.queues.len() as u64,
+            0x14 => u64::from(st.device_status),
+            0x15 => u64::from(st.config_generation),
+            0x16 => u64::from(st.queue_select),
             0x18 => q.map_or(0, |q| u64::from(q.size)),
-            0x1a => self
+            0x1a => st
                 .queue_msix_vectors
                 .get(qidx)
                 .copied()
                 .map_or(u64::from(VIRTIO_MSI_NO_VECTOR), u64::from),
             0x1c => q.map_or(0, |q| u64::from(q.ready)),
-            0x1e => u64::from(self.queue_select), // queue_notify_off
+            0x1e => u64::from(st.queue_select), // queue_notify_off
             0x20 => q.map_or(0, |q| q.desc_addr),
             0x24 => q.map_or(0, |q| q.desc_addr >> 32),
             0x28 => q.map_or(0, |q| q.avail_addr),
@@ -321,110 +497,137 @@ impl VirtioPciTransport {
         data[..n].copy_from_slice(&bytes[..n]);
     }
 
-    fn write_common_cfg(&mut self, offset: u64, data: &[u8]) {
+    fn write_common_cfg(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        mem: &Arc<GuestMemory>,
+        irqs: Option<&Arc<IrqRouter>>,
+    ) {
         let mut buf = [0u8; 8];
         let n = data.len().min(8);
         buf[..n].copy_from_slice(&data[..n]);
         let val = u64::from_le_bytes(buf);
-        let qidx = usize::from(self.queue_select);
 
-        match offset {
-            0x00 => self.device_feature_select = val as u32,
-            0x08 => self.driver_feature_select = val as u32,
-            0x0c => {
-                if self.driver_feature_select == 0 {
-                    self.driver_features =
-                        (self.driver_features & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
-                } else {
-                    self.driver_features = (self.driver_features & 0x0000_0000_ffff_ffff)
-                        | ((val & 0xffff_ffff) << 32);
-                }
-            }
-            0x10 => self.msix_config_vector = val as u16,
-            0x14 => {
-                self.device_status = val as u8;
-                if self.device_status == 0 {
-                    self.isr_status = 0;
-                    self.msix_config_vector = VIRTIO_MSI_NO_VECTOR;
-                    for q in &mut self.queues {
-                        q.ready = false;
-                        q.size = q.max_size;
-                        q.next_avail = 0;
-                        q.next_used = 0;
-                    }
-                    self.queue_msix_vectors.fill(VIRTIO_MSI_NO_VECTOR);
-                    self.device.reset();
-                }
-            }
-            0x16 => self.queue_select = val as u16,
-            0x18 => {
-                if let Some(q) = self.queues.get_mut(qidx) {
-                    q.size = (val as u16).min(q.max_size);
-                }
-            }
-            0x1a => {
-                if let Some(v) = self.queue_msix_vectors.get_mut(qidx) {
-                    *v = val as u16;
-                }
-            }
-            0x1c => {
-                if let Some(q) = self.queues.get_mut(qidx) {
-                    q.ready = (val as u16) != 0;
-                }
-            }
-            0x20 => {
-                if let Some(q) = self.queues.get_mut(qidx) {
-                    if data.len() == 8 {
-                        q.desc_addr = val;
+        let mut activated_queue = None;
+        let mut did_reset = false;
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let qidx = usize::from(st.queue_select);
+
+            match offset {
+                0x00 => st.device_feature_select = val as u32,
+                0x08 => st.driver_feature_select = val as u32,
+                0x0c => {
+                    if st.driver_feature_select == 0 {
+                        st.driver_features =
+                            (st.driver_features & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
                     } else {
-                        q.desc_addr = (q.desc_addr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
+                        st.driver_features = (st.driver_features & 0x0000_0000_ffff_ffff)
+                            | ((val & 0xffff_ffff) << 32);
                     }
                 }
-            }
-            0x24 => {
-                if let Some(q) = self.queues.get_mut(qidx) {
-                    q.desc_addr =
-                        (q.desc_addr & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32);
-                }
-            }
-            0x28 => {
-                if let Some(q) = self.queues.get_mut(qidx) {
-                    if data.len() == 8 {
-                        q.avail_addr = val;
-                    } else {
-                        q.avail_addr = (q.avail_addr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
+                0x10 => st.msix_config_vector = val as u16,
+                0x14 => {
+                    st.device_status = val as u8;
+                    if st.device_status == 0 {
+                        st.isr_status = 0;
+                        st.msix_config_vector = VIRTIO_MSI_NO_VECTOR;
+                        for q in &mut st.queues {
+                            q.ready = false;
+                            q.size = q.max_size;
+                            q.next_avail = 0;
+                            q.next_used = 0;
+                        }
+                        st.queue_msix_vectors.fill(VIRTIO_MSI_NO_VECTOR);
+                        st.device.reset();
+                        did_reset = true;
                     }
                 }
-            }
-            0x2c => {
-                if let Some(q) = self.queues.get_mut(qidx) {
-                    q.avail_addr =
-                        (q.avail_addr & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32);
-                }
-            }
-            0x30 => {
-                if let Some(q) = self.queues.get_mut(qidx) {
-                    if data.len() == 8 {
-                        q.used_addr = val;
-                    } else {
-                        q.used_addr = (q.used_addr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
+                0x16 => st.queue_select = val as u16,
+                0x18 => {
+                    if let Some(q) = st.queues.get_mut(qidx) {
+                        q.size = (val as u16).min(q.max_size);
                     }
                 }
-            }
-            0x34 => {
-                if let Some(q) = self.queues.get_mut(qidx) {
-                    q.used_addr =
-                        (q.used_addr & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32);
+                0x1a => {
+                    if let Some(v) = st.queue_msix_vectors.get_mut(qidx) {
+                        *v = val as u16;
+                    }
                 }
+                0x1c => {
+                    if let Some(q) = st.queues.get_mut(qidx) {
+                        let ready = (val as u16) != 0;
+                        q.ready = ready;
+                        if ready {
+                            activated_queue = Some(qidx);
+                        }
+                    }
+                }
+                0x20 => {
+                    if let Some(q) = st.queues.get_mut(qidx) {
+                        if data.len() == 8 {
+                            q.desc_addr = val;
+                        } else {
+                            q.desc_addr =
+                                (q.desc_addr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
+                        }
+                    }
+                }
+                0x24 => {
+                    if let Some(q) = st.queues.get_mut(qidx) {
+                        q.desc_addr =
+                            (q.desc_addr & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32);
+                    }
+                }
+                0x28 => {
+                    if let Some(q) = st.queues.get_mut(qidx) {
+                        if data.len() == 8 {
+                            q.avail_addr = val;
+                        } else {
+                            q.avail_addr =
+                                (q.avail_addr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
+                        }
+                    }
+                }
+                0x2c => {
+                    if let Some(q) = st.queues.get_mut(qidx) {
+                        q.avail_addr =
+                            (q.avail_addr & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32);
+                    }
+                }
+                0x30 => {
+                    if let Some(q) = st.queues.get_mut(qidx) {
+                        if data.len() == 8 {
+                            q.used_addr = val;
+                        } else {
+                            q.used_addr =
+                                (q.used_addr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
+                        }
+                    }
+                }
+                0x34 => {
+                    if let Some(q) = st.queues.get_mut(qidx) {
+                        q.used_addr =
+                            (q.used_addr & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        }
+
+        if did_reset {
+            self.unregister_all_ioevents();
+        } else if let (Some(qidx), Some(irqs)) = (activated_queue, irqs) {
+            self.register_queue_ioevent(qidx, mem, irqs);
         }
     }
 
-    fn read_msix_table(&self, offset: u64, data: &mut [u8]) {
+    fn read_msix_table(st: &VirtioDeviceState, offset: u64, data: &mut [u8]) {
         let idx = (offset / 16) as usize;
         let field = (offset % 16) as usize;
-        let Some(entry) = self.msix_table.get(idx) else {
+        let Some(entry) = st.msix_table.get(idx) else {
             data.fill(0);
             return;
         };
@@ -438,10 +641,15 @@ impl VirtioPciTransport {
         }
     }
 
-    fn write_msix_table(&mut self, offset: u64, data: &[u8]) {
+    fn write_msix_table(
+        st: &mut VirtioDeviceState,
+        offset: u64,
+        data: &[u8],
+        irqs: Option<&Arc<IrqRouter>>,
+    ) {
         let idx = (offset / 16) as usize;
         let field = (offset % 16) as usize;
-        let Some(entry) = self.msix_table.get_mut(idx) else {
+        let Some(entry) = st.msix_table.get_mut(idx) else {
             return;
         };
         let mut raw = [0u8; 16];
@@ -458,6 +666,139 @@ impl VirtioPciTransport {
         entry.msg_addr_hi = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
         entry.msg_data = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
         entry.vector_ctrl = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+
+        if let Some(irqs) = irqs {
+            st.sync_msix_binding(idx, irqs);
+        }
+    }
+}
+
+impl PciEndpoint for VirtioPciDevice {
+    fn bdf(&self) -> (u8, u8, u8) {
+        (self.func.bus, self.func.device, self.func.function)
+    }
+
+    fn config_read(&self, offset: usize) -> u32 {
+        self.func.read_u32(offset)
+    }
+
+    fn config_write(&mut self, offset: usize, val: u32) {
+        let old_bar = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
+        self.func.write_u32(offset, val);
+        let new_bar = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
+        if old_bar != new_bar {
+            self.unregister_all_ioevents();
+        }
+        let (enabled, func_masked) = self.func.msix_control(self.msix_cap_offset);
+        self.msix_enabled.store(enabled, Ordering::Release);
+        self.msix_func_masked.store(func_masked, Ordering::Release);
+    }
+
+    fn mmio_read(&mut self, addr: u64, data: &mut [u8]) -> bool {
+        let bar_base = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
+        if bar_base == 0 || addr < bar_base || addr >= bar_base + VIRTIO_PCI_BAR_SIZE {
+            return false;
+        }
+        let offset = addr - bar_base;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if offset < u64::from(COMMON_CFG_OFFSET + COMMON_CFG_LEN) {
+            Self::read_common_cfg(&st, offset, data);
+        } else if (u64::from(ISR_CFG_OFFSET)..u64::from(ISR_CFG_OFFSET + ISR_CFG_LEN))
+            .contains(&offset)
+        {
+            if let Some(first) = data.first_mut() {
+                *first = st.isr_status;
+                st.isr_status = 0; // Read-to-clear
+            }
+            for b in data.iter_mut().skip(1) {
+                *b = 0;
+            }
+        } else if (u64::from(DEVICE_CFG_OFFSET)..u64::from(DEVICE_CFG_OFFSET + DEVICE_CFG_LEN))
+            .contains(&offset)
+        {
+            st.device
+                .config_read(offset - u64::from(DEVICE_CFG_OFFSET), data);
+        } else if (u64::from(MSIX_TABLE_OFFSET)..u64::from(MSIX_TABLE_OFFSET + 0x1000))
+            .contains(&offset)
+        {
+            Self::read_msix_table(&st, offset - u64::from(MSIX_TABLE_OFFSET), data);
+        } else if (u64::from(MSIX_PBA_OFFSET)..u64::from(MSIX_PBA_OFFSET + 0x1000))
+            .contains(&offset)
+        {
+            let bytes = st.msix_pba.to_le_bytes();
+            let rel = (offset - u64::from(MSIX_PBA_OFFSET)) as usize;
+            for (i, dst) in data.iter_mut().enumerate() {
+                *dst = bytes.get(rel + i).copied().unwrap_or(0);
+            }
+        } else {
+            data.fill(0);
+        }
+        true
+    }
+
+    fn mmio_write(
+        &mut self,
+        addr: u64,
+        data: &[u8],
+        mem: &Arc<GuestMemory>,
+        irqs: Option<&Arc<IrqRouter>>,
+    ) -> Result<bool> {
+        let bar_base = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
+        if bar_base == 0 || addr < bar_base || addr >= bar_base + VIRTIO_PCI_BAR_SIZE {
+            return Ok(false);
+        }
+        let offset = addr - bar_base;
+        if offset < u64::from(COMMON_CFG_OFFSET + COMMON_CFG_LEN) {
+            self.write_common_cfg(offset, data, mem, irqs);
+            return Ok(true);
+        }
+        if (u64::from(NOTIFY_CFG_OFFSET)..u64::from(NOTIFY_CFG_OFFSET + NOTIFY_CFG_LEN))
+            .contains(&offset)
+        {
+            let rel = offset - u64::from(NOTIFY_CFG_OFFSET);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let qidx = if data.len() >= 2 {
+                let val = u16::from_le_bytes([data[0], data[1]]) as usize;
+                if val < st.queues.len() {
+                    val
+                } else {
+                    (rel / u64::from(NOTIFY_OFF_MULTIPLIER)) as usize
+                }
+            } else {
+                (rel / u64::from(NOTIFY_OFF_MULTIPLIER)) as usize
+            };
+
+            let raised = {
+                let VirtioDeviceState { device, queues, .. } = &mut *st;
+                if let Some(q) = queues.get_mut(qidx) {
+                    device.process_queue(qidx, q, mem)?
+                } else {
+                    false
+                }
+            };
+            if raised && let Some(irqs) = irqs {
+                st.signal_queue_irq(
+                    qidx,
+                    self.msix_enabled.load(Ordering::Acquire),
+                    self.msix_func_masked.load(Ordering::Acquire),
+                    irqs,
+                );
+            }
+            return Ok(true);
+        }
+        if (u64::from(DEVICE_CFG_OFFSET)..u64::from(DEVICE_CFG_OFFSET + DEVICE_CFG_LEN))
+            .contains(&offset)
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.device
+                .config_write(offset - u64::from(DEVICE_CFG_OFFSET), data);
+            return Ok(true);
+        }
+        if (u64::from(MSIX_TABLE_OFFSET)..u64::from(MSIX_TABLE_OFFSET + 0x1000)).contains(&offset) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            Self::write_msix_table(&mut st, offset - u64::from(MSIX_TABLE_OFFSET), data, irqs);
+        }
+        Ok(true)
     }
 }
 

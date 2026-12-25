@@ -1,69 +1,101 @@
-# Crucible VMM & Native Computer-Use Roadmap
+# Crucible VMM Architecture & Roadmap
 
-> **Goal**: Replace QEMU with a modern, memory-safe, Rust-native KVM Virtual Machine Monitor (`crucible-vmm`) designed from the ground up for **instant Linux desktop VMs** (zero-copy Wayland/EGL 3D, UEFI Secure Boot, TPM 2.0, 0% idle CPU) and **first-class AI agent Computer-Use** (Skydive-style live perception, event-driven UI change detection, atomic action batches, and sub-50ms CoW rollback).
-
-## Why replace QEMU?
-
-QEMU is a 20-year-old C codebase carrying decades of legacy PC hardware (i440FX, floppy, ISA DMA, PS/2, VGA text mode, SeaBIOS) and a **Big Giant Lock (BQL)** where device emulation, display rendering, timers, and QMP contend on one main loop. That architecture causes:
-
-- **Display/GPU stalls** under heavy guest workloads (compositor + browser + terminal — `#23`).
-- **Process & IPC overhead**: marshaling DMA-BUF handles and input events over D-Bus + JSON QMP sockets instead of direct shared memory + `eventfd` rings.
-- **Slow, blind agent loops**: agents must poll static screenshots, guess coordinates, send QMP events one by one, and sleep blindly.
-- **Fragile CLI orchestration**: 100+ positional flags, comma escaping, and version-dependent quirks.
-
-## Architectural Principles (Learned from crosvm, Cloud Hypervisor, and Firecracker)
-
-> **Reuse & Attribution**: Where battle-tested permissively licensed components exist—especially from **crosvm** (BSD-3-Clause, The ChromiumOS Authors), **rutabaga_gfx**, and **Cloud Hypervisor** (Apache-2.0)—we adapt and build on them with explicit attribution rather than reinventing complex standards from scratch.
-
-1. **Full desktop VMM, UEFI-first (no legacy BIOS)**: Not a stripped-down microVM. Primary boot target is **UEFI (OVMF + Secure Boot)** over PCIe ECAM + MSI-X + ACPI + TPM 2.0 CRB so any unmodified Linux desktop ISO boots out of the box. Direct 64-bit Linux `bzImage` boot is kept as an optional sub-200ms fast path for headless agent sandboxes.
-2. **Zero BQL, 0% idle CPU**: Each vCPU runs in its own OS thread; VirtIO devices wake dedicated `epoll` workers directly from KVM via `ioeventfd` and inject interrupts via `irqfd`. No polling loops, no `thread::sleep`.
-3. **Zero-copy display into Triton**: `virtio-gpu` (2D + Rutabaga/Venus Vulkan 3D) shares `memfd` / DMA-BUF buffers directly with Crucible's Triton GLES3 renderer over a dedicated UNIX socket + `SCM_RIGHTS` fence — no D-Bus hop.
-4. **Native Computer-Use (Skydive semantics) built into the VMM**:
-   - **Damage-driven perception**: The VMM intercepts `virtio-gpu` `RESOURCE_FLUSH` dirty rectangles, enabling instant `wait_for_change` and `wait_for_idle(quiet_ms)` without polling or diffing unchanged frames.
-   - **Live stream + exact 1:1 input**: Stream delta frames to multimodal agents while injecting coordinate-normalized `virtio-input` batches (`click`, `drag`, `type`, `hotkey`, `wait_for_change`, `capture`) atomically.
-   - **Hybrid vision + semantics**: Lightweight guest helper over `virtio-vsock` exposes AT-SPI accessibility trees, clipboard, and instant `exec` with zero network/SSH dependency.
-   - **Instant CoW checkpoints**: Dirty-page tracking (`KVM_GET_DIRTY_LOG`) + disk overlays let agents snapshot before risky actions and rewind in milliseconds.
-5. **Tightly isolated `unsafe` boundary**: `unsafe_code = "deny"` across the entire VMM except the two audited kernel-ABI modules (`kvm.rs` for `/dev/kvm` ioctls and `memory.rs` for guest `mmap`/`memfd`).
-6. **Full advantage of modern Linux & x86_64 virtualization hardware**:
-   - **CPU/KVM**: `host-passthrough` CPUID (AVX2/AVX-512/AES-NI/SHA), in-kernel `X2APIC` + `TSC_DEADLINE` + `KVM_CLOCK`, `ioeventfd` + `irqfd` + MSI-X direct delivery (zero userspace exit on VirtIO kick/completion).
-   - **GPU/Display**: Vulkan Venus (`rutabaga_gfx`) + `virtio-gpu` blob resources (`VIRTIO_GPU_F_RESOURCE_BLOB`) + `DMA-BUF` zero-copy `SCM_RIGHTS` directly into Triton's Wayland/EGL surface.
-   - **Storage & Memory**: `memfd`-backed RAM (`MAP_SHARED`, THP/hugepage-ready), `io_uring` async `virtio-blk`, `virtio-balloon` free-page reporting, and KVM dirty-ring/dirty-log CoW checkpoints.
-   - **Security & Isolation**: UEFI OVMF + optional Secure Boot (`KVM_CAP_X86_SMM`), TPM 2.0 CRB (`swtpm`), rootless `passt --vhost-user` networking, `virtio-vsock` host↔guest RPC, and seccomp-bpf per-device sandboxing (adapted from `crosvm`).
+> **Mandate**: Build a fast, modern, lightweight, Wayland-native Linux desktop VMM (`crucible-vmm`) to replace QEMU — **not** a microVM, and **not** a legacy-hardware emulator.
+>
+> **Near-term North Star**: Boot an unmodified **Fedora Workstation Live ISO** with **UEFI Secure Boot + TPM 2.0 + 3D Vulkan Venus acceleration**, install cleanly onto a virtual disk inside Crucible's Triton GUI, and reboot into the installed system.
+>
+> **Future Target**: Unmodified **Windows 11 ISOs** as a clean additive milestone.
+>
+> **Core Differentiator**: Native, first-class **Computer-Use (CUA)** for AI agents (Skydive semantics: event-driven `DamageRect` perception, 1:1 coordinate actuation, human+agent co-pilot takeover, `virtio-vsock` guest RPC, sub-50ms CoW checkpoints).
 
 ---
 
-## Phased Delivery Plan
+## 1. Strategic Principle: *"Own the Chassis & UX Plane, Reuse the Heavy Engines"*
 
-### Phase 1 — Core KVM Engine, Direct Linux Boot & CUA Protocol Foundation *(In Progress)*
-- [x] `crates/crucible-vmm` workspace crate with audited `/dev/kvm` ioctl wrapper (`kvm.rs`) and `memfd`-backed `GuestMemory` (`memory.rs`).
-- [x] x86_64 vCPU lifecycle: `KVM_CREATE_IRQCHIP`, `KVM_CREATE_PIT2`, host CPUID passthrough, long-mode / 64-bit Linux boot protocol (`bzImage` + `boot_params` + E820 memory map + GDT + identity page tables).
-- [x] Minimal hardware: 16550 UART serial console (`COM1`) with non-blocking host I/O + clean shutdown/halt handling.
-- [x] VirtIO-MMIO v2 transport (`virtio::mmio`) with `ioeventfd` + `irqfd` readiness and first VirtIO devices (`virtio-rng` + `virtio-console`).
-- [x] Native **Computer-Use Control Plane** (`cua.rs`): Skydive-inspired schema and engine primitives — `Framebuffer` with damage-rect tracking & generation counters, event-driven `wait_for_change` / `wait_for_idle`, normalized 1:1 coordinate mapping, and atomic `ActionBatch` (`move`, `click`, `double_click`, `drag`, `scroll`, `type_text`, `hotkey`, `wait_for_change`, `capture`).
-- [x] End-to-end KVM integration tests: run raw x86_64 guest bytecode AND boot the host's real Linux kernel (`vmlinuz`) through early boot onto the serial console.
+We avoid both traps: forking all of `crosvm` (~400k LoC of ChromeOS/minijail glue) and hand-rolling kernel ABIs, 3D wire protocols, or read-write `qcow2` allocators.
 
-### Phase 2 — Modern VirtIO Storage, Networking, Vsock & Fast Micro-VMs
-- [ ] `virtio-blk` backed by async preadv/pwritev (`io_uring` fast path) with raw + qcow2 read/write and CoW overlay support.
-- [ ] `virtio-net` via `vhost-user-net` directly connected to rootless `passt --vhost-user` (zero-copy packet path, no root/TAP).
-- [ ] `virtio-vsock` (`/dev/vhost-vsock`) for host↔guest agent RPC (`exec`, clipboard, AT-SPI semantic tree) without SSH or QGA.
-- [ ] `virtio-fs` via `vhost-user-fs` (`virtiofsd`) for fast host↔guest shared folders.
-- [ ] CLI integration: `crucible run --engine vmm` for instant Linux kernel + rootfs agent sandboxes (<300ms boot).
+| Layer | Strategy | Component & Attribution |
+| :--- | :--- | :--- |
+| **KVM ABI & Bindings** | Reuse (`rust-vmm`) | `kvm-ioctls`, `kvm-bindings` (Apache-2.0 / BSD-3-Clause) |
+| **Guest Memory & Queues** | Reuse (`rust-vmm`) | `vm-memory`, `vmm-sys-util`, `virtio-queue` |
+| **3D GPU (Venus / Virgl)** | Reuse (`crosvm`) | `rutabaga_gfx` (BSD-3-Clause, ChromiumOS `crosvm`) |
+| **Net / FS / Vsock** | Reuse (`vhost`) | `vhost` (`vhost-user-frontend` → `passt --vhost-user`, `virtiofsd`) + `/dev/vhost-vsock` |
+| **TPM 2.0** | Hybrid | Supervised `swtpm` + custom ~300-LoC `tpm-crb` MMIO (`0xFED4_0000`) & `ACPI TPM2` |
+| **Machine, PCIe, ACPI, UEFI Flash/SMM** | Own & Build | `crucible-vmm`: generic `PciEndpoint`, Q35 PCIe ECAM, ACPI `DSDT`/`FADT`/`MADT`/`MCFG`, CFI `pflash01`, SMM TSEG |
+| **Storage, Input, Sound** | Own & Build | `io_uring` `virtio-blk` (sparse raw + `FICLONE` reflinks + RO `qcow2`), RO `virtio-scsi` CD-ROM, `virtio-input` mux, `virtio-snd` (PipeWire) |
+| **Display & CUA Engine** | Own & Build | Native `display.sock` (`SCM_RIGHTS` DMA-BUF / shared `memfd` → Triton GLES3) + `cua.sock` (`ScanoutBroker`, `VirtioInputMux`, `CheckpointEngine`) |
 
-### Phase 3 — PCIe ECAM, ACPI, UEFI (OVMF Secure Boot) & TPM 2.0 (Boot Any Unmodified ISO)
-- [x] PCIe ECAM configuration space (`0xB000_0000`) + Q35 modern host/LPC bridge + BAR sizing + VirtIO-PCI modern IDs.
-- [x] Minimal ACPI table generator (RSDP, MADT, MCFG with checksums) + `fw_cfg` (PIO + DMA `etc/e820`) + CMOS RAM sizing + ACPI PM Timer/S5 poweroff.
-- [x] Dual `pflash` mapping (`OVMF_CODE.fd` read-only + `OVMF_VARS.fd` writable below 4 GiB) booting real OVMF UEFI firmware from `0xFFFF_FFF0` through SEC → PEI → DXE on `/dev/kvm`.
-- [ ] Full VirtIO-PCI modern capability registers + MSI-X (`KVM_SIGNAL_MSI` / `irqfd`) + SMM (`KVM_CAP_X86_SMM`) for Secure Boot.
-- [ ] TPM 2.0 CRB MMIO device wired directly to `swtpm` Unix socket.
-- [ ] `virtio-blk` / `virtio-scsi` CD-ROM boot from unmodified `.iso` images.
+---
 
-### Phase 4 — VirtIO-GPU (2D + 3D Venus/Rutabaga) & Zero-Copy Triton Display
-- [ ] `virtio-gpu` 2D scanout backed by shared `memfd` directly mapped into Triton's Wayland/GLES3 viewport (0 copies, instant damage rects).
-- [ ] `virtio-gpu` 3D (Rutabaga / Virgl / Vulkan Venus) with zero-copy DMA-BUF `SCM_RIGHTS` handoff straight into Triton EGL.
-- [ ] `virtio-input` (keyboard + absolute tablet + multi-touch gestures `#21`) + `virtio-snd` (PipeWire).
-- [ ] Live Skydive-style frame stream over `cua.sock` (damage-triggered frames + atomic input batches + `wait_for_change` / `wait_for_idle`).
+## 2. Target Architecture
 
-### Phase 5 — Instant CoW Checkpoints, Live Migration & Full QEMU Retirement
-- [ ] Dirty-page tracking (`KVM_GET_DIRTY_LOG`) + vCPU/device state serialization for sub-50ms VM checkpoints and agent rollback (`crucible snapshot` / `#13`).
-- [ ] `virtio-balloon` dynamic host RAM reclaim + idle vCPU power efficiency.
-- [ ] Make `crucible-vmm` the default engine for all Linux VMs in Crucible GUI & CLI; keep QEMU only as an optional fallback until feature-complete, then retire it.
+### Process Model
+Per-VM daemon worker (`crucible vmm-worker --vm <name>`, supervised via `flock` + `pidfd`) paired with out-of-process `PR_SET_PDEATHSIG` helpers (`passt`, `virtiofsd`, `swtpm`):
+- **`display.sock`** (`SOCK_SEQPACKET` + `SCM_RIGHTS` DMA-BUF / `memfd`, evdev input, EDID resize) → Triton GUI
+- **`cua.sock`** (damage events, GPU-blitted `memfd` capture ring, `ActionBatch`, `checkpoint`/`rewind`) → AI agents / CLI
+- **`vmm.sock`** (lifecycle, hotplug, snapshots) → CLI / supervisor
+
+Benefits: seamless headless ↔ GUI attach/detach, concurrent human + agent co-pilot with automatic stuck-key cleanup on takeover, and per-thread `seccomp-bpf` fault isolation.
+
+### Guest Physical Memory Map (`memfd` + `MADV_HUGEPAGE`)
+- `0x0000_0000 .. 0x8000_0000` (0 – 2 GiB): **Low Guest RAM** (top 32 MiB carvable as **TSEG SMRAM** when SMM/Secure Boot is enabled)
+- `0x8000_0000 .. 0xE000_0000` (2 – 3.5 GiB): **32-bit PCI MMIO Window** (1.5 GiB, declared in ACPI `DSDT` `_CRS`)
+- `0xE000_0000 .. 0xF000_0000` (256 MiB): **PCIe ECAM** (`MCFG`)
+- `0xFEC0_0000` IOAPIC | `0xFED4_0000` **TPM 2.0 CRB** | `0xFEE0_0000` LAPIC
+- `0xFF00_0000 .. 0x1_0000_0000`: **CFI `pflash01`** (`OVMF_VARS.fd` + `OVMF_CODE.fd`)
+- `0x1_0000_0000 .. +high_ram`: **High Guest RAM**
+- `ROUND_UP(4 GiB + high_ram, 4 GiB) .. +16 GiB`: **64-bit Prefetchable PCIe MMIO Window** (hosts `virtio-gpu` 4–8 GiB `RESOURCE_BLOB` BAR2)
+
+### Zero-BQL, 0.0% Idle CPU Execution
+- 1 OS thread per vCPU, no global BQL.
+- `SIGRTMIN` + `kvm_run.immediate_exit = 1` for microsecond pause/snapshot/shutdown (never hangs on `HLT`).
+- `KVM_IOEVENTFD` on VirtIO notify BARs + `KVM_SET_GSI_ROUTING` + `KVM_IRQFD` for MSI-X delivery directly into the in-kernel LAPIC.
+- Idle vCPUs sleep in KVM `HLT`; device workers sleep in `epoll` / `io_uring_enter`.
+
+### Future Windows 11 Architectural Commitments (Zero Rewrite Later)
+- Generic `trait PciEndpoint` (not VirtIO-only) so `io_uring`-backed **NVMe 1.4** and **USB 3.0 xHCI** drop in cleanly for unmodified Windows 11 `boot.wim`.
+- `GuestOsFamily` (`LinuxKvm` vs `WindowsHyperV`) reserving Hyper-V CPUID/MSR leaves (`0x4000_0000+`).
+- Real CFI `pflash01` + SMM + `tpm-crb` + SMBIOS 3.0 (shared with Fedora).
+- `fw_cfg` `etc/ramfb` (~80 LoC) linear UEFI GOP framebuffer so Windows `BasicDisplay.sys` never black-screens before WDDM loads — with zero legacy VGA emulation.
+
+---
+
+## 3. Phased Milestones
+
+### Milestone 0 — Core Engine Reset (`rust-vmm`, SMP, `ioeventfd`/`irqfd`)
+- Replace hand-rolled `kvm.rs` with `kvm-ioctls` + `kvm-bindings`.
+- Move `PCI_MMIO_HOLE_START` to `0x8000_0000` (2 GiB), add `MADV_HUGEPAGE`, and integrate `vm-memory` / `vmm-sys-util`.
+- Refactor `PciBus` around `trait PciEndpoint` with `KVM_IOEVENTFD` + `KVM_SET_GSI_ROUTING` + `KVM_IRQFD` MSI-X routing.
+- Replace single-vCPU loop with multi-threaded `VmmRuntime` (1 thread/vCPU, SMP AP bringup, `SIGRTMIN` pause/shutdown barrier, thin `TestHarness` for existing KVM tests).
+- **Exit**: Multi-vCPU Linux + OVMF UEFI boot with 0.0% idle CPU and zero vCPU MMIO exits on VirtIO notify fast path.
+
+### Milestone 1 — Full UEFI Platform, ACPI `_CRS`, CFI `pflash01` & Storage
+- Implement `CfiPflash01` (`OVMF_VARS.fd` persistent UEFI NVRAM), real UTC `CmosRtc`, `FADT` `RESET_REG` (`0xCF9`), ACPI `PWRB`, `SMBIOS 3.0`, and full `DSDT` (`PNP0A08` PCI0 `_CRS` 32/64-bit windows + `_PRT`).
+- Upgrade `virtio-blk` to `virtio-queue` + async `io_uring` (`DISCARD`/`WRITE_ZEROES` + `FICLONE` reflinks + RO `qcow2` backing).
+- Implement read-only `virtio-scsi` CD-ROM + `fw_cfg` `bootorder`.
+- **Exit**: Stock Fedora Workstation Live ISO boots through UEFI → GRUB → `dracut` → GDM (2D), and UEFI `BootOrder` persists across resets.
+
+### Milestone 2 — Native Triton Display Socket, Input, `passt` Net & Daemon
+- Spawn `crucible vmm-worker` from `crucible-core::VmSupervisor` alongside `passt --vhost-user` and `virtiofsd`.
+- Wire `vhost-user` PCI frontends (`virtio-net`, `virtio-fs`) + `/dev/vhost-vsock`.
+- Implement `virtio-input` (Keyboard + Tablet + Relative Mouse), `virtio-gpu` EDID dynamic resize + cursor plane, and shared-`memfd` `display.sock` into Triton `ViewportManager`.
+- **Exit**: Fedora Workstation Live ISO installs to virtual disk inside Triton GUI and reboots cleanly into the installed OS.
+
+### Milestone 3 — 3D Acceleration (`rutabaga_gfx` Venus/Virgl + DMA-BUF) & Audio
+- Integrate `rutabaga_gfx` + 64-bit BAR2 `RESOURCE_BLOB` dynamic KVM slots + zero-copy `DMA-BUF` `SCM_RIGHTS` & `sync_file` fences into Triton GLES3.
+- Implement `virtio-snd` wired to host PipeWire.
+- **Exit**: Hardware-accelerated GNOME Wayland (Venus/Virgl) at 60–120 FPS + working PipeWire audio + ~0% idle host CPU.
+
+### Milestone 4 — TPM 2.0 CRB & UEFI Secure Boot (`SMM`) — *Linux North Star Complete*
+- Implement `tpm-crb` MMIO (`0xFED4_0000`) + `ACPI TPM2` → `swtpm`.
+- Implement `KVM_CAP_X86_SMM` + Q35 MCH `TSEG` + `0xB2` broadcast SMI + SMM-gated `CfiPflash01` using `OVMF_CODE.secboot.fd`.
+- **Exit**: Unmodified Fedora Workstation Live ISO boots with `SecureBoot enabled` + `/dev/tpmrm0`, installs with LUKS + TPM2, and replaces QEMU as Crucible's default Linux engine.
+
+### Milestone 5 — First-Class Skydive CUA, `crucible-guestd` & Sub-50ms CoW Checkpoints
+- Expose `cua.sock` (`ScanoutBroker`, GPU-blitted `memfd` capture ring, `VirtioInputMux` human/agent arbitration, `ActionBatch`).
+- Ship static `crucible-guestd` over `virtio-vsock` (AT-SPI2 tree, Unicode text/clipboard, `exec`).
+- Implement KVM dirty-ring + CoW memory/disk epoch `checkpoint` / `rewind` (<50 ms).
+
+### Milestone 6 — Windows 11 Track
+- KVM Hyper-V enlightenments (`GuestOsFamily::Windows`) + `ACPI WAET` + `fw_cfg` `etc/ramfb`.
+- `io_uring`-backed NVMe 1.4 (`PciEndpoint`) + USB 3.0 xHCI + one-click `virtio-win` driver ISO.

@@ -1,8 +1,11 @@
 use std::fs;
 use std::path::Path;
 
+use kvm_bindings::{kvm_regs, kvm_segment};
+use kvm_ioctls::{Kvm, VcpuFd};
+
 use crate::error::{Result, VmmError};
-use crate::kvm::{Kvm, KvmRegs, KvmSegment, KvmSregs, KvmVcpu};
+use crate::kvm::{GuestOsFamily, build_vcpu_cpuid, map_kvm_err};
 use crate::memory::GuestMemory;
 
 // Standard x86_64 guest physical memory layout (inspired by Firecracker & crosvm):
@@ -177,26 +180,25 @@ pub fn write_gdt_and_page_tables(mem: &GuestMemory) -> Result<()> {
 /// and initial general-purpose registers for Linux `startup_64`.
 pub fn configure_vcpu_for_linux_64bit(
     kvm: &Kvm,
-    vcpu: &KvmVcpu,
+    vcpu: &VcpuFd,
+    vcpu_id: u32,
+    num_vcpus: u32,
     entry_rip: u64,
     boot_params_gpa: u64,
 ) -> Result<()> {
-    let mut cpuid = kvm.supported_cpuid()?;
-    // Mark CPUID leaf 1 ECX bit 31 (Hypervisor present) so Linux enables KVM clock & paravirt.
-    for entry in &mut cpuid.entries[..cpuid.nent as usize] {
-        if entry.function == 1 {
-            entry.ecx |= 1 << 31;
-        }
-    }
-    vcpu.set_cpuid2(&cpuid)?;
+    let cpuid = build_vcpu_cpuid(kvm, vcpu_id, num_vcpus, GuestOsFamily::LinuxKvm)?;
+    vcpu.set_cpuid2(&cpuid)
+        .map_err(|e| map_kvm_err("KVM_SET_CPUID2", e))?;
 
-    let mut sregs: KvmSregs = vcpu.get_sregs()?;
+    let mut sregs = vcpu
+        .get_sregs()
+        .map_err(|e| map_kvm_err("KVM_GET_SREGS", e))?;
     sregs.gdt.base = GDT_ADDR;
     sregs.gdt.limit = 31;
     sregs.idt.base = IDT_ADDR;
     sregs.idt.limit = 0;
 
-    let code_seg = KvmSegment {
+    let code_seg = kvm_segment {
         base: 0,
         limit: 0xffff_ffff,
         selector: 0x08,
@@ -211,7 +213,7 @@ pub fn configure_vcpu_for_linux_64bit(
         unusable: 0,
         padding: 0,
     };
-    let data_seg = KvmSegment {
+    let data_seg = kvm_segment {
         base: 0,
         limit: 0xffff_ffff,
         selector: 0x10,
@@ -226,7 +228,7 @@ pub fn configure_vcpu_for_linux_64bit(
         unusable: 0,
         padding: 0,
     };
-    let tss_seg = KvmSegment {
+    let tss_seg = kvm_segment {
         base: 0,
         limit: 0x67,
         selector: 0x18,
@@ -255,15 +257,17 @@ pub fn configure_vcpu_for_linux_64bit(
     sregs.cr4 = 0x20; // PAE
     sregs.cr0 = 0x8005_0033; // PG | AM | WP | NE | ET | MP | PE
     sregs.efer = 0x0000_0500; // LMA | LME
-    vcpu.set_sregs(&sregs)?;
+    vcpu.set_sregs(&sregs)
+        .map_err(|e| map_kvm_err("KVM_SET_SREGS", e))?;
 
-    let regs = KvmRegs {
+    let regs = kvm_regs {
         rip: entry_rip,
         rsi: boot_params_gpa,
         rflags: 0x2,
         ..Default::default()
     };
-    vcpu.set_regs(&regs)?;
+    vcpu.set_regs(&regs)
+        .map_err(|e| map_kvm_err("KVM_SET_REGS", e))?;
 
     Ok(())
 }

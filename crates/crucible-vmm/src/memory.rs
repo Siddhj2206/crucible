@@ -1,48 +1,44 @@
 #![allow(
     unsafe_code,
-    reason = "Audited memfd + mmap guest physical memory backing"
+    reason = "Audited memfd_create + ftruncate + madvise(MADV_HUGEPAGE) for guest RAM"
 )]
 
 use std::ffi::CString;
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
+use vm_memory::{
+    Address, Bytes, FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryMmap,
+    GuestMemoryRegion,
+};
+
 use crate::error::{Result, VmmError};
 
-/// Start of the 32-bit PCI MMIO hole (3 GiB). Guest RAM above this is mapped at 4 GiB.
-pub const PCI_MMIO_HOLE_START: u64 = 0xc000_0000;
+/// Start of the 32-bit PCI MMIO hole (2 GiB).
+///
+/// Leaving `0x8000_0000..0xE000_0000` (1.5 GiB) open gives ample room for 32-bit PCIe BARs
+/// before PCIe ECAM (`0xE000_0000..0xF000_0000`), while the top 32 MiB of Low RAM
+/// (`0x7E00_0000..0x8000_0000`) can be carved out as TSEG SMRAM for UEFI Secure Boot.
+pub const PCI_MMIO_HOLE_START: u64 = 0x8000_0000;
+
 /// Start of high guest RAM above the 32-bit PCI MMIO hole (4 GiB).
 pub const HIGH_RAM_START: u64 = 0x1_0000_0000;
 
-/// `memfd`-backed guest physical RAM.
+/// `memfd`-backed guest physical RAM wrapped in `rust-vmm`'s `GuestMemoryMmap`.
 ///
-/// Using `memfd_create` + `MAP_SHARED` instead of anonymous private memory makes guest RAM
-/// immediately shareable with `vhost-user` backends (`passt`, `virtiofsd`, GPU workers)
-/// with zero extra copies.
+/// Using `memfd_create` + `MAP_SHARED` + `MADV_HUGEPAGE` makes guest RAM immediately
+/// shareable with `vhost-user` backends (`passt`, `virtiofsd`, GPU workers) with zero
+/// extra copies and 2 MiB Transparent Huge Page backing.
 ///
-/// For VMs with more than 3 GiB of RAM, the single backing `memfd` is split into two KVM
-/// slots around the 32-bit PCI MMIO hole (`0xC000_0000..0x1_0000_0000`):
-/// - Low RAM:  GPA `0x0000_0000 .. low_ram_size()`
-/// - High RAM: GPA `0x1_0000_0000 .. 0x1_0000_0000 + high_ram_size()`
+/// For VMs with more than 2 GiB of RAM, the single backing `memfd` is split into two
+/// `GuestMemoryMmap` regions around the 32-bit PCI MMIO hole:
+/// - Low RAM:  GPA `0x0000_0000 .. low_ram_size()` (memfd offset `0`)
+/// - High RAM: GPA `0x1_0000_0000 .. 0x1_0000_0000 + high_ram_size()` (memfd offset `low_ram_size()`)
 pub struct GuestMemory {
     fd: OwnedFd,
-    ptr: *mut u8,
+    mmap: GuestMemoryMmap,
     size: usize,
-}
-
-// SAFETY: `GuestMemory` owns an immutable mapping pointer and size; concurrent reads/writes
-// are synchronized at the VMM / guest-memory protocol layer (just like KVM guest RAM).
-unsafe impl Send for GuestMemory {}
-// SAFETY: Shared read/write access across vCPU & device worker threads matches KVM's memory model.
-unsafe impl Sync for GuestMemory {}
-
-impl Drop for GuestMemory {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was mmapped with `self.size` bytes in `GuestMemory::new`.
-        unsafe {
-            let _ = libc::munmap(self.ptr.cast::<libc::c_void>(), self.size);
-        }
-    }
 }
 
 impl GuestMemory {
@@ -57,8 +53,11 @@ impl GuestMemory {
         let name = CString::new("crucible-guest-ram")
             .map_err(|err| VmmError::Memory(format!("invalid memfd name: {err}")))?;
 
-        // SAFETY: `name` is a valid NUL-terminated C string; `MFD_CLOEXEC` is a standard Linux flag.
-        let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        // SAFETY: `name` is a valid NUL-terminated C string; `MFD_CLOEXEC | MFD_ALLOW_SEALING`
+        // are standard Linux flags.
+        let raw_fd = unsafe {
+            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
         if raw_fd < 0 {
             return Err(VmmError::Memory(format!(
                 "memfd_create failed: {}",
@@ -77,29 +76,46 @@ impl GuestMemory {
             )));
         }
 
-        // SAFETY: `fd` is a valid `size`-byte memfd; mapping `MAP_SHARED` allows vhost-user sharing.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(VmmError::Memory(format!(
-                "mmap({size}) failed: {}",
-                io::Error::last_os_error()
-            )));
+        let low_size = size.min(PCI_MMIO_HOLE_START as usize);
+        let high_size = size.saturating_sub(PCI_MMIO_HOLE_START as usize);
+
+        let mut ranges: Vec<(GuestAddress, usize, Option<FileOffset>)> = Vec::with_capacity(2);
+        let low_file = File::from(fd.try_clone()?);
+        ranges.push((
+            GuestAddress(0),
+            low_size,
+            Some(FileOffset::new(low_file, 0)),
+        ));
+        if high_size > 0 {
+            let high_file = File::from(fd.try_clone()?);
+            ranges.push((
+                GuestAddress(HIGH_RAM_START),
+                high_size,
+                Some(FileOffset::new(high_file, low_size as u64)),
+            ));
         }
 
-        Ok(Self {
-            fd,
-            ptr: ptr.cast::<u8>(),
-            size,
-        })
+        let mmap = GuestMemoryMmap::from_ranges_with_files(ranges)
+            .map_err(|err| VmmError::Memory(format!("GuestMemoryMmap init failed: {err}")))?;
+
+        // Hint 2 MiB Transparent Huge Pages on every mapped guest RAM region (best-effort).
+        for region in mmap.iter() {
+            // SAFETY: `region.as_ptr()` and `region.len()` describe a valid `mmap` range.
+            unsafe {
+                let _ = libc::madvise(
+                    region.as_ptr().cast::<libc::c_void>(),
+                    region.len() as usize,
+                    libc::MADV_HUGEPAGE,
+                );
+            }
+        }
+
+        Ok(Self { fd, mmap, size })
+    }
+
+    /// Returns the underlying `rust-vmm` `GuestMemoryMmap` for `virtio-queue` & `vhost`.
+    pub fn mmap(&self) -> &GuestMemoryMmap {
+        &self.mmap
     }
 
     pub fn size(&self) -> usize {
@@ -114,67 +130,38 @@ impl GuestMemory {
         self.size.saturating_sub(PCI_MMIO_HOLE_START as usize)
     }
 
-    pub fn host_addr(&self) -> u64 {
-        self.ptr as u64
+    /// Returns `(gpa, size, host_ptr)` for each contiguous guest RAM region to register with KVM.
+    pub fn kvm_regions(&self) -> Vec<(u64, u64, u64)> {
+        self.mmap
+            .iter()
+            .map(|r| (r.start_addr().raw_value(), r.len(), r.as_ptr() as u64))
+            .collect()
     }
 
-    pub fn high_ram_host_addr(&self) -> u64 {
-        (self.ptr as u64) + (self.low_ram_size() as u64)
+    pub fn host_addr(&self) -> u64 {
+        self.mmap
+            .find_region(GuestAddress(0))
+            .map_or(0, |r| r.as_ptr() as u64)
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
 
-    fn check_bounds(&self, gpa: u64, len: usize) -> Result<usize> {
-        let low_size = self.low_ram_size() as u64;
-        let high_size = self.high_ram_size() as u64;
-        if gpa < low_size {
-            let end = gpa.checked_add(len as u64).ok_or_else(|| {
-                VmmError::Memory(format!("guest range overflow at {gpa:#x} + {len}"))
-            })?;
-            if end > low_size {
-                return Err(VmmError::Memory(format!(
-                    "guest access {gpa:#x}..{end:#x} crosses low RAM limit {low_size:#x}"
-                )));
-            }
-            return Ok(gpa as usize);
-        }
-        if high_size > 0 && gpa >= HIGH_RAM_START {
-            let rel = gpa - HIGH_RAM_START;
-            let end = rel.checked_add(len as u64).ok_or_else(|| {
-                VmmError::Memory(format!("guest range overflow at {gpa:#x} + {len}"))
-            })?;
-            if end > high_size {
-                return Err(VmmError::Memory(format!(
-                    "guest access {gpa:#x}..+{len:#x} exceeds high RAM size {high_size:#x}"
-                )));
-            }
-            return Ok((low_size + rel) as usize);
-        }
-        Err(VmmError::Memory(format!(
-            "guest address {gpa:#x} (len {len}) is in unmapped/MMIO hole"
-        )))
-    }
-
     /// Writes `data` into guest physical memory at `gpa`.
     pub fn write_slice(&self, gpa: u64, data: &[u8]) -> Result<()> {
-        let start = self.check_bounds(gpa, data.len())?;
-        // SAFETY: Bounds were verified against `self.size`; `data` does not overlap `self.ptr`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(start), data.len());
-        }
-        Ok(())
+        self.mmap
+            .write_slice(data, GuestAddress(gpa))
+            .map_err(|err| {
+                VmmError::Memory(format!("write_slice({gpa:#x}, {}): {err}", data.len()))
+            })
     }
 
     /// Reads `buf.len()` bytes from guest physical memory starting at `gpa`.
     pub fn read_slice(&self, gpa: u64, buf: &mut [u8]) -> Result<()> {
-        let start = self.check_bounds(gpa, buf.len())?;
-        // SAFETY: Bounds were verified against `self.size`; `buf` does not overlap `self.ptr`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.ptr.add(start), buf.as_mut_ptr(), buf.len());
-        }
-        Ok(())
+        self.mmap
+            .read_slice(buf, GuestAddress(gpa))
+            .map_err(|err| VmmError::Memory(format!("read_slice({gpa:#x}, {}): {err}", buf.len())))
     }
 
     pub fn write_u16(&self, gpa: u64, val: u16) -> Result<()> {

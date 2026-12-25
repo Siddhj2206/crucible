@@ -21,4 +21,5 @@ pub use cua::{
     MouseButton, PointerCoord, execute_batch,
 };
 pub use error::{Result, VmmError};
+pub use kvm::GuestOsFamily;
 pub use machine::{BootSource, DiskSpec, RunBudget, StopReason, VmRunSummary, VmSpec, VmmMachine};

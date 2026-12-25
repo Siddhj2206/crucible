@@ -1,14 +1,17 @@
+use std::sync::Arc;
+
 use crate::error::Result;
+use crate::kvm::IrqRouter;
 use crate::memory::GuestMemory;
 use crate::virtio::VirtioDevice;
-use crate::virtio::pci::{VIRTIO_PCI_BAR_INDEX, VIRTIO_PCI_BAR_SIZE, VirtioPciTransport};
+use crate::virtio::pci::{VIRTIO_PCI_BAR_SIZE, VirtioPciDevice};
 
 /// PCIe ECAM base address (256 MiB window: `0xE000_0000..0xF000_0000`, matching Q35 / OVMF).
 pub const PCIE_ECAM_BASE: u64 = 0xe000_0000;
 pub const PCIE_ECAM_SIZE: u64 = 0x1000_0000;
 
-/// Base guest physical address for 64-bit PCI MMIO BARs (inside the 32-bit PCI hole).
-pub const PCI_MMIO_BAR_BASE: u64 = 0xc000_0000;
+/// Base guest physical address for 32-bit PCI MMIO BARs (inside the 1.5 GiB window `0x8000_0000..0xE000_0000`).
+pub const PCI_MMIO_BAR_BASE: u64 = 0x8000_0000;
 
 /// Standard x86 PCI configuration mechanism #1 I/O ports.
 pub const PCI_CONFIG_ADDRESS_PORT: u16 = 0xcf8;
@@ -19,17 +22,39 @@ pub const ACPI_PM_IO_BASE: u16 = 0x0600;
 pub const ACPI_PM1A_CNT_PORT: u16 = ACPI_PM_IO_BASE + 0x04;
 pub const ACPI_PM_TIMER_PORT: u16 = ACPI_PM_IO_BASE + 0x08;
 
-/// Interrupt raised by a PCIe device (either direct MSI/MSI-X or legacy INTx GSI).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PciInterrupt {
-    Msi { addr: u64, data: u32 },
-    Intx(u32),
-}
-
 #[derive(Debug, Default, Clone, Copy)]
 struct BarInfo {
     size: u64,
     is_high_half: bool,
+}
+
+/// Generic PCIe endpoint trait implemented by host/LPC bridges, VirtIO 1.1+ devices,
+/// and future non-VirtIO PCIe controllers (NVMe 1.4, USB 3.0 xHCI for Windows 11).
+pub trait PciEndpoint: Send {
+    /// Returns `(bus, device, function)` address on the PCIe topology.
+    fn bdf(&self) -> (u8, u8, u8);
+
+    /// Reads a 32-bit aligned dword from this function's 4 KiB PCIe config space.
+    fn config_read(&self, offset: usize) -> u32;
+
+    /// Writes a 32-bit aligned dword into this function's 4 KiB PCIe config space.
+    fn config_write(&mut self, offset: usize, val: u32);
+
+    /// Handles an MMIO read if `addr` falls within one of this endpoint's active BARs.
+    fn mmio_read(&mut self, _addr: u64, _data: &mut [u8]) -> bool {
+        false
+    }
+
+    /// Handles an MMIO write if `addr` falls within one of this endpoint's active BARs.
+    fn mmio_write(
+        &mut self,
+        _addr: u64,
+        _data: &[u8],
+        _mem: &Arc<GuestMemory>,
+        _irqs: Option<&Arc<IrqRouter>>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// A single PCIe function's 4 KiB configuration space.
@@ -222,12 +247,25 @@ impl PciFunction {
     }
 }
 
-/// Modern PCIe Root Complex supporting `0xCF8`/`0xCFC`, MMIO ECAM (`0xB000_0000`),
-/// and VirtIO 1.1+ PCIe devices with 64-bit MMIO BARs and MSI-X.
+impl PciEndpoint for PciFunction {
+    fn bdf(&self) -> (u8, u8, u8) {
+        (self.bus, self.device, self.function)
+    }
+
+    fn config_read(&self, offset: usize) -> u32 {
+        self.read_u32(offset)
+    }
+
+    fn config_write(&mut self, offset: usize, val: u32) {
+        self.write_u32(offset, val);
+    }
+}
+
+/// Modern PCIe Root Complex supporting `0xCF8`/`0xCFC`, MMIO ECAM (`0xE000_0000`),
+/// and arbitrary `PciEndpoint` devices (VirtIO 1.1+, future NVMe/xHCI).
 pub struct PciBus {
     config_address: u32,
-    functions: Vec<PciFunction>,
-    virtio_devices: Vec<VirtioPciTransport>,
+    endpoints: Vec<Box<dyn PciEndpoint>>,
     next_slot: u8,
     next_bar_addr: u64,
     next_irq: u32,
@@ -260,16 +298,15 @@ impl PciBus {
 
         Self {
             config_address: 0,
-            functions: vec![host_bridge, lpc_bridge],
-            virtio_devices: Vec::new(),
+            endpoints: vec![Box::new(host_bridge), Box::new(lpc_bridge)],
             next_slot: 1,
             next_bar_addr: PCI_MMIO_BAR_BASE,
             next_irq: 10,
         }
     }
 
-    pub fn add_function(&mut self, func: PciFunction) {
-        self.functions.push(func);
+    pub fn add_endpoint(&mut self, endpoint: Box<dyn PciEndpoint>) {
+        self.endpoints.push(endpoint);
     }
 
     /// Attaches a `VirtioDevice` onto the PCIe root bus using modern VirtIO 1.1+ transport.
@@ -291,23 +328,22 @@ impl PciBus {
             self.next_irq + 1
         };
 
-        let (func, transport) =
-            VirtioPciTransport::new(slot, bar_base, irq, class, subclass, device);
-        self.functions.push(func);
-        self.virtio_devices.push(transport);
+        let endpoint = VirtioPciDevice::new(slot, bar_base, irq, class, subclass, device);
+        self.endpoints.push(Box::new(endpoint));
         (slot, irq)
     }
 
-    fn find(&self, bus: u8, dev: u8, func: u8) -> Option<&PciFunction> {
-        self.functions
+    fn find(&self, bus: u8, dev: u8, func: u8) -> Option<&dyn PciEndpoint> {
+        self.endpoints
             .iter()
-            .find(|f| f.bus == bus && f.device == dev && f.function == func)
+            .find(|e| e.bdf() == (bus, dev, func))
+            .map(AsRef::as_ref)
     }
 
-    fn find_mut(&mut self, bus: u8, dev: u8, func: u8) -> Option<&mut PciFunction> {
-        self.functions
+    fn find_mut(&mut self, bus: u8, dev: u8, func: u8) -> Option<&mut Box<dyn PciEndpoint>> {
+        self.endpoints
             .iter_mut()
-            .find(|f| f.bus == bus && f.device == dev && f.function == func)
+            .find(|e| e.bdf() == (bus, dev, func))
     }
 
     pub fn io_read(&self, port: u16, data: &mut [u8]) -> bool {
@@ -329,7 +365,7 @@ impl PciBus {
             let byte_off = usize::from(port - PCI_CONFIG_DATA_PORT);
             let val = self
                 .find(bus, dev, func)
-                .map_or(0xffff_ffff, |f| f.read_u32(reg));
+                .map_or(0xffff_ffff, |f| f.config_read(reg));
             let bytes = val.to_le_bytes();
             for (i, slot) in data.iter_mut().enumerate() {
                 *slot = bytes.get(byte_off + i).copied().unwrap_or(0xff);
@@ -357,13 +393,13 @@ impl PciBus {
             let reg = (self.config_address & 0xfc) as usize;
             let byte_off = usize::from(port - PCI_CONFIG_DATA_PORT);
             if let Some(f) = self.find_mut(bus, dev, func) {
-                let mut bytes = f.read_u32(reg).to_le_bytes();
+                let mut bytes = f.config_read(reg).to_le_bytes();
                 for (i, &b) in data.iter().enumerate() {
                     if let Some(dst) = bytes.get_mut(byte_off + i) {
                         *dst = b;
                     }
                 }
-                f.write_u32(reg, u32::from_le_bytes(bytes));
+                f.config_write(reg, u32::from_le_bytes(bytes));
             }
             return true;
         }
@@ -383,7 +419,7 @@ impl PciBus {
         let byte_off = reg & 3;
         let val = self
             .find(bus, dev, func)
-            .map_or(0xffff_ffff, |f| f.read_u32(reg & !3));
+            .map_or(0xffff_ffff, |f| f.config_read(reg & !3));
         let bytes = val.to_le_bytes();
         for (i, slot) in data.iter_mut().enumerate() {
             *slot = bytes.get(byte_off + i).copied().unwrap_or(0xff);
@@ -403,66 +439,41 @@ impl PciBus {
         let reg = (rel & 0xfff) as usize;
         let byte_off = reg & 3;
         if let Some(f) = self.find_mut(bus, dev, func) {
-            let mut bytes = f.read_u32(reg & !3).to_le_bytes();
+            let mut bytes = f.config_read(reg & !3).to_le_bytes();
             for (i, &b) in data.iter().enumerate() {
                 if let Some(dst) = bytes.get_mut(byte_off + i) {
                     *dst = b;
                 }
             }
-            f.write_u32(reg & !3, u32::from_le_bytes(bytes));
+            f.config_write(reg & !3, u32::from_le_bytes(bytes));
         }
         true
     }
 
-    /// Dispatches an MMIO read against all registered PCIe device BARs.
+    /// Dispatches an MMIO read against all registered PCIe endpoints.
     pub fn mmio_read(&mut self, addr: u64, data: &mut [u8]) -> bool {
-        for transport in &mut self.virtio_devices {
-            let Some(func) = self
-                .functions
-                .iter()
-                .find(|f| f.bus == 0 && f.device == transport.slot && f.function == 0)
-            else {
-                continue;
-            };
-            let bar_base = func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
-            if bar_base != 0 && addr >= bar_base && addr < bar_base + VIRTIO_PCI_BAR_SIZE {
-                transport.bar_read(addr - bar_base, data);
+        for ep in &mut self.endpoints {
+            if ep.mmio_read(addr, data) {
                 return true;
             }
         }
         false
     }
 
-    /// Dispatches an MMIO write against all registered PCIe device BARs.
-    /// Returns `(handled, Option<PciInterrupt>)`.
+    /// Dispatches an MMIO write against all registered PCIe endpoints.
     pub fn mmio_write(
         &mut self,
         addr: u64,
         data: &[u8],
-        mem: &GuestMemory,
-    ) -> Result<(bool, Option<PciInterrupt>)> {
-        for transport in &mut self.virtio_devices {
-            let Some(func) = self
-                .functions
-                .iter()
-                .find(|f| f.bus == 0 && f.device == transport.slot && f.function == 0)
-            else {
-                continue;
-            };
-            let bar_base = func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
-            if bar_base != 0 && addr >= bar_base && addr < bar_base + VIRTIO_PCI_BAR_SIZE {
-                let (msix_enabled, msix_func_masked) = func.msix_control(transport.msix_cap_offset);
-                let irq = transport.bar_write(
-                    addr - bar_base,
-                    data,
-                    mem,
-                    msix_enabled,
-                    msix_func_masked,
-                )?;
-                return Ok((true, irq));
+        mem: &Arc<GuestMemory>,
+        irqs: Option<&Arc<IrqRouter>>,
+    ) -> Result<bool> {
+        for ep in &mut self.endpoints {
+            if ep.mmio_write(addr, data, mem, irqs)? {
+                return Ok(true);
             }
         }
-        Ok((false, None))
+        Ok(false)
     }
 }
 

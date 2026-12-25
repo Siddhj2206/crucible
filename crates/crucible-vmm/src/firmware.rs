@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use crate::acpi::build_fw_cfg_bundle;
 use crate::error::Result;
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, HIGH_RAM_START, PCI_MMIO_HOLE_START};
 use crate::pci::{ACPI_PM_TIMER_PORT, ACPI_PM1A_CNT_PORT};
 
 /// Standard x86 CMOS/RTC I/O ports.
@@ -38,7 +38,7 @@ pub struct CmosRtc {
 }
 
 impl CmosRtc {
-    pub fn new(ram_bytes: u64) -> Self {
+    pub fn new(num_cpus: u16, ram_bytes: u64) -> Self {
         let mut regs = [0u8; 128];
         // Status registers A/B/C/D (RTC valid + 24h BCD mode)
         regs[0x0a] = 0x26;
@@ -66,20 +66,20 @@ impl CmosRtc {
         regs[0x30] = regs[0x17];
         regs[0x31] = regs[0x18];
 
-        // Memory above 16 MiB below 4 GiB in 64 KiB blocks (OVMF reads 0x34/0x35!)
-        let low_ram = ram_bytes.min(0xc000_0000);
+        // Memory above 16 MiB below the 32-bit PCI hole in 64 KiB blocks (OVMF reads 0x34/0x35!)
+        let low_ram = ram_bytes.min(PCI_MMIO_HOLE_START);
         let above_16m_64k = low_ram.saturating_sub(16 * 1024 * 1024) / (64 * 1024);
         regs[0x34] = (above_16m_64k & 0xff) as u8;
         regs[0x35] = ((above_16m_64k >> 8) & 0xff) as u8;
 
         // Memory above 4 GiB in 64 KiB blocks (0x5b/0x5c/0x5d)
-        let high_ram_64k = ram_bytes.saturating_sub(0x1_0000_0000) / (64 * 1024);
+        let high_ram_64k = ram_bytes.saturating_sub(PCI_MMIO_HOLE_START) / (64 * 1024);
         regs[0x5b] = (high_ram_64k & 0xff) as u8;
         regs[0x5c] = ((high_ram_64k >> 8) & 0xff) as u8;
         regs[0x5d] = ((high_ram_64k >> 16) & 0xff) as u8;
 
         // Boot CPU count at 0x5f (0-based, i.e. n - 1)
-        regs[0x5f] = 0;
+        regs[0x5f] = num_cpus.saturating_sub(1).min(255) as u8;
 
         Self { index: 0, regs }
     }
@@ -187,13 +187,13 @@ impl FwCfg {
 
         // Populate `etc/e820` with the guest RAM map (20-byte packed entries: addr, len, type).
         let mut e820 = Vec::new();
-        let low_ram = ram_bytes.min(0xc000_0000);
+        let low_ram = ram_bytes.min(PCI_MMIO_HOLE_START);
         e820.extend_from_slice(&0u64.to_le_bytes());
         e820.extend_from_slice(&low_ram.to_le_bytes());
         e820.extend_from_slice(&1u32.to_le_bytes()); // E820_RAM
-        if ram_bytes > 0xc000_0000 {
-            let high_ram = ram_bytes - 0xc000_0000;
-            e820.extend_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        if ram_bytes > PCI_MMIO_HOLE_START {
+            let high_ram = ram_bytes - PCI_MMIO_HOLE_START;
+            e820.extend_from_slice(&HIGH_RAM_START.to_le_bytes());
             e820.extend_from_slice(&high_ram.to_le_bytes());
             e820.extend_from_slice(&1u32.to_le_bytes());
         }

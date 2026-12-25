@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::boot::{
@@ -9,13 +10,23 @@ use crate::cua::FrameSurface;
 use crate::error::{Result, VmmError};
 use crate::firmware::{AcpiPm, CMOS_DATA_PORT, CMOS_INDEX_PORT, CmosRtc, FwCfg, OVMF_DEBUG_PORT};
 use crate::kvm::{Kvm, KvmRegs, KvmUserspaceMemoryRegion, KvmVcpu, KvmVm, VcpuExit};
-use crate::memory::GuestMemory;
-use crate::pci::PciBus;
+use crate::memory::{GuestMemory, HIGH_RAM_START};
+use crate::pci::{PciBus, PciInterrupt};
 use crate::serial::{COM1_IRQ, COM1_PORT_BASE, COM1_PORT_END, Serial16550};
+use crate::virtio::blk::VirtioBlk;
+use crate::virtio::gpu::VirtioGpu;
 use crate::virtio::{VirtioMmioBus, VirtioRng};
 
 const KVM_MEM_READONLY: u32 = 1 << 1;
 const FOUR_GIB: u64 = 0x1_0000_0000;
+
+/// A block device (bootable ISO or virtual disk) attached via VirtIO-PCI (`virtio-blk`).
+#[derive(Debug, Clone)]
+pub struct DiskSpec {
+    pub path: PathBuf,
+    pub read_only: bool,
+    pub serial: String,
+}
 
 /// How the VM boots.
 #[derive(Debug, Clone)]
@@ -38,6 +49,9 @@ pub struct VmSpec {
     pub memory_mib: u32,
     pub boot: BootSource,
     pub enable_rng: bool,
+    pub enable_gpu: bool,
+    pub display_size: (u32, u32),
+    pub disks: Vec<DiskSpec>,
 }
 
 /// Stop condition for deterministic runs and automated tests.
@@ -47,6 +61,8 @@ pub struct RunBudget {
     pub timeout: Duration,
     pub stop_on_serial_contains: Option<String>,
     pub stop_on_firmware_log_contains: Option<String>,
+    pub stop_on_first_frame: bool,
+    pub trace_firmware_log: bool,
 }
 
 impl Default for RunBudget {
@@ -56,6 +72,8 @@ impl Default for RunBudget {
             timeout: Duration::from_secs(10),
             stop_on_serial_contains: None,
             stop_on_firmware_log_contains: None,
+            stop_on_first_frame: false,
+            trace_firmware_log: false,
         }
     }
 }
@@ -68,6 +86,7 @@ pub struct VmRunSummary {
     pub stop_reason: StopReason,
     pub serial_output: String,
     pub firmware_log: String,
+    pub frame_generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +95,7 @@ pub enum StopReason {
     Shutdown,
     SerialMatched,
     FirmwareLogMatched,
+    FirstFrameRendered,
     MaxExitsReached,
     TimedOut,
 }
@@ -95,7 +115,7 @@ pub struct VmmMachine {
     fw_cfg: FwCfg,
     virtio_bus: VirtioMmioBus,
     firmware_log: Vec<u8>,
-    surface: FrameSurface,
+    surface: Arc<FrameSurface>,
 }
 
 impl VmmMachine {
@@ -116,26 +136,62 @@ impl VmmMachine {
 
         let mem_size = (spec.memory_mib as usize) * 1024 * 1024;
         let memory = GuestMemory::new(mem_size)?;
-        let region = KvmUserspaceMemoryRegion {
+
+        // Slot 0: Low RAM below 3 GiB PCI MMIO hole.
+        let low_region = KvmUserspaceMemoryRegion {
             slot: 0,
             flags: 0,
             guest_phys_addr: 0,
-            memory_size: mem_size as u64,
+            memory_size: memory.low_ram_size() as u64,
             userspace_addr: memory.host_addr(),
         };
         #[allow(unsafe_code, reason = "Registering owned GuestMemory slot 0 with KVM")]
         // SAFETY: `memory` is owned by `VmmMachine` for the lifetime of `vm`.
         unsafe {
-            vm.set_user_memory_region(region)?;
+            vm.set_user_memory_region(low_region)?;
+        }
+
+        // Slot 3: High RAM above 4 GiB when memory_mib > 3072.
+        if memory.high_ram_size() > 0 {
+            let high_region = KvmUserspaceMemoryRegion {
+                slot: 3,
+                flags: 0,
+                guest_phys_addr: HIGH_RAM_START,
+                memory_size: memory.high_ram_size() as u64,
+                userspace_addr: memory.high_ram_host_addr(),
+            };
+            #[allow(unsafe_code, reason = "Registering owned GuestMemory slot 3 with KVM")]
+            // SAFETY: `memory` is owned by `VmmMachine` for the lifetime of `vm`.
+            unsafe {
+                vm.set_user_memory_region(high_region)?;
+            }
         }
 
         let vcpu = vm.create_vcpu(0)?;
+        let (disp_w, disp_h) = spec.display_size;
+        let surface = Arc::new(FrameSurface::new(disp_w.max(64), disp_h.max(64)));
+
         let mut virtio_bus = VirtioMmioBus::new();
+        let mut pci_bus = PciBus::new_q35_modern();
+
+        for disk in &spec.disks {
+            let blk = VirtioBlk::open(&disk.path, disk.read_only, &disk.serial)?;
+            pci_bus.add_virtio_device(0x01, 0x00, Box::new(blk));
+        }
+        if spec.enable_gpu {
+            let gpu = VirtioGpu::new(disp_w.max(64), disp_h.max(64), Arc::clone(&surface));
+            // Class 0x03 / Subclass 0x80 = non-VGA Display Controller (`virtio-gpu-pci`),
+            // so OVMF binds `VirtioGpuDxe` directly instead of legacy `QemuVideoDxe`.
+            pci_bus.add_virtio_device(0x03, 0x80, Box::new(gpu));
+        }
         if spec.enable_rng {
-            virtio_bus.add_device(Box::new(VirtioRng::new()?));
+            if matches!(spec.boot, BootSource::LinuxDirect { .. }) {
+                virtio_bus.add_device(Box::new(VirtioRng::new()?));
+            } else {
+                pci_bus.add_virtio_device(0x00, 0xff, Box::new(VirtioRng::new()?));
+            }
         }
 
-        let pci_bus = PciBus::new_q35_modern();
         let cmos = CmosRtc::new(mem_size as u64);
         let acpi_pm = AcpiPm::new();
         let fw_cfg = FwCfg::new(1, mem_size as u64);
@@ -229,11 +285,22 @@ impl VmmMachine {
                 pflash_code = Some(code_mem);
                 pflash_vars = Some(vars_mem);
 
-                // Pass through host CPUID so OVMF sees 64-bit Long Mode & SSE/NX features.
+                // Pass through host CPUID with per-vCPU APIC IDs (0 for BSP) so OVMF's
+                // MpInitLib matches CPUID APIC ID against the in-kernel LAPIC ID.
                 let mut cpuid = kvm.supported_cpuid()?;
                 for entry in &mut cpuid.entries[..cpuid.nent as usize] {
-                    if entry.function == 1 {
-                        entry.ecx |= 1 << 31;
+                    match entry.function {
+                        0x01 => {
+                            // Clear Initial APIC ID (bits 31:24) -> vCPU 0, set logical count = 1,
+                            // and advertise hypervisor presence (ECX bit 31).
+                            entry.ebx = (entry.ebx & 0x0000_ffff) | (1 << 16);
+                            entry.ecx |= 1 << 31;
+                        }
+                        0x0b | 0x1f => {
+                            // Extended Topology Enumeration: x2APIC ID = 0 for BSP.
+                            entry.edx = 0;
+                        }
+                        _ => {}
                     }
                 }
                 vcpu.set_cpuid2(&cpuid)?;
@@ -267,12 +334,12 @@ impl VmmMachine {
             fw_cfg,
             virtio_bus,
             firmware_log: Vec::new(),
-            surface: FrameSurface::new(1280, 720),
+            surface,
         })
     }
 
-    pub fn surface(&self) -> &FrameSurface {
-        &self.surface
+    pub fn surface(&self) -> Arc<FrameSurface> {
+        Arc::clone(&self.surface)
     }
 
     pub fn serial_output(&self) -> String {
@@ -314,6 +381,9 @@ impl VmmMachine {
                         }
                     } else if port == OVMF_DEBUG_PORT {
                         self.firmware_log.extend_from_slice(data);
+                        if budget.trace_firmware_log {
+                            eprint!("{}", String::from_utf8_lossy(data));
+                        }
                         if let Some(needle) = &budget.stop_on_firmware_log_contains
                             && self.firmware_log().contains(needle)
                         {
@@ -358,15 +428,36 @@ impl VmmMachine {
                     }
                 }
                 VcpuExit::MmioRead { addr, data } => {
-                    if !self.pci_bus.ecam_read(addr, data) && !self.virtio_bus.read(addr, data) {
+                    if !self.pci_bus.ecam_read(addr, data)
+                        && !self.pci_bus.mmio_read(addr, data)
+                        && !self.virtio_bus.read(addr, data)
+                    {
                         data.fill(0xff);
                     }
                 }
                 VcpuExit::MmioWrite { addr, data } => {
-                    if !self.pci_bus.ecam_write(addr, data)
-                        && let Some(irq) = self.virtio_bus.write(addr, data, &self.memory)?
-                    {
-                        let _ = self.vm.pulse_irq(irq);
+                    if !self.pci_bus.ecam_write(addr, data) {
+                        let (handled, pci_irq) =
+                            self.pci_bus.mmio_write(addr, data, &self.memory)?;
+                        if handled {
+                            if let Some(irq) = pci_irq {
+                                match irq {
+                                    PciInterrupt::Msi { addr, data } => {
+                                        let _ = self.vm.signal_msi(addr, data);
+                                    }
+                                    PciInterrupt::Intx(gsi) => {
+                                        let _ = self.vm.pulse_irq(gsi);
+                                    }
+                                }
+                            }
+                            if budget.stop_on_first_frame
+                                && self.surface.snapshot_meta().generation > 0
+                            {
+                                break StopReason::FirstFrameRendered;
+                            }
+                        } else if let Some(irq) = self.virtio_bus.write(addr, data, &self.memory)? {
+                            let _ = self.vm.pulse_irq(irq);
+                        }
                     }
                 }
                 VcpuExit::Hlt => break StopReason::Halted,
@@ -388,6 +479,7 @@ impl VmmMachine {
             stop_reason,
             serial_output: self.serial.output_string(),
             firmware_log: self.firmware_log(),
+            frame_generation: self.surface.snapshot_meta().generation,
         })
     }
 }
@@ -404,8 +496,6 @@ mod tests {
             return;
         }
 
-        // Tiny x86 16-bit program: writes "OK\n" to COM1 (0x3f8), then triggers
-        // keyboard-controller reset (0xfe -> port 0x64) for clean shutdown with in-kernel IRQCHIP.
         let code: Vec<u8> = vec![
             0xba, 0xf8, 0x03, // mov dx, 0x3f8
             0xb0, b'O', // mov al, 'O'
@@ -425,6 +515,9 @@ mod tests {
                 code,
             },
             enable_rng: false,
+            enable_gpu: false,
+            display_size: (1280, 720),
+            disks: Vec::new(),
         })
         .expect("create KVM VM");
 
@@ -451,6 +544,9 @@ mod tests {
                     .into(),
             },
             enable_rng: true,
+            enable_gpu: false,
+            display_size: (1280, 720),
+            disks: Vec::new(),
         })
         .expect("create Linux KVM VM");
 
@@ -460,6 +556,8 @@ mod tests {
                 timeout: Duration::from_secs(5),
                 stop_on_serial_contains: Some("Linux version".into()),
                 stop_on_firmware_log_contains: None,
+                stop_on_first_frame: false,
+                trace_firmware_log: false,
             })
             .expect("boot real Linux kernel on KVM");
 
@@ -473,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn kvm_boots_real_ovmf_uefi_firmware_from_reset_vector() {
+    fn kvm_boots_real_ovmf_uefi_with_virtio_gpu_and_iso_disk() {
         if !Path::new("/dev/kvm").exists() {
             return;
         }
@@ -481,32 +579,57 @@ mod tests {
             return;
         };
 
+        let mut disks = Vec::new();
+        if let Some(iso) = find_host_iso() {
+            disks.push(DiskSpec {
+                path: iso,
+                read_only: true,
+                serial: "crucible-iso".into(),
+            });
+        }
+
         let mut vm = VmmMachine::create(&VmSpec {
-            memory_mib: 512,
+            memory_mib: 1024,
             boot: BootSource::UefiFirmware {
                 code: code_path,
                 vars: vars_path,
             },
-            enable_rng: false,
+            enable_rng: true,
+            enable_gpu: true,
+            display_size: (1280, 720),
+            disks,
         })
-        .expect("create UEFI KVM VM");
+        .expect("create UEFI KVM VM with VirtIO-GPU & VirtIO-BLK");
 
         let summary = vm
             .run(&RunBudget {
-                max_exits: 1_000_000,
-                timeout: Duration::from_secs(5),
-                stop_on_serial_contains: Some("UEFI".into()),
-                stop_on_firmware_log_contains: Some("DXE".into()),
+                max_exits: 5_000_000,
+                timeout: Duration::from_secs(10),
+                stop_on_serial_contains: None,
+                stop_on_firmware_log_contains: None,
+                stop_on_first_frame: true,
+                trace_firmware_log: false,
             })
             .expect("boot OVMF UEFI firmware on KVM");
 
-        assert!(
-            summary.stop_reason == StopReason::FirmwareLogMatched
-                || summary.stop_reason == StopReason::SerialMatched,
-            "expected OVMF SEC->PEI->DXE boot progress, got {:?}\nfirmware_log:\n{}\nserial:\n{}",
+        assert_eq!(
             summary.stop_reason,
-            summary.firmware_log,
-            summary.serial_output
+            StopReason::FirstFrameRendered,
+            "expected OVMF VirtIO-GPU GOP to flush a live frame, got {:?}\nframe_gen={}\nfirmware_log (tail):\n{}",
+            summary.stop_reason,
+            summary.frame_generation,
+            &summary.firmware_log[summary.firmware_log.len().saturating_sub(2000)..]
+        );
+        assert!(summary.frame_generation >= 1);
+        assert!(
+            summary
+                .firmware_log
+                .contains("InstallQemuFwCfgTables: installed 3 tables")
+        );
+        assert!(
+            summary
+                .firmware_log
+                .contains("VirtioGpuDriverBindingStart: produced GOP")
         );
     }
 
@@ -519,6 +642,12 @@ mod tests {
             }
         }
         None
+    }
+
+    fn find_host_iso() -> Option<PathBuf> {
+        let home = std::env::var("HOME").ok()?;
+        let candidate = PathBuf::from(home).join("Downloads/mercury-live-x86_64.iso");
+        candidate.is_file().then_some(candidate)
     }
 
     fn find_host_ovmf() -> Option<(PathBuf, PathBuf)> {

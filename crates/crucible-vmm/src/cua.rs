@@ -29,6 +29,7 @@ struct SurfaceState {
     generation: u64,
     width: u32,
     height: u32,
+    pixels: Vec<u8>,
     last_dirty: Vec<DamageRect>,
     last_damage_at: Instant,
 }
@@ -49,6 +50,7 @@ impl FrameSurface {
                 generation: 0,
                 width,
                 height,
+                pixels: Vec::new(),
                 last_dirty: Vec::new(),
                 last_damage_at: Instant::now(),
             }),
@@ -64,6 +66,38 @@ impl FrameSurface {
             height: guard.height,
             dirty_rects: guard.last_dirty.clone(),
         }
+    }
+
+    /// Records a guest GPU flush with updated RGBA8888 framebuffer pixels and wakes waiting agents.
+    pub fn publish_frame(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        dirty_rects: Vec<DamageRect>,
+    ) -> u64 {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.saturating_add(1);
+        guard.width = width;
+        guard.height = height;
+        guard.pixels.resize(rgba.len(), 0);
+        guard.pixels.copy_from_slice(rgba);
+        guard.last_dirty = dirty_rects;
+        guard.last_damage_at = Instant::now();
+        let generation = guard.generation;
+        self.changed.notify_all();
+        generation
+    }
+
+    /// Returns a snapshot of `(width, height, generation, rgba_pixels)`.
+    pub fn snapshot_rgba(&self) -> (u32, u32, u64, Vec<u8>) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.width,
+            guard.height,
+            guard.generation,
+            guard.pixels.clone(),
+        )
     }
 
     /// Records a guest GPU flush, bumps the frame generation, and wakes waiting agents.

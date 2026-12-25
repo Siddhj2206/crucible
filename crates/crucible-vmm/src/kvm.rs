@@ -62,6 +62,7 @@ const KVM_SET_CPUID2: libc::c_ulong = ioc(
     0x90,
     std::mem::size_of::<KvmCpuid2Header>(),
 );
+const KVM_SIGNAL_MSI: libc::c_ulong = ioc(IOC_WRITE, KVMIO, 0xa5, std::mem::size_of::<KvmMsi>());
 
 // KVM exit reasons
 const KVM_EXIT_IO: u32 = 2;
@@ -132,6 +133,17 @@ pub struct KvmIrqfd {
     pub flags: u32,
     pub resamplefd: u32,
     pub pad: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KvmMsi {
+    pub address_lo: u32,
+    pub address_hi: u32,
+    pub data: u32,
+    pub flags: u32,
+    pub devid: u32,
+    pub pad: [u8; 12],
 }
 
 #[repr(C)]
@@ -513,6 +525,23 @@ impl KvmVm {
         // SAFETY: `req` is a valid `KvmIrqfd` struct for `KVM_IRQFD`.
         ioctl_ret("KVM_IRQFD", unsafe {
             libc::ioctl(self.fd.as_raw_fd(), KVM_IRQFD, &req as *const KvmIrqfd)
+        })?;
+        Ok(())
+    }
+
+    /// Injects an MSI/MSI-X message directly into the in-kernel LAPIC (`KVM_SIGNAL_MSI`).
+    pub fn signal_msi(&self, addr: u64, data: u32) -> Result<()> {
+        let req = KvmMsi {
+            address_lo: addr as u32,
+            address_hi: (addr >> 32) as u32,
+            data,
+            flags: 0,
+            devid: 0,
+            pad: [0; 12],
+        };
+        // SAFETY: `req` is a valid `KvmMsi` struct for `KVM_SIGNAL_MSI`.
+        ioctl_ret("KVM_SIGNAL_MSI", unsafe {
+            libc::ioctl(self.fd.as_raw_fd(), KVM_SIGNAL_MSI, &req as *const KvmMsi)
         })?;
         Ok(())
     }

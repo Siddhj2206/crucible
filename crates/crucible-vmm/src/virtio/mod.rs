@@ -1,3 +1,7 @@
+pub mod blk;
+pub mod gpu;
+pub mod pci;
+
 use std::fs::File;
 use std::io::Read;
 
@@ -13,12 +17,16 @@ const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976; // "virt"
 const VIRTIO_MMIO_VERSION: u32 = 2; // Modern VirtIO 1.1+
 const VIRTIO_VENDOR_CRUCIBLE: u32 = 0x4352_5543; // "CRUC"
 
+pub const VIRTIO_DEVICE_NET: u32 = 1;
+pub const VIRTIO_DEVICE_BLK: u32 = 2;
 pub const VIRTIO_DEVICE_CONSOLE: u32 = 3;
 pub const VIRTIO_DEVICE_RNG: u32 = 4;
+pub const VIRTIO_DEVICE_GPU: u32 = 16;
+pub const VIRTIO_DEVICE_INPUT: u32 = 18;
 
-const VIRTIO_F_VERSION_1: u64 = 1 << 32;
-const VIRTQ_DESC_F_NEXT: u16 = 1;
-const VIRTQ_DESC_F_WRITE: u16 = 2;
+pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+pub const VIRTQ_DESC_F_NEXT: u16 = 1;
+pub const VIRTQ_DESC_F_WRITE: u16 = 2;
 
 /// A single split-virtqueue descriptor chain entry.
 #[derive(Debug, Clone, Copy)]
@@ -98,13 +106,21 @@ impl VirtQueue {
     }
 }
 
-/// Trait implemented by VirtIO 1.1+ devices plugged into `VirtioMmioDevice`.
+/// Trait implemented by VirtIO 1.1+ devices plugged into MMIO or PCI transports.
 pub trait VirtioDevice: Send {
     fn device_id(&self) -> u32;
     fn features(&self) -> u64 {
         VIRTIO_F_VERSION_1
     }
     fn queue_max_sizes(&self) -> &[u16];
+    /// Reads device-specific configuration space bytes starting at `offset`.
+    fn config_read(&self, _offset: u64, data: &mut [u8]) {
+        data.fill(0);
+    }
+    /// Writes device-specific configuration space bytes starting at `offset`.
+    fn config_write(&mut self, _offset: u64, _data: &[u8]) {}
+    /// Resets device state when the guest writes 0 to `device_status`.
+    fn reset(&mut self) {}
     /// Processes newly queued descriptors on `queue_idx`. Returns `true` if an IRQ should fire.
     fn process_queue(
         &mut self,

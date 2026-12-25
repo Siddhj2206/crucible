@@ -1,6 +1,14 @@
-/// PCIe ECAM base address (256 MiB window: bus 0..255, matching Q35 / crosvm conventions).
-pub const PCIE_ECAM_BASE: u64 = 0xb000_0000;
+use crate::error::Result;
+use crate::memory::GuestMemory;
+use crate::virtio::VirtioDevice;
+use crate::virtio::pci::{VIRTIO_PCI_BAR_INDEX, VIRTIO_PCI_BAR_SIZE, VirtioPciTransport};
+
+/// PCIe ECAM base address (256 MiB window: `0xE000_0000..0xF000_0000`, matching Q35 / OVMF).
+pub const PCIE_ECAM_BASE: u64 = 0xe000_0000;
 pub const PCIE_ECAM_SIZE: u64 = 0x1000_0000;
+
+/// Base guest physical address for 64-bit PCI MMIO BARs (inside the 32-bit PCI hole).
+pub const PCI_MMIO_BAR_BASE: u64 = 0xc000_0000;
 
 /// Standard x86 PCI configuration mechanism #1 I/O ports.
 pub const PCI_CONFIG_ADDRESS_PORT: u16 = 0xcf8;
@@ -11,14 +19,28 @@ pub const ACPI_PM_IO_BASE: u16 = 0x0600;
 pub const ACPI_PM1A_CNT_PORT: u16 = ACPI_PM_IO_BASE + 0x04;
 pub const ACPI_PM_TIMER_PORT: u16 = ACPI_PM_IO_BASE + 0x08;
 
+/// Interrupt raised by a PCIe device (either direct MSI/MSI-X or legacy INTx GSI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PciInterrupt {
+    Msi { addr: u64, data: u32 },
+    Intx(u32),
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct BarInfo {
+    size: u64,
+    is_high_half: bool,
+}
+
 /// A single PCIe function's 4 KiB configuration space.
 pub struct PciFunction {
     pub bus: u8,
     pub device: u8,
     pub function: u8,
     config: [u8; 4096],
-    /// Writable bitmask for BARs / command register (kept simple for Phase 3).
-    bar_sizes: [u32; 6],
+    bars: [BarInfo; 6],
+    next_cap_offset: u8,
+    last_cap_offset: u8,
 }
 
 impl PciFunction {
@@ -31,7 +53,9 @@ impl PciFunction {
             device,
             function,
             config,
-            bar_sizes: [0; 6],
+            bars: [BarInfo::default(); 6],
+            next_cap_offset: 0x40,
+            last_cap_offset: 0,
         }
     }
 
@@ -51,6 +75,35 @@ impl PciFunction {
         self.config[0x2e..0x30].copy_from_slice(&sub_device.to_le_bytes());
     }
 
+    pub fn set_interrupt(&mut self, line: u8, pin: u8) {
+        self.config[0x3c] = line;
+        self.config[0x3d] = pin;
+    }
+
+    /// Appends a PCI capability to the linked capability list starting at `0x40`.
+    /// Returns the config-space offset where the capability was placed.
+    pub fn add_capability(&mut self, cap: &[u8]) -> u8 {
+        let offset = self.next_cap_offset;
+        let off = usize::from(offset);
+        assert!(cap.len() >= 2 && off + cap.len() <= 256);
+
+        // Set Status bit 4 (Capabilities List present).
+        self.config[0x06] |= 0x10;
+        if self.last_cap_offset == 0 {
+            self.config[0x34] = offset;
+        } else {
+            self.config[usize::from(self.last_cap_offset) + 1] = offset;
+        }
+
+        self.config[off..off + cap.len()].copy_from_slice(cap);
+        self.config[off + 1] = 0; // Next pointer = end of list
+
+        self.last_cap_offset = offset;
+        let aligned_len = (cap.len() + 3) & !3;
+        self.next_cap_offset = offset.saturating_add(aligned_len as u8);
+        offset
+    }
+
     pub fn write_u32_raw(&mut self, offset: usize, val: u32) {
         if offset + 4 <= self.config.len() {
             self.config[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
@@ -64,7 +117,47 @@ impl PciFunction {
         let reg = 0x10 + idx * 4;
         let flags = if is_io { 0x1 } else { 0x0 };
         self.write_u32_raw(reg, (addr & !0xf) | flags);
-        self.bar_sizes[idx] = size;
+        self.bars[idx] = BarInfo {
+            size: u64::from(size),
+            is_high_half: false,
+        };
+    }
+
+    /// Configures a 64-bit MMIO BAR spanning `idx` (low) and `idx + 1` (high).
+    pub fn set_bar64(&mut self, idx: usize, addr: u64, size: u64) {
+        if idx >= 5 {
+            return;
+        }
+        let reg_lo = 0x10 + idx * 4;
+        let reg_hi = 0x10 + (idx + 1) * 4;
+        // Type = 0b10 (64-bit memory BAR) -> bits 2:1 = 0x04
+        self.write_u32_raw(reg_lo, ((addr as u32) & !0xf) | 0x04);
+        self.write_u32_raw(reg_hi, (addr >> 32) as u32);
+        self.bars[idx] = BarInfo {
+            size,
+            is_high_half: false,
+        };
+        self.bars[idx + 1] = BarInfo {
+            size,
+            is_high_half: true,
+        };
+    }
+
+    pub fn bar64_addr(&self, idx: usize) -> u64 {
+        if idx >= 5 {
+            return 0;
+        }
+        let lo = u64::from(self.read_u32(0x10 + idx * 4) & !0xf);
+        let hi = u64::from(self.read_u32(0x10 + (idx + 1) * 4));
+        (hi << 32) | lo
+    }
+
+    pub fn msix_control(&self, cap_offset: u8) -> (bool, bool) {
+        let off = usize::from(cap_offset);
+        let ctrl = u16::from_le_bytes([self.config[off + 2], self.config[off + 3]]);
+        let enabled = (ctrl & (1 << 15)) != 0;
+        let func_masked = (ctrl & (1 << 14)) != 0;
+        (enabled, func_masked)
     }
 
     pub fn read_u32(&self, offset: usize) -> u32 {
@@ -89,18 +182,38 @@ impl PciFunction {
         if aligned == 0x00 || aligned == 0x08 {
             return;
         }
+        // Command (low 16) is writable; Status (high 16) keeps Capabilities List bit read-only.
+        if aligned == 0x04 {
+            let cur_status = u16::from_le_bytes([self.config[0x06], self.config[0x07]]);
+            let new_cmd = (val & 0xffff) as u16;
+            self.config[0x04..0x06].copy_from_slice(&new_cmd.to_le_bytes());
+            self.config[0x06..0x08].copy_from_slice(&cur_status.to_le_bytes());
+            return;
+        }
         // BAR sizing probe (writing 0xFFFF_FFFF returns ~(size - 1)).
         if (0x10..0x28).contains(&aligned) {
             let idx = (aligned - 0x10) / 4;
-            let size = self.bar_sizes[idx];
-            if size == 0 {
+            let bar = self.bars[idx];
+            if bar.size == 0 {
                 return;
             }
-            let flags = self.config[aligned] & 0x0f;
+            let mask64 = !(bar.size - 1);
+            if bar.is_high_half {
+                let mask_hi = (mask64 >> 32) as u32;
+                let out = if val == 0xffff_ffff {
+                    mask_hi
+                } else {
+                    val & mask_hi
+                };
+                self.write_u32_raw(aligned, out);
+                return;
+            }
+            let flags = u32::from(self.config[aligned] & 0x0f);
+            let mask_lo = (mask64 as u32) & !0x0f;
             let masked = if val == 0xffff_ffff {
-                (!(size - 1) & !0x0f) | u32::from(flags)
+                mask_lo | flags
             } else {
-                (val & !(size - 1)) | u32::from(flags)
+                (val & mask_lo) | flags
             };
             self.write_u32_raw(aligned, masked);
             return;
@@ -109,10 +222,15 @@ impl PciFunction {
     }
 }
 
-/// Modern PCIe Root Complex supporting both `0xCF8`/`0xCFC` and MMIO ECAM (`0xB000_0000`).
+/// Modern PCIe Root Complex supporting `0xCF8`/`0xCFC`, MMIO ECAM (`0xB000_0000`),
+/// and VirtIO 1.1+ PCIe devices with 64-bit MMIO BARs and MSI-X.
 pub struct PciBus {
     config_address: u32,
     functions: Vec<PciFunction>,
+    virtio_devices: Vec<VirtioPciTransport>,
+    next_slot: u8,
+    next_bar_addr: u64,
+    next_irq: u32,
 }
 
 impl Default for PciBus {
@@ -143,6 +261,10 @@ impl PciBus {
         Self {
             config_address: 0,
             functions: vec![host_bridge, lpc_bridge],
+            virtio_devices: Vec::new(),
+            next_slot: 1,
+            next_bar_addr: PCI_MMIO_BAR_BASE,
+            next_irq: 10,
         }
     }
 
@@ -150,18 +272,30 @@ impl PciBus {
         self.functions.push(func);
     }
 
-    /// Creates a VirtIO 1.1+ modern PCIe device function (`vendor = 0x1af4`, `device = 0x1040 + id`).
-    pub fn add_virtio_pci_device(
+    /// Attaches a `VirtioDevice` onto the PCIe root bus using modern VirtIO 1.1+ transport.
+    /// Returns the assigned `(slot, irq)`.
+    pub fn add_virtio_device(
         &mut self,
-        slot: u8,
-        virtio_device_id: u16,
         class: u8,
         subclass: u8,
-    ) {
-        let mut func = PciFunction::new(0, slot, 0, 0x1af4, 0x1040 + virtio_device_id);
-        func.set_class(class, subclass, 0x00, 0x01);
-        func.set_subsystem(0x1af4, 0x0040 + virtio_device_id);
-        self.add_function(func);
+        device: Box<dyn VirtioDevice>,
+    ) -> (u8, u32) {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        let bar_base = self.next_bar_addr;
+        self.next_bar_addr += VIRTIO_PCI_BAR_SIZE;
+        let irq = self.next_irq;
+        self.next_irq = if self.next_irq >= 15 {
+            10
+        } else {
+            self.next_irq + 1
+        };
+
+        let (func, transport) =
+            VirtioPciTransport::new(slot, bar_base, irq, class, subclass, device);
+        self.functions.push(func);
+        self.virtio_devices.push(transport);
+        (slot, irq)
     }
 
     fn find(&self, bus: u8, dev: u8, func: u8) -> Option<&PciFunction> {
@@ -279,11 +413,63 @@ impl PciBus {
         }
         true
     }
+
+    /// Dispatches an MMIO read against all registered PCIe device BARs.
+    pub fn mmio_read(&mut self, addr: u64, data: &mut [u8]) -> bool {
+        for transport in &mut self.virtio_devices {
+            let Some(func) = self
+                .functions
+                .iter()
+                .find(|f| f.bus == 0 && f.device == transport.slot && f.function == 0)
+            else {
+                continue;
+            };
+            let bar_base = func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
+            if bar_base != 0 && addr >= bar_base && addr < bar_base + VIRTIO_PCI_BAR_SIZE {
+                transport.bar_read(addr - bar_base, data);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Dispatches an MMIO write against all registered PCIe device BARs.
+    /// Returns `(handled, Option<PciInterrupt>)`.
+    pub fn mmio_write(
+        &mut self,
+        addr: u64,
+        data: &[u8],
+        mem: &GuestMemory,
+    ) -> Result<(bool, Option<PciInterrupt>)> {
+        for transport in &mut self.virtio_devices {
+            let Some(func) = self
+                .functions
+                .iter()
+                .find(|f| f.bus == 0 && f.device == transport.slot && f.function == 0)
+            else {
+                continue;
+            };
+            let bar_base = func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
+            if bar_base != 0 && addr >= bar_base && addr < bar_base + VIRTIO_PCI_BAR_SIZE {
+                let (msix_enabled, msix_func_masked) = func.msix_control(transport.msix_cap_offset);
+                let irq = transport.bar_write(
+                    addr - bar_base,
+                    data,
+                    mem,
+                    msix_enabled,
+                    msix_func_masked,
+                )?;
+                return Ok((true, irq));
+            }
+        }
+        Ok((false, None))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::virtio::VirtioRng;
 
     #[test]
     fn q35_host_bridge_and_ecam_report_expected_ids() {
@@ -299,5 +485,25 @@ mod tests {
         let mut lpc_id = [0u8; 4];
         assert!(bus.ecam_read(lpc_ecam, &mut lpc_id));
         assert_eq!(u32::from_le_bytes(lpc_id), 0x2918_8086);
+    }
+
+    #[test]
+    fn virtio_pci_bar64_sizing_and_capabilities_work() {
+        let mut bus = PciBus::new_q35_modern();
+        let (slot, _irq) = bus.add_virtio_device(
+            0x00,
+            0xff,
+            Box::new(VirtioRng::new().expect("open urandom")),
+        );
+        let ecam = PCIE_ECAM_BASE + (u64::from(slot) << 15);
+        let mut id = [0u8; 4];
+        assert!(bus.ecam_read(ecam, &mut id));
+        assert_eq!(u32::from_le_bytes(id), 0x1044_1af4); // VirtIO 1.0+ RNG
+
+        // Probe BAR4 size (64 KiB -> 0xFFFF_0004)
+        assert!(bus.ecam_write(ecam + 0x20, &0xffff_ffffu32.to_le_bytes()));
+        let mut bar_sz = [0u8; 4];
+        assert!(bus.ecam_read(ecam + 0x20, &mut bar_sz));
+        assert_eq!(u32::from_le_bytes(bar_sz), 0xffff_0004);
     }
 }

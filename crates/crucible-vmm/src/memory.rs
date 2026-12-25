@@ -9,11 +9,21 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use crate::error::{Result, VmmError};
 
+/// Start of the 32-bit PCI MMIO hole (3 GiB). Guest RAM above this is mapped at 4 GiB.
+pub const PCI_MMIO_HOLE_START: u64 = 0xc000_0000;
+/// Start of high guest RAM above the 32-bit PCI MMIO hole (4 GiB).
+pub const HIGH_RAM_START: u64 = 0x1_0000_0000;
+
 /// `memfd`-backed guest physical RAM.
 ///
 /// Using `memfd_create` + `MAP_SHARED` instead of anonymous private memory makes guest RAM
 /// immediately shareable with `vhost-user` backends (`passt`, `virtiofsd`, GPU workers)
 /// with zero extra copies.
+///
+/// For VMs with more than 3 GiB of RAM, the single backing `memfd` is split into two KVM
+/// slots around the 32-bit PCI MMIO hole (`0xC000_0000..0x1_0000_0000`):
+/// - Low RAM:  GPA `0x0000_0000 .. low_ram_size()`
+/// - High RAM: GPA `0x1_0000_0000 .. 0x1_0000_0000 + high_ram_size()`
 pub struct GuestMemory {
     fd: OwnedFd,
     ptr: *mut u8,
@@ -96,8 +106,20 @@ impl GuestMemory {
         self.size
     }
 
+    pub fn low_ram_size(&self) -> usize {
+        self.size.min(PCI_MMIO_HOLE_START as usize)
+    }
+
+    pub fn high_ram_size(&self) -> usize {
+        self.size.saturating_sub(PCI_MMIO_HOLE_START as usize)
+    }
+
     pub fn host_addr(&self) -> u64 {
         self.ptr as u64
+    }
+
+    pub fn high_ram_host_addr(&self) -> u64 {
+        (self.ptr as u64) + (self.low_ram_size() as u64)
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
@@ -105,18 +127,34 @@ impl GuestMemory {
     }
 
     fn check_bounds(&self, gpa: u64, len: usize) -> Result<usize> {
-        let start = usize::try_from(gpa)
-            .map_err(|_| VmmError::Memory(format!("guest address out of range: {gpa:#x}")))?;
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| VmmError::Memory(format!("guest range overflow at {gpa:#x} + {len}")))?;
-        if end > self.size {
-            return Err(VmmError::Memory(format!(
-                "guest access {gpa:#x}..{end:#x} exceeds RAM size {:#x}",
-                self.size
-            )));
+        let low_size = self.low_ram_size() as u64;
+        let high_size = self.high_ram_size() as u64;
+        if gpa < low_size {
+            let end = gpa.checked_add(len as u64).ok_or_else(|| {
+                VmmError::Memory(format!("guest range overflow at {gpa:#x} + {len}"))
+            })?;
+            if end > low_size {
+                return Err(VmmError::Memory(format!(
+                    "guest access {gpa:#x}..{end:#x} crosses low RAM limit {low_size:#x}"
+                )));
+            }
+            return Ok(gpa as usize);
         }
-        Ok(start)
+        if high_size > 0 && gpa >= HIGH_RAM_START {
+            let rel = gpa - HIGH_RAM_START;
+            let end = rel.checked_add(len as u64).ok_or_else(|| {
+                VmmError::Memory(format!("guest range overflow at {gpa:#x} + {len}"))
+            })?;
+            if end > high_size {
+                return Err(VmmError::Memory(format!(
+                    "guest access {gpa:#x}..+{len:#x} exceeds high RAM size {high_size:#x}"
+                )));
+            }
+            return Ok((low_size + rel) as usize);
+        }
+        Err(VmmError::Memory(format!(
+            "guest address {gpa:#x} (len {len}) is in unmapped/MMIO hole"
+        )))
     }
 
     /// Writes `data` into guest physical memory at `gpa`.

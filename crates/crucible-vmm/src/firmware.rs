@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use crate::acpi::build_fw_cfg_bundle;
 use crate::error::Result;
 use crate::memory::GuestMemory;
 use crate::pci::{ACPI_PM_TIMER_PORT, ACPI_PM1A_CNT_PORT};
@@ -39,10 +40,20 @@ pub struct CmosRtc {
 impl CmosRtc {
     pub fn new(ram_bytes: u64) -> Self {
         let mut regs = [0u8; 128];
-        // Status registers A/B/C/D (RTC valid + 24h binary mode)
+        // Status registers A/B/C/D (RTC valid + 24h BCD mode)
         regs[0x0a] = 0x26;
-        regs[0x0b] = 0x06;
+        regs[0x0b] = 0x02; // 24-hour mode, BCD
         regs[0x0d] = 0x80; // VRT (RAM and time valid)
+
+        // Valid RTC date/time in BCD (2026-01-01 00:00:00) so OVMF PcRtc.efi succeeds.
+        regs[0x00] = 0x00; // Seconds
+        regs[0x02] = 0x00; // Minutes
+        regs[0x04] = 0x12; // Hours (12:00)
+        regs[0x06] = 0x05; // Day of week (1..=7)
+        regs[0x07] = 0x01; // Day of month (01)
+        regs[0x08] = 0x01; // Month (01)
+        regs[0x09] = 0x26; // Year (26)
+        regs[0x32] = 0x20; // Century (20)
 
         // Base memory: 640 KiB (0x0280)
         regs[0x15] = 0x80;
@@ -77,7 +88,13 @@ impl CmosRtc {
         if port == CMOS_INDEX_PORT {
             self.index = val & 0x7f;
         } else if port == CMOS_DATA_PORT && (self.index as usize) < self.regs.len() {
-            self.regs[self.index as usize] = val;
+            match self.index {
+                // Register A bit 7 (UIP) is read-only.
+                0x0a => self.regs[0x0a] = val & 0x7f,
+                // Register C (IRQ flags) and Register D (VRT battery valid) are read-only.
+                0x0c | 0x0d => {}
+                idx => self.regs[idx as usize] = val,
+            }
         }
     }
 
@@ -181,6 +198,12 @@ impl FwCfg {
             e820.extend_from_slice(&1u32.to_le_bytes());
         }
         cfg.add_file("etc/e820", e820);
+
+        // Expose ACPI tables + QEMU/OVMF table-loader so AcpiPlatformDxe installs ACPI cleanly.
+        let acpi = build_fw_cfg_bundle(num_cpus.min(255) as u8);
+        cfg.add_file("etc/acpi/tables", acpi.tables);
+        cfg.add_file("etc/acpi/rsdp", acpi.rsdp);
+        cfg.add_file("etc/table-loader", acpi.table_loader);
         cfg
     }
 

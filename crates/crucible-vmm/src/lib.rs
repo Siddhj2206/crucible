@@ -21,4 +21,4 @@ pub use cua::{
     MouseButton, PointerCoord, execute_batch,
 };
 pub use error::{Result, VmmError};
-pub use machine::{BootSource, RunBudget, StopReason, VmRunSummary, VmSpec, VmmMachine};
+pub use machine::{BootSource, DiskSpec, RunBudget, StopReason, VmRunSummary, VmSpec, VmmMachine};

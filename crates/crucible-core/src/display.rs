@@ -358,6 +358,7 @@ fn run_native_display_thread(
     on_event(DisplayEvent::Connected);
 
     let mut scanout: Option<MappedMemfdScanout> = None;
+    let mut active_dmabuf = false;
     let mut pfds = [
         libc::pollfd {
             fd: sock.as_raw_fd(),
@@ -450,6 +451,7 @@ fn run_native_display_thread(
                         height,
                         stride,
                     } => {
+                        active_dmabuf = false;
                         if let Some(mapped) = MappedMemfdScanout::map(fd, width, height, stride)
                             && let Some(rgba) = mapped.copy_rgba()
                         {
@@ -474,6 +476,8 @@ fn run_native_display_thread(
                         modifier,
                         y0_top,
                     } => {
+                        scanout = None;
+                        active_dmabuf = true;
                         on_event(DisplayEvent::ScanoutDmaBuf(DisplayDmaBuf {
                             width,
                             height,
@@ -484,8 +488,15 @@ fn run_native_display_thread(
                             planes: vec![DisplayDmaBufPlane { fd, offset, stride }],
                         }));
                     }
-                    DisplayServerMsg::Damage(_rect) => {
-                        if let Some(sc) = &scanout
+                    DisplayServerMsg::Damage(rect) => {
+                        if active_dmabuf {
+                            on_event(DisplayEvent::DamageDmaBuf {
+                                x: rect.x as i32,
+                                y: rect.y as i32,
+                                width: rect.width as i32,
+                                height: rect.height as i32,
+                            });
+                        } else if let Some(sc) = &scanout
                             && let Some(rgba) = sc.copy_rgba()
                             && rgba_mailbox.publish(RgbaFrame {
                                 width: sc.width,

@@ -316,11 +316,56 @@ impl Drop for DisplayServer {
     }
 }
 
-struct CachedScanout {
-    fd: OwnedFd,
-    width: u32,
-    height: u32,
-    stride: u32,
+enum CachedScanout {
+    Memfd {
+        fd: OwnedFd,
+        width: u32,
+        height: u32,
+        stride: u32,
+    },
+    DmaBuf {
+        fd: OwnedFd,
+        width: u32,
+        height: u32,
+        stride: u32,
+        offset: u32,
+        fourcc: u32,
+        modifier: u64,
+        y0_top: bool,
+    },
+}
+
+impl CachedScanout {
+    fn send_to(&self, cli_fd: RawFd) -> io::Result<()> {
+        match self {
+            Self::Memfd {
+                fd,
+                width,
+                height,
+                stride,
+            } => send_scanout_memfd(cli_fd, fd.as_raw_fd(), *width, *height, *stride),
+            Self::DmaBuf {
+                fd,
+                width,
+                height,
+                stride,
+                offset,
+                fourcc,
+                modifier,
+                y0_top,
+            } => send_scanout_dmabuf(
+                cli_fd,
+                fd.as_raw_fd(),
+                *width,
+                *height,
+                *stride,
+                *offset,
+                *fourcc,
+                *modifier,
+                *y0_top,
+            ),
+        }
+    }
 }
 
 struct CachedCursor {
@@ -401,14 +446,7 @@ fn run_display_server_loop(
                         if epoll_add(ep, new_cli.as_raw_fd(), EPOLL_CLIENT).is_ok() {
                             needs_scanout_resync = false;
                             if let Some(sc) = &cached_scanout
-                                && send_scanout_memfd(
-                                    new_cli.as_raw_fd(),
-                                    sc.fd.as_raw_fd(),
-                                    sc.width,
-                                    sc.height,
-                                    sc.stride,
-                                )
-                                .is_err()
+                                && sc.send_to(new_cli.as_raw_fd()).is_err()
                             {
                                 needs_scanout_resync = true;
                             }
@@ -497,25 +535,57 @@ fn run_display_server_loop(
                                 {
                                     needs_scanout_resync = true;
                                 }
-                                cached_scanout = Some(CachedScanout {
+                                cached_scanout = Some(CachedScanout::Memfd {
                                     fd,
                                     width,
                                     height,
                                     stride,
                                 });
                             }
+                            GpuDisplayEvent::ScanoutDmaBuf {
+                                fd,
+                                width,
+                                height,
+                                stride,
+                                offset,
+                                fourcc,
+                                modifier,
+                                y0_top,
+                            } => {
+                                scanout_size = (width, height);
+                                needs_scanout_resync = false;
+                                if let Some(cli) = &client
+                                    && send_scanout_dmabuf(
+                                        cli.as_raw_fd(),
+                                        fd.as_raw_fd(),
+                                        width,
+                                        height,
+                                        stride,
+                                        offset,
+                                        fourcc,
+                                        modifier,
+                                        y0_top,
+                                    )
+                                    .is_err()
+                                {
+                                    needs_scanout_resync = true;
+                                }
+                                cached_scanout = Some(CachedScanout::DmaBuf {
+                                    fd,
+                                    width,
+                                    height,
+                                    stride,
+                                    offset,
+                                    fourcc,
+                                    modifier,
+                                    y0_top,
+                                });
+                            }
                             GpuDisplayEvent::Damage(rect) => {
                                 if let Some(cli) = &client {
                                     if needs_scanout_resync
                                         && let Some(sc) = &cached_scanout
-                                        && send_scanout_memfd(
-                                            cli.as_raw_fd(),
-                                            sc.fd.as_raw_fd(),
-                                            sc.width,
-                                            sc.height,
-                                            sc.stride,
-                                        )
-                                        .is_ok()
+                                        && sc.send_to(cli.as_raw_fd()).is_ok()
                                     {
                                         needs_scanout_resync = false;
                                     }
@@ -647,6 +717,33 @@ fn send_scanout_memfd(
     p[5..9].copy_from_slice(&height.to_le_bytes());
     p[9..13].copy_from_slice(&stride.to_le_bytes());
     send_packet(cli_fd, &p, Some(memfd))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches DisplayServerMsg::ScanoutDmaBuf wire fields"
+)]
+fn send_scanout_dmabuf(
+    cli_fd: RawFd,
+    dmabuf_fd: RawFd,
+    width: u32,
+    height: u32,
+    stride: u32,
+    offset: u32,
+    fourcc: u32,
+    modifier: u64,
+    y0_top: bool,
+) -> io::Result<()> {
+    let mut p = [0u8; 30];
+    p[0] = TAG_SCANOUT_DMABUF;
+    p[1..5].copy_from_slice(&width.to_le_bytes());
+    p[5..9].copy_from_slice(&height.to_le_bytes());
+    p[9..13].copy_from_slice(&stride.to_le_bytes());
+    p[13..17].copy_from_slice(&offset.to_le_bytes());
+    p[17..21].copy_from_slice(&fourcc.to_le_bytes());
+    p[21..29].copy_from_slice(&modifier.to_le_bytes());
+    p[29] = u8::from(y0_top);
+    send_packet(cli_fd, &p, Some(dmabuf_fd))
 }
 
 fn send_cursor_define(
@@ -939,5 +1036,79 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn display_server_passes_scanout_dmabuf_and_damage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("display-3d.sock");
+
+        let (_kbd, kbd_h) = VirtioInput::new(VirtioInputKind::Keyboard).unwrap();
+        let (_tab, tab_h) = VirtioInput::new(VirtioInputKind::Tablet).unwrap();
+        let (_ms, ms_h) = VirtioInput::new(VirtioInputKind::Mouse).unwrap();
+        let mux = VirtioInputMux::new(kbd_h, tab_h, ms_h);
+
+        let surface = Arc::new(FrameSurface::new(1280, 720));
+        let (_gpu, gpu_h) = VirtioGpu::new_with_handle(1280, 720, surface, None);
+        let (_srv, sink) = DisplayServer::start(sock.clone(), (1280, 720), mux, gpu_h).unwrap();
+
+        let cli = connect_display_socket(&sock).unwrap();
+
+        // SAFETY: `memfd_create` with a static C string and `MFD_CLOEXEC` (stand-in fd for SCM_RIGHTS).
+        let raw_fd = unsafe { libc::memfd_create(c"test-dmabuf".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw_fd >= 0);
+        // SAFETY: `raw_fd` is a valid newly created descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let fourcc = u32::from_le_bytes(*b"XR24");
+        let modifier = 0x0100_0000_0000_0001u64;
+
+        sink(GpuDisplayEvent::ScanoutDmaBuf {
+            fd,
+            width: 1920,
+            height: 1080,
+            stride: 7680,
+            offset: 64,
+            fourcc,
+            modifier,
+            y0_top: true,
+        });
+        sink(GpuDisplayEvent::Damage(DamageRect {
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 200,
+        }));
+
+        match recv_server_msg(cli.as_raw_fd()).unwrap().unwrap() {
+            DisplayServerMsg::ScanoutDmaBuf {
+                width,
+                height,
+                stride,
+                offset,
+                fourcc: rx_fourcc,
+                modifier: rx_mod,
+                y0_top,
+                ..
+            } => {
+                assert_eq!((width, height, stride, offset), (1920, 1080, 7680, 64));
+                assert_eq!((rx_fourcc, rx_mod, y0_top), (fourcc, modifier, true));
+            }
+            other => panic!("expected ScanoutDmaBuf, got {other:?}"),
+        }
+
+        match recv_server_msg(cli.as_raw_fd()).unwrap().unwrap() {
+            DisplayServerMsg::Damage(rect) => {
+                assert_eq!(
+                    rect,
+                    DamageRect {
+                        x: 10,
+                        y: 20,
+                        width: 300,
+                        height: 200
+                    }
+                );
+            }
+            other => panic!("expected Damage, got {other:?}"),
+        }
     }
 }

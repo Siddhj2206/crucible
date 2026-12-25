@@ -1,8 +1,15 @@
+#![allow(
+    unsafe_code,
+    reason = "Audited KVM_SET_USER_MEMORY_REGION for dynamic host-visible GPU blob slots"
+)]
+
 //! Thin KVM helper layer built on `rust-vmm`'s `kvm-ioctls` and `kvm-bindings`.
 //!
 //! Provides:
 //! - `IrqRouter`: manages `KVM_SET_GSI_ROUTING`, `KVM_IRQFD` (MSI-X fast path),
 //!   `KVM_IOEVENTFD` (zero-exit VirtIO queue kicks), and INTx / direct MSI injection.
+//! - `KvmSlotManager`: manages dynamic `KVM_SET_USER_MEMORY_REGION` slots for
+//!   64-bit PCIe `RESOURCE_BLOB` host-visible GPU mappings (Venus / Virgl).
 //! - `GuestOsFamily` + `configure_vcpu_cpuid`: per-vCPU SMP APIC topology (`0x01`, `0x0B`, `0x1F`)
 //!   with reserved Hyper-V enlightenment namespace (`0x4000_0000+`) for future Windows 11 support.
 
@@ -12,7 +19,8 @@ use std::sync::{Arc, Mutex};
 
 use kvm_bindings::{
     CpuId, KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KVM_IRQCHIP_IOAPIC,
-    KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE, KvmIrqRouting, kvm_irq_routing_entry, kvm_msi,
+    KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE, KVM_MEM_READONLY, KvmIrqRouting,
+    kvm_irq_routing_entry, kvm_msi, kvm_userspace_memory_region,
 };
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VmFd};
 use vmm_sys_util::eventfd::EventFd;
@@ -283,5 +291,102 @@ impl IrqRouter {
         routing.as_mut_slice().copy_from_slice(&entries);
         vm.set_gsi_routing(&routing)
             .map_err(|e| map_kvm_err("KVM_SET_GSI_ROUTING", e))
+    }
+}
+
+/// First dynamic KVM memory slot ID reserved for PCIe SHM / GPU `RESOURCE_BLOB` mappings
+/// (slots `0..15` belong to Low RAM, OVMF code, High RAM, and platform ROMs).
+const FIRST_DYNAMIC_KVM_SLOT: u32 = 16;
+
+struct DynamicSlotState {
+    next_slot: u32,
+    free_slots: Vec<u32>,
+}
+
+/// Thread-safe manager for dynamic `KVM_SET_USER_MEMORY_REGION` slots (used by
+/// `virtio-gpu` `CMD_RESOURCE_MAP_BLOB` / `CMD_RESOURCE_UNMAP_BLOB` to map
+/// host-visible Vulkan Venus / Virgl blobs directly into the guest's 64-bit BAR2).
+pub struct KvmSlotManager {
+    vm: Arc<VmFd>,
+    state: Mutex<DynamicSlotState>,
+}
+
+impl KvmSlotManager {
+    pub fn new(vm: Arc<VmFd>) -> Self {
+        Self {
+            vm,
+            state: Mutex::new(DynamicSlotState {
+                next_slot: FIRST_DYNAMIC_KVM_SLOT,
+                free_slots: Vec::new(),
+            }),
+        }
+    }
+
+    /// Maps a host virtual address range `[host_addr, host_addr + size)` into guest
+    /// physical memory at `gpa`. Returns the allocated KVM memory slot ID.
+    ///
+    /// # Safety
+    /// Caller must ensure `[host_addr, host_addr + size)` remains a valid, mapped
+    /// host memory region until [`Self::unmap_region`] is called with the returned slot.
+    pub unsafe fn map_region(
+        &self,
+        gpa: u64,
+        host_addr: u64,
+        size: u64,
+        readonly: bool,
+    ) -> Result<u32> {
+        if size == 0 || (gpa & 0xfff) != 0 || (host_addr & 0xfff) != 0 || (size & 0xfff) != 0 {
+            return Err(VmmError::Memory(format!(
+                "dynamic KVM slot requires non-zero page-aligned gpa={gpa:#x} host={host_addr:#x} size={size:#x}"
+            )));
+        }
+        let (slot, from_free) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reused) = st.free_slots.pop() {
+                (reused, true)
+            } else {
+                let s = st.next_slot;
+                st.next_slot = s.saturating_add(1);
+                (s, false)
+            }
+        };
+        let region = kvm_userspace_memory_region {
+            slot,
+            flags: if readonly { KVM_MEM_READONLY } else { 0 },
+            guest_phys_addr: gpa,
+            memory_size: size,
+            userspace_addr: host_addr,
+        };
+        // SAFETY: Caller guarantees `[host_addr, host_addr + size)` stays mapped until unmapped.
+        if let Err(err) = unsafe { self.vm.set_user_memory_region(region) } {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if from_free {
+                st.free_slots.push(slot);
+            } else {
+                st.next_slot = st.next_slot.saturating_sub(1);
+            }
+            return Err(map_kvm_err("KVM_SET_USER_MEMORY_REGION(blob_map)", err));
+        }
+        Ok(slot)
+    }
+
+    /// Unmaps a previously mapped dynamic KVM slot and returns the slot ID to the freelist.
+    pub fn unmap_region(&self, slot: u32, gpa: u64) -> Result<()> {
+        let region = kvm_userspace_memory_region {
+            slot,
+            flags: 0,
+            guest_phys_addr: gpa,
+            memory_size: 0,
+            userspace_addr: 0,
+        };
+        // SAFETY: Setting `memory_size = 0` removes an existing KVM user memory slot.
+        unsafe {
+            self.vm
+                .set_user_memory_region(region)
+                .map_err(|e| map_kvm_err("KVM_SET_USER_MEMORY_REGION(blob_unmap)", e))?;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.free_slots.push(slot);
+        Ok(())
     }
 }

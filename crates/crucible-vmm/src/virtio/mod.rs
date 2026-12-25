@@ -3,7 +3,9 @@ pub mod gpu;
 pub mod input;
 pub mod pci;
 pub mod scsi;
+pub mod snd;
 pub mod vhost_pci;
+pub mod virgl;
 
 use std::fs::File;
 use std::io::Read;
@@ -29,6 +31,7 @@ pub const VIRTIO_DEVICE_SCSI: u32 = 8;
 pub const VIRTIO_DEVICE_GPU: u32 = 16;
 pub const VIRTIO_DEVICE_INPUT: u32 = 18;
 pub const VIRTIO_DEVICE_VSOCK: u32 = 19;
+pub const VIRTIO_DEVICE_SND: u32 = 25;
 pub const VIRTIO_DEVICE_FS: u32 = 26;
 
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
@@ -154,6 +157,12 @@ pub trait VirtioDevice: Send {
     /// thread when host-side events (input, display resize) need guest delivery.
     fn host_wake_fd(&self) -> Option<RawFd> {
         None
+    }
+    /// Optional external non-`EventFd` poll descriptors (such as `virgl_renderer_get_poll_fd()`)
+    /// monitored by the PCI worker epoll loop without `read(8)` draining; readiness invokes
+    /// [`Self::poll_host_events`].
+    fn extra_poll_fds(&self) -> Vec<RawFd> {
+        Vec::new()
     }
     /// Handles a host-side wake event from [`Self::host_wake_fd`].
     fn poll_host_events(

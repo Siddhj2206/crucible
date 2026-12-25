@@ -19,7 +19,7 @@ use kvm_bindings::{
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::acpi::PCI_RESET_PORT;
+use crate::acpi::{PCI_RESET_PORT, high_pci_mmio_base};
 use crate::boot::{
     KVM_IDENTITY_MAP_ADDR, KVM_TSS_ADDR, configure_vcpu_for_linux_64bit, load_linux_bzimage,
 };
@@ -27,15 +27,16 @@ use crate::cua::FrameSurface;
 use crate::display_proto::DisplayServer;
 use crate::error::{Result, VmmError};
 use crate::firmware::{AcpiPm, CMOS_DATA_PORT, CMOS_INDEX_PORT, CmosRtc, FwCfg, OVMF_DEBUG_PORT};
-use crate::kvm::{GuestOsFamily, IrqRouter, build_vcpu_cpuid, map_kvm_err};
+use crate::kvm::{GuestOsFamily, IrqRouter, KvmSlotManager, build_vcpu_cpuid, map_kvm_err};
 use crate::memory::GuestMemory;
 use crate::pci::PciBus;
 use crate::pflash::CfiPflash01;
 use crate::serial::{COM1_IRQ, COM1_PORT_BASE, COM1_PORT_END, Serial16550};
 use crate::virtio::blk::VirtioBlk;
-use crate::virtio::gpu::VirtioGpu;
+use crate::virtio::gpu::{GPU_SHM_BAR_SIZE, Gpu3dConfig, VirtioGpu};
 use crate::virtio::input::{VirtioInput, VirtioInputKind, VirtioInputMux};
 use crate::virtio::scsi::VirtioScsiCdrom;
+use crate::virtio::snd::VirtioSnd;
 use crate::virtio::vhost_pci::{VhostPciDevice, derive_vm_mac};
 use crate::virtio::{VirtioMmioBus, VirtioRng};
 
@@ -123,6 +124,10 @@ pub struct VmSpec {
     pub boot: BootSource,
     pub enable_rng: bool,
     pub enable_gpu: bool,
+    /// Enable 3D acceleration (Virgl2 OpenGL + Vulkan Venus + DMA-BUF) when `enable_gpu` is true.
+    pub enable_3d: bool,
+    /// Enable `virtio-snd` audio output wired to host PipeWire.
+    pub enable_audio: bool,
     pub display_size: (u32, u32),
     pub disks: Vec<DiskSpec>,
     pub cdrom_iso: Option<PathBuf>,
@@ -252,6 +257,8 @@ pub struct VmmMachine {
     _pflash_code: Option<GuestMemory>,
     _display_server: Option<DisplayServer>,
     input_mux: Option<VirtioInputMux>,
+    gpu_3d_active: bool,
+    gpu_venus_active: bool,
     vcpus: Vec<VcpuFd>,
     platform: Arc<SharedPlatform>,
 }
@@ -329,6 +336,8 @@ impl VmmMachine {
         }
         let mut display_server = None;
         let mut input_mux = None;
+        let mut gpu_3d_active = false;
+        let mut gpu_venus_active = false;
 
         if spec.enable_gpu {
             let (kbd, kbd_h) = VirtioInput::new(VirtioInputKind::Keyboard)?;
@@ -336,12 +345,23 @@ impl VmmMachine {
             let (ms, ms_h) = VirtioInput::new(VirtioInputKind::Mouse)?;
             let mux = VirtioInputMux::new(kbd_h, tab_h, ms_h);
 
-            let (mut gpu, gpu_handle) = VirtioGpu::new_with_handle(
+            let shm_base = high_pci_mmio_base(mem_size as u64);
+            let shm_gpa_tracker = Arc::new(AtomicU64::new(shm_base));
+            let gpu_3d_cfg = spec.enable_3d.then(|| Gpu3dConfig {
+                kvm_slots: Arc::new(KvmSlotManager::new(Arc::clone(&vm))),
+                shm_base_gpa: Arc::clone(&shm_gpa_tracker),
+                shm_size: GPU_SHM_BAR_SIZE,
+            });
+
+            let (mut gpu, gpu_handle) = VirtioGpu::new_with_options(
                 disp_w.max(64),
                 disp_h.max(64),
                 Arc::clone(&surface),
                 None,
+                gpu_3d_cfg,
             );
+            gpu_3d_active = gpu.has_3d();
+            gpu_venus_active = gpu.has_venus();
             if let Some(sock_path) = &spec.display_socket {
                 let (srv, sink) = DisplayServer::start(
                     sock_path.clone(),
@@ -355,12 +375,32 @@ impl VmmMachine {
 
             // Class 0x03 / Subclass 0x80 = non-VGA Display Controller (`virtio-gpu-pci`),
             // so OVMF binds `VirtioGpuDxe` directly instead of legacy `QemuVideoDxe`.
-            pci_bus.add_virtio_device(0x03, 0x80, Box::new(gpu));
+            if gpu_3d_active {
+                pci_bus.add_virtio_device_with_shm(
+                    0x03,
+                    0x80,
+                    Box::new(gpu),
+                    shm_base,
+                    GPU_SHM_BAR_SIZE,
+                    shm_gpa_tracker,
+                );
+            } else {
+                pci_bus.add_virtio_device(0x03, 0x80, Box::new(gpu));
+            }
             // Class 0x09 / Subclass 0x80 = Input Device Controller (`virtio-input-pci`)
             pci_bus.add_virtio_device(0x09, 0x80, Box::new(kbd));
             pci_bus.add_virtio_device(0x09, 0x80, Box::new(tab));
             pci_bus.add_virtio_device(0x09, 0x80, Box::new(ms));
             input_mux = Some(mux);
+        }
+
+        if spec.enable_audio {
+            // Class 0x04 / Subclass 0x01 = Multimedia Audio Device (`virtio-snd-pci`)
+            pci_bus.add_virtio_device(
+                0x04,
+                0x01,
+                Box::new(VirtioSnd::new(spec.vm_name.as_deref())),
+            );
         }
 
         if let Some(net_sock) = &spec.vhost_net_socket {
@@ -561,9 +601,19 @@ impl VmmMachine {
             _pflash_code: pflash_code,
             _display_server: display_server,
             input_mux,
+            gpu_3d_active,
+            gpu_venus_active,
             vcpus,
             platform,
         })
+    }
+
+    pub fn has_3d(&self) -> bool {
+        self.gpu_3d_active
+    }
+
+    pub fn has_venus(&self) -> bool {
+        self.gpu_venus_active
     }
 
     pub fn control_handle(&self) -> VmmControlHandle {
@@ -1019,6 +1069,8 @@ mod tests {
             },
             enable_rng: false,
             enable_gpu: false,
+            enable_3d: false,
+            enable_audio: false,
             display_size: (1280, 720),
             disks: Vec::new(),
             cdrom_iso: None,
@@ -1056,6 +1108,8 @@ mod tests {
             },
             enable_rng: true,
             enable_gpu: false,
+            enable_3d: false,
+            enable_audio: false,
             display_size: (1280, 720),
             disks: Vec::new(),
             cdrom_iso: None,
@@ -1117,6 +1171,8 @@ mod tests {
             },
             enable_rng: true,
             enable_gpu: true,
+            enable_3d: true,
+            enable_audio: true,
             display_size: (1280, 720),
             disks: Vec::new(),
             cdrom_iso: find_host_iso(),

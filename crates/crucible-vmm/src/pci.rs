@@ -150,13 +150,24 @@ impl PciFunction {
 
     /// Configures a 64-bit MMIO BAR spanning `idx` (low) and `idx + 1` (high).
     pub fn set_bar64(&mut self, idx: usize, addr: u64, size: u64) {
+        self.set_bar64_with_flags(idx, addr, size, false);
+    }
+
+    /// Configures a 64-bit prefetchable MMIO BAR spanning `idx` (low) and `idx + 1` (high),
+    /// required by PCIe/Linux for large host-visible shared memory apertures (`virtio-gpu` BAR2).
+    pub fn set_bar64_prefetchable(&mut self, idx: usize, addr: u64, size: u64) {
+        self.set_bar64_with_flags(idx, addr, size, true);
+    }
+
+    fn set_bar64_with_flags(&mut self, idx: usize, addr: u64, size: u64, prefetchable: bool) {
         if idx >= 5 {
             return;
         }
         let reg_lo = 0x10 + idx * 4;
         let reg_hi = 0x10 + (idx + 1) * 4;
-        // Type = 0b10 (64-bit memory BAR) -> bits 2:1 = 0x04
-        self.write_u32_raw(reg_lo, ((addr as u32) & !0xf) | 0x04);
+        // Type = 0b10 (64-bit memory BAR -> 0x04), bit 3 = prefetchable (0x08).
+        let flags = if prefetchable { 0x0c } else { 0x04 };
+        self.write_u32_raw(reg_lo, ((addr as u32) & !0xf) | flags);
         self.write_u32_raw(reg_hi, (addr >> 32) as u32);
         self.bars[idx] = BarInfo {
             size,
@@ -331,18 +342,27 @@ impl PciBus {
         subclass: u8,
         device: Box<dyn VirtioDevice>,
     ) -> (u8, u32) {
-        let slot = self.next_slot;
-        self.next_slot += 1;
-        let bar_base = self.next_bar_addr;
-        self.next_bar_addr += VIRTIO_PCI_BAR_SIZE;
-        let irq = self.next_irq;
-        self.next_irq = if self.next_irq >= 15 {
-            10
-        } else {
-            self.next_irq + 1
-        };
-
+        let (slot, bar_base, irq) = self.alloc_slot_bar_irq();
         let endpoint = VirtioPciDevice::new(slot, bar_base, irq, class, subclass, device);
+        self.endpoints.push(Box::new(endpoint));
+        (slot, irq)
+    }
+
+    /// Attaches a `VirtioDevice` with an additional 64-bit prefetchable PCIe Shared Memory
+    /// BAR (`bar_idx = 2`, `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`, `shmid = 0`) for host-visible
+    /// `RESOURCE_BLOB` mappings (Vulkan Venus / Virgl).
+    pub fn add_virtio_device_with_shm(
+        &mut self,
+        class: u8,
+        subclass: u8,
+        device: Box<dyn VirtioDevice>,
+        shm_base_gpa: u64,
+        shm_size: u64,
+        shm_gpa_tracker: Arc<std::sync::atomic::AtomicU64>,
+    ) -> (u8, u32) {
+        let (slot, bar_base, irq) = self.alloc_slot_bar_irq();
+        let endpoint = VirtioPciDevice::new(slot, bar_base, irq, class, subclass, device)
+            .with_shm_bar(2, 0, shm_base_gpa, shm_size, shm_gpa_tracker);
         self.endpoints.push(Box::new(endpoint));
         (slot, irq)
     }

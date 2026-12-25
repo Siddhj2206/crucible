@@ -15,7 +15,7 @@
 )]
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -47,10 +47,12 @@ const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
 const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
 const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+const VIRTIO_PCI_CAP_SHARED_MEMORY_CFG: u8 = 8;
 
 const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 const EPOLL_TOKEN_STOP: u64 = u64::MAX;
 const EPOLL_TOKEN_HOST_EVENT: u64 = u64::MAX - 1;
+const EPOLL_TOKEN_EXTRA_POLL: u64 = u64::MAX - 2;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct MsixEntry {
@@ -217,6 +219,7 @@ pub struct VirtioPciDevice {
     msix_cap_offset: u8,
     msix_enabled: Arc<AtomicBool>,
     msix_func_masked: Arc<AtomicBool>,
+    shm_bar: Option<(usize, Arc<AtomicU64>)>,
     state: Arc<Mutex<VirtioDeviceState>>,
     ioevents: Arc<Mutex<Vec<Option<RegisteredIoevent>>>>,
     irqs: Option<Arc<IrqRouter>>,
@@ -332,11 +335,30 @@ impl VirtioPciDevice {
             msix_cap_offset,
             msix_enabled: Arc::new(AtomicBool::new(false)),
             msix_func_masked: Arc::new(AtomicBool::new(false)),
+            shm_bar: None,
             state,
             ioevents: Arc::new(Mutex::new(ioevents)),
             irqs: None,
             worker: None,
         }
+    }
+
+    /// Attaches a 64-bit prefetchable Shared Memory BAR (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`)
+    /// and updates `gpa_tracker` whenever the guest/OVMF relocates the BAR.
+    pub fn with_shm_bar(
+        mut self,
+        bar_idx: usize,
+        shmid: u8,
+        base_gpa: u64,
+        size: u64,
+        gpa_tracker: Arc<AtomicU64>,
+    ) -> Self {
+        self.func.set_bar64_prefetchable(bar_idx, base_gpa, size);
+        gpa_tracker.store(base_gpa, Ordering::Release);
+        self.func
+            .add_capability(&build_virtio_shm_cap(bar_idx as u8, shmid, 0, size));
+        self.shm_bar = Some((bar_idx, gpa_tracker));
+        self
     }
 
     fn ensure_worker(&mut self, mem: &Arc<GuestMemory>, irqs: &Arc<IrqRouter>) -> bool {
@@ -370,12 +392,10 @@ impl VirtioPciDevice {
             return false;
         }
 
-        let host_wake_fd = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .device
-            .host_wake_fd();
+        let (host_wake_fd, extra_poll_fds) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.device.host_wake_fd(), guard.device.extra_poll_fds())
+        };
         if let Some(hfd) = host_wake_fd {
             let mut hev = libc::epoll_event {
                 events: libc::EPOLLIN as u32,
@@ -384,6 +404,16 @@ impl VirtioPciDevice {
             // SAFETY: `epoll_fd` and `hfd` are valid fds owned for the worker's lifetime.
             let _ = unsafe {
                 libc::epoll_ctl(epoll_fd.as_raw_fd(), libc::EPOLL_CTL_ADD, hfd, &mut hev)
+            };
+        }
+        for efd in extra_poll_fds {
+            let mut eev = libc::epoll_event {
+                events: libc::EPOLLIN as u32,
+                u64: EPOLL_TOKEN_EXTRA_POLL,
+            };
+            // SAFETY: `epoll_fd` and `efd` are valid fds owned by the device for the worker's lifetime.
+            let _ = unsafe {
+                libc::epoll_ctl(epoll_fd.as_raw_fd(), libc::EPOLL_CTL_ADD, efd, &mut eev)
             };
         }
 
@@ -416,8 +446,10 @@ impl VirtioPciDevice {
                         if ev.u64 == EPOLL_TOKEN_STOP {
                             return;
                         }
-                        if ev.u64 == EPOLL_TOKEN_HOST_EVENT {
-                            if let Some(hfd) = host_wake_fd {
+                        if ev.u64 == EPOLL_TOKEN_HOST_EVENT || ev.u64 == EPOLL_TOKEN_EXTRA_POLL {
+                            if ev.u64 == EPOLL_TOKEN_HOST_EVENT
+                                && let Some(hfd) = host_wake_fd
+                            {
                                 let mut counter = 0u64;
                                 // SAFETY: `hfd` is a valid non-blocking EventFd; `counter` is 8 bytes.
                                 let _ = unsafe {
@@ -807,6 +839,13 @@ impl PciEndpoint for VirtioPciDevice {
         if old_bar != new_bar {
             self.unregister_all_ioevents();
         }
+        if let Some((shm_idx, tracker)) = &self.shm_bar {
+            let shm_addr = self.func.bar64_addr(*shm_idx);
+            // Ignore temporary BAR sizing probes (0xFFFF_FFFF writes produce all-1s masked value).
+            if shm_addr != 0 && (shm_addr & 0xffff_0000_0000) != 0xffff_0000_0000 {
+                tracker.store(shm_addr, Ordering::Release);
+            }
+        }
         let (enabled, func_masked) = self.func.msix_control(self.msix_cap_offset);
         self.msix_enabled.store(enabled, Ordering::Release);
         self.msix_func_masked.store(func_masked, Ordering::Release);
@@ -946,5 +985,19 @@ fn build_virtio_cap(cfg_type: u8, bar: u8, offset: u32, length: u32) -> [u8; 16]
     cap[4] = bar;
     cap[8..12].copy_from_slice(&offset.to_le_bytes());
     cap[12..16].copy_from_slice(&length.to_le_bytes());
+    cap
+}
+
+fn build_virtio_shm_cap(bar: u8, shmid: u8, offset: u64, length: u64) -> [u8; 24] {
+    let mut cap = [0u8; 24];
+    cap[0] = 0x09; // Vendor-specific capability
+    cap[2] = 24; // cap_len (`virtio_pci_cap64`)
+    cap[3] = VIRTIO_PCI_CAP_SHARED_MEMORY_CFG;
+    cap[4] = bar;
+    cap[5] = shmid;
+    cap[8..12].copy_from_slice(&(offset as u32).to_le_bytes());
+    cap[12..16].copy_from_slice(&(length as u32).to_le_bytes());
+    cap[16..20].copy_from_slice(&((offset >> 32) as u32).to_le_bytes());
+    cap[20..24].copy_from_slice(&((length >> 32) as u32).to_le_bytes());
     cap
 }

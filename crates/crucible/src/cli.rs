@@ -1111,6 +1111,7 @@ fn cmd_vmm_worker(
     passt_sock: Option<PathBuf>,
     vsock_cid: Option<u64>,
 ) -> crucible_core::Result<u8> {
+    crucible_vmm::virtio::virgl::ensure_host_graphics_env();
     let layout = StorageLayout::from_env()?;
     let runtime = layout.ensure_runtime_dir(vm)?;
     let _lock = VmLifecycleLock::try_acquire(vm, &runtime)?;
@@ -1147,6 +1148,8 @@ fn cmd_vmm_worker(
         },
         enable_rng: true,
         enable_gpu: true,
+        enable_3d: true,
+        enable_audio: true,
         display_size: (1280, 800),
         disks,
         cdrom_iso: iso,
@@ -1157,30 +1160,36 @@ fn cmd_vmm_worker(
         vsock_cid,
     };
 
-    // Publish RuntimeState so Triton GUI's `ViewportManager` discovers and attaches to `display.sock`.
-    if let Ok(self_id) = crucible_core::ProcessIdentity::capture(std::process::id()) {
-        let rt_state = RuntimeState {
-            vm_name: vm.to_owned(),
-            qemu: self_id,
-            passt: None,
-            swtpm: None,
-            virtiofsd: Vec::new(),
-            ephemeral: false,
-            headless: false,
-            embedded_display: true,
-            secure_boot: false,
-            tpm: false,
-            graphics_backend: crucible_core::GraphicsBackend::Safe2d,
-        };
-        let _ = rt_state.save(&runtime);
-    }
-
     loop {
         let mut machine =
             crucible_vmm::VmmMachine::create(&spec).map_err(|e| Error::CommandFailed {
                 program: "crucible-vmm".into(),
                 message: e.to_string(),
             })?;
+        // Publish RuntimeState so Triton GUI's `ViewportManager` discovers and attaches to `display.sock`.
+        if let Ok(self_id) = crucible_core::ProcessIdentity::capture(std::process::id()) {
+            let graphics_backend = if machine.has_venus() {
+                crucible_core::GraphicsBackend::Venus
+            } else if machine.has_3d() {
+                crucible_core::GraphicsBackend::Virgl
+            } else {
+                crucible_core::GraphicsBackend::Safe2d
+            };
+            let rt_state = RuntimeState {
+                vm_name: vm.to_owned(),
+                qemu: self_id,
+                passt: None,
+                swtpm: None,
+                virtiofsd: Vec::new(),
+                ephemeral: false,
+                headless: false,
+                embedded_display: true,
+                secure_boot: false,
+                tpm: false,
+                graphics_backend,
+            };
+            let _ = rt_state.save(&runtime);
+        }
         let budget = crucible_vmm::RunBudget {
             max_exits: u64::MAX,
             timeout: None,

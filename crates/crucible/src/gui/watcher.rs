@@ -15,8 +15,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use crucible_core::{
-    BoundedLineBuffer, CreationMode, DisplayEvent, Error, QmpClient, StorageLayout, VmConfig,
-    VmStatus, create_vm, delete_vm, is_vm_running, mount_shared_folder, query_vm_status,
+    BoundedLineBuffer, CreationMode, DisplayEvent, Error, FeatureMode, QmpClient, StorageLayout,
+    VmConfig, VmStatus, create_vm, delete_vm, is_vm_running, mount_shared_folder, query_vm_status,
     read_serial_log, set_vm_iso, stop_running_vm, verify_ephemeral_overlay,
 };
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -123,6 +123,8 @@ pub fn scan_vms(layout: &StorageLayout) -> Vec<VmSnapshot> {
             ephemeral: false,
             headless: false,
             embedded_display: false,
+            secure_boot: false,
+            tpm: false,
             graphics_backend: None,
         });
 
@@ -837,6 +839,8 @@ pub struct CreateVmParams {
     pub vcpus: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
+    pub secure_boot: FeatureMode,
+    pub tpm: FeatureMode,
     pub ephemeral_overlay: bool,
     pub boot_now: bool,
 }
@@ -849,6 +853,8 @@ fn create_persistent_vm(
     let mut cfg = VmConfig::new(params.name.clone(), params.mode);
     cfg.vcpus = params.vcpus;
     cfg.memory_mib = params.memory_mib;
+    cfg.secure_boot = params.secure_boot;
+    cfg.tpm = params.tpm;
     match params.mode {
         CreationMode::InstallFromIso => cfg.iso = Some(params.media_path.clone()),
         CreationMode::BootDiskImage => cfg.disk = Some(params.media_path.clone()),

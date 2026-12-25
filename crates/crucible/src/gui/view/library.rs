@@ -13,8 +13,8 @@ use triton_design::icon::{Icon, IconStyle};
 use triton_design::shape::{RADII, SIZE, SPACE};
 use triton_design::typography::TypeStyle;
 use triton_engine::{
-    Edges, Element, ImageFit, ImageStyle, NodeKey, OverlayPlacement, ViewContext, box_, col, icon,
-    image, row, text,
+    Edges, Element, ImageFit, ImageStyle, InputEvent, Key, NodeKey, OverlayPlacement, ViewContext,
+    box_, col, icon, image, row, text,
 };
 use triton_kit::{
     ActionRow, Button, ButtonSize, ButtonTone, CardGrid, CollectionCard, IconButton, Menu,
@@ -113,7 +113,10 @@ pub(super) fn build_library_page(
                     placeholder: "Search…".into(),
                     keycap_hint: None,
                     on_clear: Some((|| Msg::ToggleLibrarySearch).into()),
-                    on_event: Some(Box::new(|ev| Some(Msg::LibrarySearchInput(ev.clone())))),
+                    on_event: Some(Box::new(|ev| {
+                        (!matches!(ev, InputEvent::KeyDown { key: Key::Tab, .. }))
+                            .then(|| Msg::LibrarySearchInput(ev.clone()))
+                    })),
                 },
             )));
         }

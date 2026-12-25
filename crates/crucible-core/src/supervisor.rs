@@ -20,7 +20,9 @@ use crate::config::VmConfig;
 use crate::error::{Error, Result};
 use crate::paths::RuntimePaths;
 use crate::probe::{GraphicsBackend, HostCapabilities};
-use crate::qemu::{LaunchOptions, build_passt_args, build_qemu_command, build_virtiofsd_args};
+use crate::qemu::{
+    LaunchOptions, build_passt_args, build_qemu_command, build_swtpm_args, build_virtiofsd_args,
+};
 use crate::qmp::QmpClient;
 
 /// Timeout waiting for a helper (`passt`, `virtiofsd`) or QEMU QMP socket.
@@ -115,6 +117,9 @@ pub struct RuntimeState {
     /// `passt` helper identity, if networking is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passt: Option<ProcessIdentity>,
+    /// `swtpm` TPM 2.0 emulator helper identity, if TPM is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swtpm: Option<ProcessIdentity>,
     /// `virtiofsd` helper identities, one per shared folder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub virtiofsd: Vec<ProcessIdentity>,
@@ -125,6 +130,12 @@ pub struct RuntimeState {
     /// Whether this run uses QEMU's embedded D-Bus display (`-display dbus,p2p=on`).
     #[serde(default)]
     pub embedded_display: bool,
+    /// Whether UEFI Secure Boot + SMM is active for this run.
+    #[serde(default)]
+    pub secure_boot: bool,
+    /// Whether TPM 2.0 (`swtpm` + `tpm-crb`) is active for this run.
+    #[serde(default)]
+    pub tpm: bool,
     /// Graphics backend selected for this launch.
     pub graphics_backend: GraphicsBackend,
 }
@@ -159,11 +170,14 @@ impl RuntimeState {
         Ok(())
     }
 
-    /// Return all helper process identities (`passt` + `virtiofsd`).
+    /// Return all helper process identities (`passt` + `swtpm` + `virtiofsd`).
     pub fn helpers(&self) -> Vec<ProcessIdentity> {
         let mut out = self.virtiofsd.clone();
         if let Some(p) = self.passt {
             out.push(p);
+        }
+        if let Some(t) = self.swtpm {
+            out.push(t);
         }
         out
     }
@@ -250,6 +264,7 @@ impl VmSupervisor {
         let mut guard = StartupGuard::new(runtime.clone());
         let mut virtiofsd_ids = Vec::new();
         let mut passt_id = None;
+        let mut swtpm_id = None;
 
         // 1. Spawn virtiofsd per shared folder.
         if !config.shared_folders.is_empty() {
@@ -290,6 +305,29 @@ impl VmSupervisor {
                 wait_for_path_or_exit(&sock, last, SOCKET_READY_TIMEOUT, None)?;
             }
             passt_id = Some(id);
+        }
+
+        // 2b. Spawn swtpm when TPM 2.0 is active.
+        if qemu_spec.tpm {
+            let swtpm_bin = caps.swtpm.as_ref().ok_or_else(|| {
+                Error::MissingCapability("swtpm not found (required for TPM 2.0)".into())
+            })?;
+            let tpm_dir = options
+                .tpm_state_dir
+                .clone()
+                .unwrap_or_else(|| runtime.ephemeral_tpm_dir());
+            fs::create_dir_all(&tpm_dir).map_err(|e| Error::io(&tpm_dir, e))?;
+
+            let sock = runtime.swtpm_socket();
+            let _ = fs::remove_file(&sock);
+            let args = build_swtpm_args(&tpm_dir, &runtime);
+            let child = spawn_with_pdeathsig(&swtpm_bin.path, &args, Stdio::null())?;
+            let id = ProcessIdentity::capture(child.id())?;
+            guard.helpers.push(child);
+            if let Some(last) = guard.helpers.last_mut() {
+                wait_for_path_or_exit(&sock, last, SOCKET_READY_TIMEOUT, None)?;
+            }
+            swtpm_id = Some(id);
         }
 
         // 3. Spawn QEMU with stderr captured to a private tempfile so startup
@@ -333,12 +371,15 @@ impl VmSupervisor {
             vm_name: config.name.clone(),
             qemu: qemu_id,
             passt: passt_id,
+            swtpm: swtpm_id,
             virtiofsd: virtiofsd_ids,
             ephemeral,
             headless: options.headless,
             embedded_display: !options.headless
                 && options.embedded_display
                 && caps.graphics.supports_dbus_display(),
+            secure_boot: qemu_spec.secure_boot,
+            tpm: qemu_spec.tpm,
             graphics_backend: qemu_spec.graphics_backend,
         };
         state.save(&runtime)?;
@@ -555,6 +596,8 @@ pub fn cleanup_runtime_files(runtime: &RuntimePaths) {
                 || name_str == "ephemeral.json"
             {
                 let _ = fs::remove_file(path);
+            } else if name_str == "tpm" && path.is_dir() {
+                let _ = fs::remove_dir_all(path);
             }
         }
     }
@@ -1020,10 +1063,13 @@ mod tests {
             vm_name: "demo".into(),
             qemu: qemu_id,
             passt: Some(helper_id),
+            swtpm: None,
             virtiofsd: Vec::new(),
             ephemeral: false,
             headless: true,
             embedded_display: false,
+            secure_boot: false,
+            tpm: false,
             graphics_backend: GraphicsBackend::Safe2d,
         };
         state.save(&rt).unwrap();
@@ -1061,7 +1107,6 @@ mod tests {
         if !caps.is_ready_to_boot() {
             return;
         }
-        let ovmf = caps.ovmf.as_ref().unwrap();
 
         let tmp = tempfile::tempdir().unwrap();
         let layout = StorageLayout::with_roots(tmp.path().join("data"), tmp.path().join("state"));
@@ -1080,6 +1125,9 @@ mod tests {
         // Start paused (`-S`) so we validate real QEMU args + QMP + screendump + CD-ROM swap fast.
         cfg.extra_qemu_args = vec!["-S".into()];
 
+        let secure_boot = caps.resolve_secure_boot(cfg.secure_boot).unwrap();
+        let ovmf = caps.select_ovmf(secure_boot).unwrap();
+
         let lock = VmLifecycleLock::try_acquire("real-test", &rt).unwrap();
         cleanup_stale_runtime(&rt).unwrap();
         let ovmf_vars = rt.runtime_ovmf_vars_file();
@@ -1092,6 +1140,7 @@ mod tests {
             effective_disk: None,
             disk_format: None,
             ovmf_vars,
+            tpm_state_dir: None,
         };
 
         let sup = VmSupervisor::spawn(&cfg, &caps, rt.clone(), &opts, true, lock).unwrap();

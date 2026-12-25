@@ -8,13 +8,13 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use crucible_core::{
-    CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, Error, GraphicsMode, HostCapabilities,
-    LaunchOptions, PortForward, PortProtocol, QmpClient, RuntimePaths, RuntimeState, SharedFolder,
-    StorageLayout, VmConfig, VmLifecycleLock, VmPaths, VmStatus, VmSupervisor,
-    cleanup_runtime_files, cleanup_stale_runtime, configure_detached_session, create_vm, delete_vm,
-    exec_in_guest, follow_serial, follow_serial_chunks, is_vm_running, prepare_ovmf_vars,
-    query_vm_status, read_serial_log, recreate_ephemeral_overlay, redirect_stdio_to_devnull,
-    stop_running_vm, verify_ephemeral_overlay,
+    CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, Error, FeatureMode, GraphicsMode,
+    HostCapabilities, LaunchOptions, PortForward, PortProtocol, QmpClient, RuntimePaths,
+    RuntimeState, SharedFolder, StorageLayout, VmConfig, VmLifecycleLock, VmPaths, VmStatus,
+    VmSupervisor, cleanup_runtime_files, cleanup_stale_runtime, configure_detached_session,
+    create_vm, delete_vm, exec_in_guest, follow_serial, follow_serial_chunks, is_vm_running,
+    prepare_ovmf_vars, query_vm_status, read_serial_log, recreate_ephemeral_overlay,
+    redirect_stdio_to_devnull, stop_running_vm, verify_ephemeral_overlay,
 };
 use serde::Serialize;
 
@@ -83,6 +83,23 @@ impl From<CliGraphicsMode> for GraphicsMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliFeatureMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl From<CliFeatureMode> for FeatureMode {
+    fn from(value: CliFeatureMode) -> Self {
+        match value {
+            CliFeatureMode::Auto => Self::Auto,
+            CliFeatureMode::On => Self::Enabled,
+            CliFeatureMode::Off => Self::Disabled,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Show Crucible environment and host virtualization capabilities.
@@ -116,6 +133,12 @@ pub enum Command {
         /// Graphics acceleration mode.
         #[arg(long, value_enum, default_value_t = CliGraphicsMode::Auto)]
         graphics: CliGraphicsMode,
+        /// UEFI Secure Boot policy (`auto`, `on`, `off`).
+        #[arg(long, value_enum, default_value_t = CliFeatureMode::Auto)]
+        secure_boot: CliFeatureMode,
+        /// Emulated TPM 2.0 policy (`auto`, `on`, `off`).
+        #[arg(long, value_enum, default_value_t = CliFeatureMode::Auto)]
+        tpm: CliFeatureMode,
         /// Disable networking (`passt`).
         #[arg(long)]
         offline: bool,
@@ -282,6 +305,8 @@ fn run_command(cli: Cli) -> crucible_core::Result<u8> {
             vcpus,
             memory_mib,
             graphics,
+            secure_boot,
+            tpm,
             offline,
             ports,
             shares,
@@ -295,6 +320,8 @@ fn run_command(cli: Cli) -> crucible_core::Result<u8> {
                 vcpus,
                 memory_mib,
                 graphics: graphics.into(),
+                secure_boot: secure_boot.into(),
+                tpm: tpm.into(),
                 offline,
                 ports,
                 shares,
@@ -469,6 +496,8 @@ struct CreateArgs {
     vcpus: u32,
     memory_mib: u64,
     graphics: GraphicsMode,
+    secure_boot: FeatureMode,
+    tpm: FeatureMode,
     offline: bool,
     ports: Vec<String>,
     shares: Vec<String>,
@@ -495,6 +524,8 @@ fn cmd_create(args: CreateArgs, as_json: bool) -> crucible_core::Result<u8> {
     cfg.vcpus = args.vcpus;
     cfg.memory_mib = args.memory_mib;
     cfg.graphics = args.graphics;
+    cfg.secure_boot = args.secure_boot;
+    cfg.tpm = args.tpm;
     cfg.network.online = !args.offline;
     cfg.iso = args.iso.map(resolve_user_path).transpose()?;
     if mode == CreationMode::BootDiskImage {
@@ -659,10 +690,6 @@ fn cmd_run(
 ) -> crucible_core::Result<u8> {
     let layout = StorageLayout::from_env()?;
     let caps = HostCapabilities::probe();
-    let ovmf = caps
-        .ovmf
-        .as_ref()
-        .ok_or_else(|| Error::MissingCapability("OVMF/EDK2 UEFI firmware not found".into()))?;
 
     let target_path = Path::new(target);
     let (cfg, vm_paths, rt_paths, is_ephemeral, is_throwaway) = if target_path.is_file() {
@@ -728,7 +755,9 @@ fn cmd_run(
     //    this launch's firmware and disposable overlays.
     cleanup_stale_runtime(&rt_paths)?;
 
-    // 3. Prepare writable OVMF vars file.
+    // 3. Resolve Secure Boot firmware and prepare writable OVMF vars file.
+    let secure_boot = caps.resolve_secure_boot(cfg.secure_boot)?;
+    let ovmf = caps.select_ovmf(secure_boot)?;
     let ovmf_vars = match (&vm_paths, is_ephemeral) {
         (Some(vp), false) => {
             let p = vp.ovmf_vars_file();
@@ -740,6 +769,10 @@ fn cmd_run(
             prepare_ovmf_vars(&ovmf.vars_template, &p, true)?;
             p
         }
+    };
+    let tpm_state_dir = match (&vm_paths, is_ephemeral) {
+        (Some(vp), false) => Some(vp.tpm_dir()),
+        _ => None,
     };
 
     // 4. Prepare effective disk:
@@ -785,6 +818,7 @@ fn cmd_run(
         effective_disk,
         disk_format: None,
         ovmf_vars,
+        tpm_state_dir,
     };
 
     let supervisor = VmSupervisor::spawn(

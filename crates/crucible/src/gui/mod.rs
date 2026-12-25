@@ -321,6 +321,8 @@ mod tests {
                 ephemeral: true,
                 headless: false,
                 embedded_display: true,
+                secure_boot: true,
+                tpm: true,
                 graphics_backend: Some(GraphicsBackend::Venus),
             },
             stale_overlay: false,
@@ -405,6 +407,183 @@ mod tests {
         // Navigate back to Library cleanly.
         let _ = app.update(Msg::GoLibrary, now);
         assert_eq!(*app.page(), ViewPage::Library);
+    }
+
+    #[test]
+    fn crucible_empty_library_satisfies_triton_contracts() {
+        use triton_kit::verify::{VerifyConfig, verify_desktop_app};
+
+        for (theme_name, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let report = verify_desktop_app(
+                || {
+                    let (_tmp, layout) = temp_layout();
+                    let mut app = CrucibleApp::new(layout, None, None);
+                    app.theme = theme;
+                    app
+                },
+                VerifyConfig::fast(),
+            );
+            println!("[empty:{theme_name}]\n{}", report.format_summary());
+            report.assert_passed();
+        }
+    }
+
+    #[test]
+    fn crucible_populated_library_satisfies_triton_contracts() {
+        use crucible_core::{GraphicsBackend, PortForward, SharedFolder, VmStatus};
+        use std::collections::HashSet;
+        use triton_kit::verify::{VerifyConfig, verify_desktop_app};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base_layout =
+            StorageLayout::with_roots(tmp.path().join("data"), tmp.path().join("state"));
+
+        let mut mercury = VmConfig::new("mercury-dev", CreationMode::BootDiskImage);
+        mercury.vcpus = 6;
+        mercury.memory_mib = 8192;
+        mercury.disk = Some(PathBuf::from("/tmp/mercury-os.img"));
+        mercury.shared_folders.push(SharedFolder {
+            host_path: PathBuf::from("/tmp/Projects"),
+            tag: "projects".into(),
+            readonly: false,
+        });
+        mercury.network.port_forwards.push(PortForward {
+            host_port: 2222,
+            guest_port: 22,
+            protocol: PortProtocol::Tcp,
+        });
+
+        let mut fedora = VmConfig::new("fedora-42", CreationMode::InstallFromIso);
+        fedora.vcpus = 4;
+        fedora.memory_mib = 4096;
+        fedora.disk = Some(PathBuf::from("disk.qcow2"));
+        fedora.iso = Some(PathBuf::from("/tmp/Fedora-Workstation-42.iso"));
+
+        let mut arch_live = VmConfig::new("arch-live", CreationMode::LiveIso);
+        arch_live.vcpus = 4;
+        arch_live.memory_mib = 4096;
+        arch_live.iso = Some(PathBuf::from("/tmp/archlinux.iso"));
+
+        for cfg in [&mercury, &fedora, &arch_live] {
+            let vp = base_layout.ensure_vm_dir(&cfg.name).expect("vm dir");
+            cfg.save(&vp.config_file()).expect("save vm.toml");
+        }
+
+        let make_app = |theme: Theme| {
+            let mut app = CrucibleApp::new(base_layout.clone(), None, None);
+            app.theme = theme;
+
+            let mut active_shares = HashSet::new();
+            active_shares.insert("projects".to_owned());
+
+            let snapshots = vec![
+                super::watcher::VmSnapshot {
+                    config: mercury.clone(),
+                    status: VmStatus {
+                        name: "mercury-dev".into(),
+                        state: "running".into(),
+                        pid: Some(42180),
+                        display_size: Some((1920, 1080)),
+                        guest_agent: true,
+                        serial_ready: true,
+                        ephemeral: true,
+                        headless: false,
+                        embedded_display: true,
+                        secure_boot: true,
+                        tpm: true,
+                        graphics_backend: Some(GraphicsBackend::Venus),
+                    },
+                    stale_overlay: false,
+                    active_shares,
+                },
+                super::watcher::VmSnapshot {
+                    config: fedora.clone(),
+                    status: VmStatus {
+                        name: "fedora-42".into(),
+                        state: "stopped".into(),
+                        pid: None,
+                        display_size: None,
+                        guest_agent: false,
+                        serial_ready: false,
+                        ephemeral: false,
+                        headless: false,
+                        embedded_display: false,
+                        secure_boot: false,
+                        tpm: false,
+                        graphics_backend: None,
+                    },
+                    stale_overlay: false,
+                    active_shares: HashSet::new(),
+                },
+                super::watcher::VmSnapshot {
+                    config: arch_live.clone(),
+                    status: VmStatus {
+                        name: "arch-live".into(),
+                        state: "stopped".into(),
+                        pid: None,
+                        display_size: None,
+                        guest_agent: false,
+                        serial_ready: false,
+                        ephemeral: false,
+                        headless: false,
+                        embedded_display: false,
+                        secure_boot: false,
+                        tpm: false,
+                        graphics_backend: None,
+                    },
+                    stale_overlay: false,
+                    active_shares: HashSet::new(),
+                },
+            ];
+
+            let _ = app.on_background_event(GuiEvent::VmsReloaded(snapshots), Instant::now());
+            app
+        };
+
+        for (theme_name, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let report = verify_desktop_app(|| make_app(theme), VerifyConfig::fast());
+            println!("[populated:{theme_name}]\n{}", report.format_summary());
+            report.assert_passed();
+        }
+
+        // Also verify starting inside the VM Display workspace (sweeping
+        // Display/SendKeys/Power popovers, serial drawer, and Preferences modal
+        // with Secure Boot + TPM 2.0 controls).
+        let report = verify_desktop_app(
+            || {
+                let mut app = make_app(Theme::dark());
+                let _ = app.update(
+                    Msg::OpenVm {
+                        vm: "mercury-dev".into(),
+                        auto_start: false,
+                    },
+                    Instant::now(),
+                );
+                app
+            },
+            VerifyConfig::fast(),
+        );
+        println!("[vm-display:dark]\n{}", report.format_summary());
+        report.assert_passed();
+
+        // Verify starting inside the New VM Create Dialog (with detected OS +
+        // Secure Boot + TPM 2.0 controls).
+        let report = verify_desktop_app(
+            || {
+                let mut app = make_app(Theme::dark());
+                let _ = app.on_file_drop(
+                    FileDropEvent::Dropped {
+                        pos: (400.0, 300.0),
+                        paths: vec![PathBuf::from("/tmp/Fedora-Workstation-42.iso")],
+                    },
+                    Instant::now(),
+                );
+                app
+            },
+            VerifyConfig::fast(),
+        );
+        println!("[create-dialog:dark]\n{}", report.format_summary());
+        report.assert_passed();
     }
 
     #[test]
@@ -517,6 +696,8 @@ mod tests {
                     ephemeral: true,
                     headless: false,
                     embedded_display: true,
+                    secure_boot: true,
+                    tpm: true,
                     graphics_backend: Some(GraphicsBackend::Venus),
                 },
                 stale_overlay: false,
@@ -534,6 +715,8 @@ mod tests {
                     ephemeral: false,
                     headless: false,
                     embedded_display: false,
+                    secure_boot: false,
+                    tpm: false,
                     graphics_backend: None,
                 },
                 stale_overlay: false,
@@ -551,6 +734,8 @@ mod tests {
                     ephemeral: false,
                     headless: false,
                     embedded_display: false,
+                    secure_boot: false,
+                    tpm: false,
                     graphics_backend: None,
                 },
                 stale_overlay: false,

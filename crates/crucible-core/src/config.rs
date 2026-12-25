@@ -34,6 +34,162 @@ pub enum CreationMode {
     LiveIso,
 }
 
+/// Three-state toggle for optional modern VM hardware features (Secure Boot,
+/// TPM 2.0) so Linux VMs work out of the box when the host supports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FeatureMode {
+    /// Enable automatically when the host provides the required firmware/helper,
+    /// otherwise boot cleanly without it.
+    #[default]
+    Auto,
+    /// Require the feature; fail launch with an actionable error if unavailable.
+    #[serde(rename = "on")]
+    Enabled,
+    /// Explicitly disable the feature.
+    #[serde(rename = "off")]
+    Disabled,
+}
+
+impl FeatureMode {
+    /// Short human-readable label for UI controls and CLI output.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Enabled => "On",
+            Self::Disabled => "Off",
+        }
+    }
+}
+
+/// Auto-detected Linux OS profile derived from an ISO or disk image filename
+/// to pre-fill GNOME Boxes-style smart defaults without requiring libosinfo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsProfile {
+    /// Human-readable OS family name (e.g. `"Fedora"`, `"Mercury OS"`, `"Linux"`).
+    pub display_name: &'static str,
+    /// Minimum recommended vCPUs.
+    pub recommended_vcpus: u32,
+    /// Minimum recommended RAM in MiB.
+    pub recommended_memory_mib: u64,
+    /// Recommended sparse disk size in GiB for `install-from-iso`.
+    pub recommended_disk_gib: u64,
+    /// Recommended Secure Boot mode.
+    pub secure_boot: FeatureMode,
+    /// Recommended TPM 2.0 mode.
+    pub tpm: FeatureMode,
+}
+
+/// Detect an [`OsProfile`] from an ISO or disk image path using filename heuristics.
+pub fn detect_os_profile(path: &Path) -> OsProfile {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if name.contains("mercury") {
+        OsProfile {
+            display_name: "Mercury OS",
+            recommended_vcpus: 4,
+            recommended_memory_mib: 6144,
+            recommended_disk_gib: 32,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
+        }
+    } else if name.contains("fedora") || name.contains("silverblue") || name.contains("kinoite") {
+        OsProfile {
+            display_name: "Fedora Linux",
+            recommended_vcpus: 4,
+            recommended_memory_mib: 4096,
+            recommended_disk_gib: 40,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
+        }
+    } else if name.contains("bazzite") || name.contains("aurora") || name.contains("bluefin") {
+        OsProfile {
+            display_name: "Universal Blue",
+            recommended_vcpus: 4,
+            recommended_memory_mib: 8192,
+            recommended_disk_gib: 64,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
+        }
+    } else if name.contains("ubuntu") || name.contains("kubuntu") || name.contains("pop-os") {
+        OsProfile {
+            display_name: "Ubuntu Linux",
+            recommended_vcpus: 4,
+            recommended_memory_mib: 4096,
+            recommended_disk_gib: 40,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
+        }
+    } else if name.contains("cachyos") {
+        OsProfile {
+            display_name: "CachyOS",
+            recommended_vcpus: 4,
+            recommended_memory_mib: 4096,
+            recommended_disk_gib: 40,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
+        }
+    } else if name.contains("arch") || name.contains("endeavour") || name.contains("manjaro") {
+        OsProfile {
+            display_name: "Arch Linux",
+            recommended_vcpus: 4,
+            recommended_memory_mib: 4096,
+            recommended_disk_gib: 32,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
+        }
+    } else if name.contains("nixos") {
+        OsProfile {
+            display_name: "NixOS",
+            recommended_vcpus: 4,
+            recommended_memory_mib: 6144,
+            recommended_disk_gib: 48,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
+        }
+    } else if name.contains("debian") {
+        OsProfile {
+            display_name: "Debian",
+            recommended_vcpus: 4,
+            recommended_memory_mib: 4096,
+            recommended_disk_gib: 32,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
+        }
+    } else if name.contains("opensuse") || name.contains("tumbleweed") || name.contains("aeon") {
+        OsProfile {
+            display_name: "openSUSE",
+            recommended_vcpus: 4,
+            recommended_memory_mib: 4096,
+            recommended_disk_gib: 40,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
+        }
+    } else if name.contains("alpine") {
+        OsProfile {
+            display_name: "Alpine Linux",
+            recommended_vcpus: 2,
+            recommended_memory_mib: 1024,
+            recommended_disk_gib: 16,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
+        }
+    } else {
+        OsProfile {
+            display_name: "Linux",
+            recommended_vcpus: DEFAULT_VCPUS,
+            recommended_memory_mib: DEFAULT_MEMORY_MIB,
+            recommended_disk_gib: 32,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
+        }
+    }
+}
+
 /// Requested graphics acceleration mode in `vm.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -133,6 +289,12 @@ pub struct VmConfig {
     /// Requested graphics mode (`auto`, `venus`, `virgl`, `2d`).
     #[serde(default)]
     pub graphics: GraphicsMode,
+    /// UEFI Secure Boot policy (`auto`, `on`, `off`). Defaults to `auto`.
+    #[serde(default)]
+    pub secure_boot: FeatureMode,
+    /// Emulated TPM 2.0 (`swtpm` + `tpm-crb`) policy (`auto`, `on`, `off`). Defaults to `auto`.
+    #[serde(default)]
+    pub tpm: FeatureMode,
     /// Host directories shared with the guest via `virtiofsd`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_folders: Vec<SharedFolder>,
@@ -155,6 +317,8 @@ impl VmConfig {
             disk: None,
             iso: None,
             graphics: GraphicsMode::Auto,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
             shared_folders: Vec::new(),
             network: NetworkConfig::default(),
             extra_qemu_args: Vec::new(),

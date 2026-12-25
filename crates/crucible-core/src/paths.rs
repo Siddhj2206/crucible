@@ -216,6 +216,11 @@ impl VmPaths {
     pub fn ovmf_vars_file(&self) -> PathBuf {
         self.dir.join("ovmf_vars.fd")
     }
+
+    /// Persistent `swtpm` TPM 2.0 state directory (`<vm_dir>/tpm`).
+    pub fn tpm_dir(&self) -> PathBuf {
+        self.dir.join("tpm")
+    }
 }
 
 /// Runtime state paths for a single VM under `<state_dir>/<name>/`.
@@ -248,6 +253,16 @@ impl RuntimePaths {
     /// `passt` networking Unix socket (`passt.sock`).
     pub fn passt_socket(&self) -> PathBuf {
         self.dir.join("passt.sock")
+    }
+
+    /// `swtpm` TPM 2.0 emulator Unix control socket (`swtpm.sock`).
+    pub fn swtpm_socket(&self) -> PathBuf {
+        self.dir.join("swtpm.sock")
+    }
+
+    /// Disposable `swtpm` TPM 2.0 state directory for ephemeral/live boots.
+    pub fn ephemeral_tpm_dir(&self) -> PathBuf {
+        self.dir.join("tpm")
     }
 
     /// `virtiofsd` vhost-user socket for a shared folder tag.

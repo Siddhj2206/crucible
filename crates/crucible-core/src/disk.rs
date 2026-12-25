@@ -192,12 +192,20 @@ pub fn verify_ephemeral_overlay(
 }
 
 /// Ensure a writable per-VM UEFI NVRAM file exists by copying the OVMF vars
-/// template if `dest` is missing (or unconditionally when `overwrite` is true).
+/// template if `dest` is missing, has a mismatched flash size (e.g. switching
+/// between 528 KiB and 4 MiB Secure Boot templates), or when `overwrite` is true.
 ///
 /// Explicitly makes the copied file owner-writable (`0o644`) because template
 /// files in `/nix/store` or `/usr/share` are read-only (`0o444`).
 pub fn prepare_ovmf_vars(template: &Path, dest: &Path, overwrite: bool) -> Result<()> {
-    if dest.exists() && !overwrite {
+    let size_mismatch = if dest.exists() && !overwrite {
+        let tpl_len = fs::metadata(template).map(|m| m.len()).ok();
+        let dst_len = fs::metadata(dest).map(|m| m.len()).ok();
+        tpl_len.is_some() && dst_len.is_some() && tpl_len != dst_len
+    } else {
+        false
+    };
+    if dest.exists() && !overwrite && !size_mismatch {
         return Ok(());
     }
     if let Some(parent) = dest.parent() {

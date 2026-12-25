@@ -74,6 +74,12 @@ pub struct VmStatus {
     /// Whether the running instance uses QEMU's embedded D-Bus display (`-display dbus,p2p=on`).
     #[serde(default)]
     pub embedded_display: bool,
+    /// Whether UEFI Secure Boot + SMM is active on this running instance.
+    #[serde(default)]
+    pub secure_boot: bool,
+    /// Whether TPM 2.0 (`swtpm` + `tpm-crb`) is active on this running instance.
+    #[serde(default)]
+    pub tpm: bool,
     /// Active graphics backend when running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphics_backend: Option<GraphicsBackend>,
@@ -457,6 +463,8 @@ pub fn query_vm_status(name: &str, runtime: &RuntimePaths) -> Result<VmStatus> {
             ephemeral: false,
             headless: false,
             embedded_display: false,
+            secure_boot: false,
+            tpm: false,
             graphics_backend: None,
         });
     };
@@ -489,6 +497,8 @@ pub fn query_vm_status(name: &str, runtime: &RuntimePaths) -> Result<VmStatus> {
         ephemeral: rt_state.ephemeral,
         headless: rt_state.headless,
         embedded_display: rt_state.embedded_display,
+        secure_boot: rt_state.secure_boot,
+        tpm: rt_state.tpm,
         graphics_backend: Some(rt_state.graphics_backend),
     })
 }

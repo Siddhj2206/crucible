@@ -18,8 +18,8 @@ pub mod qmp;
 pub mod supervisor;
 
 pub use config::{
-    CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, GraphicsMode, MIN_MEMORY_MIB, NetworkConfig,
-    PortForward, PortProtocol, SharedFolder, VmConfig,
+    CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, FeatureMode, GraphicsMode, MIN_MEMORY_MIB,
+    NetworkConfig, OsProfile, PortForward, PortProtocol, SharedFolder, VmConfig, detect_os_profile,
 };
 pub use console::{
     BoundedLineBuffer, DEFAULT_MAX_LINE_BYTES, follow_serial, follow_serial_chunks,
@@ -41,11 +41,12 @@ pub use guest::{
 pub use ops::{create_vm, delete_vm, mount_shared_folder, set_vm_iso};
 pub use paths::{MAX_VM_NAME_LEN, RuntimePaths, StorageLayout, VmPaths, validate_vm_name};
 pub use probe::{
-    BinaryInfo, GraphicsBackend, GraphicsCapabilities, HostCapabilities, KvmStatus, OvmfFirmware,
+    BinaryInfo, GraphicsBackend, GraphicsCapabilities, HostCapabilities, HostResources, KvmStatus,
+    OvmfFirmware,
 };
 pub use qemu::{
     DiskFormat, LaunchOptions, QemuCommandSpec, build_passt_args, build_qemu_command,
-    build_virtiofsd_args, escape_qemu_opt,
+    build_swtpm_args, build_virtiofsd_args, escape_qemu_opt,
 };
 pub use qmp::{QmpClient, QmpRunStatus, ScreenshotInfo, parse_ppm_p6};
 pub use supervisor::{

@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crucible_core::{
-    CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, GraphicsMode, PortForward, PortProtocol,
-    SharedFolder, StorageLayout, VmConfig, validate_vm_name,
+    CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, FeatureMode, GraphicsMode, PortForward,
+    PortProtocol, SharedFolder, StorageLayout, VmConfig, detect_os_profile, validate_vm_name,
 };
 use triton_design::icon::Icon;
 use triton_engine::{
@@ -158,9 +158,12 @@ pub struct CreateDialogState {
     pub name: TextInputState,
     pub name_error: Option<String>,
     pub media_path: Option<PathBuf>,
+    pub detected_os: Option<&'static str>,
     pub vcpus: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
+    pub secure_boot: FeatureMode,
+    pub tpm: FeatureMode,
     pub ephemeral_overlay: bool,
     pub boot_now: bool,
 }
@@ -172,17 +175,25 @@ impl CreateDialogState {
             .map(derive_vm_name)
             .unwrap_or_default();
         let mem_gib = (DEFAULT_MEMORY_MIB / 1024).max(MIN_MEMORY_GIB);
-        Self {
+        let mut state = Self {
             mode,
             name: TextInputState::new(derived_name),
             name_error: None,
-            media_path,
+            media_path: None,
+            detected_os: None,
             vcpus: DEFAULT_VCPUS,
             memory_mib: mem_gib * 1024,
             disk_gib: 32,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
             ephemeral_overlay: mode == CreationMode::BootDiskImage,
             boot_now: true,
+        };
+        if let Some(path) = media_path {
+            state.apply_media_profile(&path);
+            state.media_path = Some(path);
         }
+        state
     }
 
     pub fn set_media_path(&mut self, path: PathBuf) {
@@ -190,7 +201,21 @@ impl CreateDialogState {
             self.name = TextInputState::new(derive_vm_name(&path));
             self.name_error = None;
         }
+        self.apply_media_profile(&path);
         self.media_path = Some(path);
+    }
+
+    fn apply_media_profile(&mut self, path: &Path) {
+        let profile = detect_os_profile(path);
+        self.detected_os = Some(profile.display_name);
+        self.vcpus = profile.recommended_vcpus.clamp(MIN_VCPUS, MAX_VCPUS);
+        let mem_gib = (profile.recommended_memory_mib / 1024).clamp(MIN_MEMORY_GIB, MAX_MEMORY_GIB);
+        self.memory_mib = mem_gib * 1024;
+        self.disk_gib = profile
+            .recommended_disk_gib
+            .clamp(MIN_DISK_GIB, MAX_DISK_GIB);
+        self.secure_boot = profile.secure_boot;
+        self.tpm = profile.tpm;
     }
 }
 
@@ -254,6 +279,14 @@ pub enum Msg {
         vm: String,
         mode: GraphicsMode,
     },
+    SetSecureBoot {
+        vm: String,
+        mode: FeatureMode,
+    },
+    SetTpm {
+        vm: String,
+        mode: FeatureMode,
+    },
     ToggleEphemeralPref(String),
     PickInsertIso(String),
     EjectIso(String),
@@ -267,6 +300,8 @@ pub enum Msg {
     CreateSetVcpus(u32),
     CreateSetMemory(u64),
     CreateSetDiskGib(u64),
+    CreateSetSecureBoot(FeatureMode),
+    CreateSetTpm(FeatureMode),
     CreateToggleEphemeral,
     CreateToggleBootNow,
     CreateSubmit,
@@ -1038,6 +1073,22 @@ impl DesktopApp for CrucibleApp {
                     self.push_toast("Failed to update graphics", Some(&err), true, now);
                 }
             }
+            Msg::SetSecureBoot { vm, mode } => {
+                if let Err(err) = self.mutate_vm_config(&vm, |cfg| {
+                    cfg.secure_boot = mode;
+                    Ok(())
+                }) {
+                    self.push_toast("Failed to update Secure Boot", Some(&err), true, now);
+                }
+            }
+            Msg::SetTpm { vm, mode } => {
+                if let Err(err) = self.mutate_vm_config(&vm, |cfg| {
+                    cfg.tpm = mode;
+                    Ok(())
+                }) {
+                    self.push_toast("Failed to update TPM 2.0", Some(&err), true, now);
+                }
+            }
             Msg::ToggleEphemeralPref(vm) => {
                 let current = self.ephemeral_prefs.get(&vm).copied().unwrap_or(true);
                 self.ephemeral_prefs.insert(vm, !current);
@@ -1129,6 +1180,16 @@ impl DesktopApp for CrucibleApp {
             Msg::CreateSetDiskGib(disk_gib) => {
                 if let Some(dialog) = self.create_dialog.as_mut() {
                     dialog.disk_gib = disk_gib.clamp(MIN_DISK_GIB, MAX_DISK_GIB);
+                }
+            }
+            Msg::CreateSetSecureBoot(mode) => {
+                if let Some(dialog) = self.create_dialog.as_mut() {
+                    dialog.secure_boot = mode;
+                }
+            }
+            Msg::CreateSetTpm(mode) => {
+                if let Some(dialog) = self.create_dialog.as_mut() {
+                    dialog.tpm = mode;
                 }
             }
             Msg::CreateToggleEphemeral => {
@@ -1477,6 +1538,8 @@ impl CrucibleApp {
             vcpus,
             memory_mib: mem_gib * 1024,
             disk_gib,
+            secure_boot: dialog.secure_boot,
+            tpm: dialog.tpm,
             ephemeral_overlay: dialog.ephemeral_overlay,
             boot_now: dialog.boot_now,
         };

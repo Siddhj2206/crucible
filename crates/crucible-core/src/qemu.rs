@@ -1,4 +1,5 @@
-//! Deterministic command-line builders for `qemu-system-x86_64`, `passt`, and `virtiofsd`.
+//! Deterministic command-line builders for `qemu-system-x86_64`, `passt`,
+//! `virtiofsd`, and `swtpm`.
 
 use std::path::{Path, PathBuf};
 
@@ -51,6 +52,9 @@ pub struct LaunchOptions {
     pub disk_format: Option<DiskFormat>,
     /// Path to the writable per-VM UEFI NVRAM vars file.
     pub ovmf_vars: PathBuf,
+    /// Directory where `swtpm` stores TPM 2.0 state (defaults to runtime ephemeral
+    /// TPM dir if `None`).
+    pub tpm_state_dir: Option<PathBuf>,
 }
 
 /// Assembled QEMU invocation ready for execution or inspection.
@@ -62,6 +66,10 @@ pub struct QemuCommandSpec {
     pub args: Vec<String>,
     /// Resolved graphics backend used for this launch.
     pub graphics_backend: GraphicsBackend,
+    /// Whether UEFI Secure Boot + SMM is enabled for this launch.
+    pub secure_boot: bool,
+    /// Whether TPM 2.0 (`swtpm` + `tpm-crb`) is enabled for this launch.
+    pub tpm: bool,
 }
 
 /// Escape commas in QEMU comma-delimited key-value option values (`","` -> `",,"`).
@@ -94,10 +102,9 @@ pub fn build_qemu_command(
         ));
     }
 
-    let ovmf = caps
-        .ovmf
-        .as_ref()
-        .ok_or_else(|| Error::MissingCapability("OVMF/EDK2 UEFI firmware not found".into()))?;
+    let secure_boot = caps.resolve_secure_boot(config.secure_boot)?;
+    let ovmf = caps.select_ovmf(secure_boot)?;
+    let tpm = caps.resolve_tpm(config.tpm)?;
 
     // `-display none` has no OpenGL context, so headless launches always use
     // `virtio-vga` (Safe2d) rather than `virtio-vga-gl`.
@@ -113,12 +120,24 @@ pub fn build_qemu_command(
     // Disable legacy defaults (no floppy, no PS/2, no Cirrus VGA, no default NIC).
     args.push("-nodefaults".into());
 
-    // Identity, KVM acceleration, modern q35 + memfd shared memory.
+    // Identity, KVM acceleration, modern q35 (+ SMM for Secure Boot) + memfd shared memory.
     // Note: QEMU forbids specifying both `-accel kvm` and `-machine accel=kvm`.
     args.extend(["-name".into(), config.name.clone()]);
     args.extend(["-accel".into(), "kvm".into()]);
     args.extend(["-cpu".into(), "host".into()]);
-    args.extend(["-machine".into(), "q35,memory-backend=mem".into()]);
+    let machine = if secure_boot {
+        "q35,smm=on,memory-backend=mem"
+    } else {
+        "q35,memory-backend=mem"
+    };
+    args.extend(["-machine".into(), machine.into()]);
+    if secure_boot {
+        args.extend([
+            "-global".into(),
+            "driver=cfi.pflash01,property=secure,value=on".into(),
+        ]);
+        args.extend(["-global".into(), "ICH9-LPC.disable_s3=1".into()]);
+    }
     args.extend([
         "-smp".into(),
         format!(
@@ -134,6 +153,10 @@ pub fn build_qemu_command(
             config.memory_mib
         ),
     ]);
+
+    // Accurate host-synced UTC clock without timer drift or lost-tick storms.
+    args.extend(["-rtc".into(), "base=utc,clock=host".into()]);
+    args.extend(["-global".into(), "kvm-pit.lost_tick_policy=discard".into()]);
 
     // UEFI firmware (OVMF code read-only + writable per-VM NVRAM).
     args.extend([
@@ -151,20 +174,36 @@ pub fn build_qemu_command(
         ),
     ]);
 
+    // TPM 2.0 via supervised `swtpm` emulator (`tpm-crb` on q35).
+    if tpm {
+        let tpm_sock = runtime.swtpm_socket();
+        args.extend([
+            "-chardev".into(),
+            format!("socket,id=chrtpm,path={}", escape_qemu_path(&tpm_sock)),
+        ]);
+        args.extend(["-tpmdev".into(), "emulator,id=tpm0,chardev=chrtpm".into()]);
+        args.extend(["-device".into(), "tpm-crb,tpmdev=tpm0".into()]);
+    }
+
     // Graphics device & display backend.
     // `drm_native_context=true` is opt-in (`GraphicsMode::NativeContext`) because
     // Flatpak apps *inside the guest* (e.g. Zen Browser) ship their own Mesa
     // runtime, which can fail Wayland `zwp_linux_dmabuf_v1::create_immed`
     // against a guest compositor (`niri`) using AMD/Intel native context modifiers.
+    let hostmem = if config.memory_mib <= 4096 {
+        "2G"
+    } else {
+        "4G"
+    };
     let vga_device = match graphics_backend {
         GraphicsBackend::NativeContext => {
-            "virtio-vga-gl,blob=true,venus=true,drm_native_context=true,hostmem=4G"
+            format!("virtio-vga-gl,blob=true,venus=true,drm_native_context=true,hostmem={hostmem}")
         }
-        GraphicsBackend::Venus => "virtio-vga-gl,blob=true,venus=true,hostmem=4G",
-        GraphicsBackend::Virgl => "virtio-vga-gl",
-        GraphicsBackend::Safe2d => "virtio-vga",
+        GraphicsBackend::Venus => format!("virtio-vga-gl,blob=true,venus=true,hostmem={hostmem}"),
+        GraphicsBackend::Virgl => "virtio-vga-gl".into(),
+        GraphicsBackend::Safe2d => "virtio-vga".into(),
     };
-    args.extend(["-device".into(), vga_device.into()]);
+    args.extend(["-device".into(), vga_device]);
 
     if options.headless {
         args.extend(["-display".into(), "none".into()]);
@@ -229,11 +268,17 @@ pub fn build_qemu_command(
         args.extend(["-device".into(), "scsi-cd,id=cd0,bus=scsi0.0".into()]);
     }
 
-    // Audio (PipeWire virtio-sound) when graphical.
-    if !options.headless {
+    // Audio (PipeWire virtio-sound) when graphical and PipeWire is available.
+    if !options.headless && caps.pipewire_available {
         args.extend(["-audiodev".into(), "pipewire,id=snd0".into()]);
         args.extend(["-device".into(), "virtio-sound-pci,audiodev=snd0".into()]);
     }
+
+    // Hardware RNG so Linux guests never stall on early-boot kernel entropy.
+    args.extend(["-device".into(), "virtio-rng-pci".into()]);
+
+    // Modern USB 3.0 xHCI controller for USB devices & seamless passthrough.
+    args.extend(["-device".into(), "qemu-xhci,id=usb".into()]);
 
     // Memory ballooning so idle VMs return unused RAM.
     args.extend(["-device".into(), "virtio-balloon-pci".into()]);
@@ -320,7 +365,23 @@ pub fn build_qemu_command(
         program: qemu.path.clone(),
         args,
         graphics_backend,
+        secure_boot,
+        tpm,
     })
+}
+
+/// Build arguments for `swtpm` TPM 2.0 emulator helper process.
+pub fn build_swtpm_args(tpm_state_dir: &Path, runtime: &RuntimePaths) -> Vec<String> {
+    vec![
+        "socket".into(),
+        "--tpmstate".into(),
+        format!("dir={}", tpm_state_dir.display()),
+        "--ctrl".into(),
+        format!("type=unixio,path={}", runtime.swtpm_socket().display()),
+        "--tpm2".into(),
+        "--log".into(),
+        "level=0".into(),
+    ]
 }
 
 /// Build arguments for `passt` rootless user-mode networking.
@@ -411,11 +472,24 @@ mod tests {
                 version: None,
             }),
             passt_vhost_user: true,
+            swtpm: Some(BinaryInfo {
+                path: PathBuf::from("/usr/bin/swtpm"),
+                version: None,
+            }),
             ovmf: Some(OvmfFirmware {
                 code: PathBuf::from("/usr/share/edk2/ovmf/OVMF_CODE.fd"),
                 vars_template: PathBuf::from("/usr/share/edk2/ovmf/OVMF_VARS.fd"),
                 secure_boot: false,
+                enrolled_keys: false,
             }),
+            ovmf_secure_boot: Some(OvmfFirmware {
+                code: PathBuf::from("/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd"),
+                vars_template: PathBuf::from("/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd"),
+                secure_boot: true,
+                enrolled_keys: true,
+            }),
+            pipewire_available: true,
+            resources: crate::probe::HostResources::default(),
             graphics: GraphicsCapabilities::from_qemu_probe(gl_help, display_help),
         }
     }
@@ -432,15 +506,24 @@ mod tests {
             ..Default::default()
         };
 
-        // Venus auto: uses `-accel kvm` + `-machine q35,memory-backend=mem` (no duplicate accel)
+        // Venus auto: uses `-accel kvm` + `-machine q35,smm=on,memory-backend=mem` + TPM 2.0 + virtio-rng
         let spec = build_qemu_command(&cfg, &fake_caps(true, true), &rt, &opts).unwrap();
         assert_eq!(spec.graphics_backend, GraphicsBackend::Venus);
+        assert!(spec.secure_boot);
+        assert!(spec.tpm);
         assert!(spec.args.contains(&"-nodefaults".into()));
-        assert!(spec.args.contains(&"q35,memory-backend=mem".into()));
+        assert!(spec.args.contains(&"q35,smm=on,memory-backend=mem".into()));
+        assert!(
+            spec.args
+                .contains(&"driver=cfi.pflash01,property=secure,value=on".into())
+        );
+        assert!(spec.args.contains(&"tpm-crb,tpmdev=tpm0".into()));
+        assert!(spec.args.contains(&"virtio-rng-pci".into()));
+        assert!(spec.args.contains(&"qemu-xhci,id=usb".into()));
         assert!(!spec.args.iter().any(|a| a.contains("accel=kvm")));
         assert!(
             spec.args
-                .contains(&"virtio-vga-gl,blob=true,venus=true,hostmem=4G".into())
+                .contains(&"virtio-vga-gl,blob=true,venus=true,hostmem=2G".into())
         );
         assert!(
             spec.args
@@ -470,6 +553,7 @@ mod tests {
         // Opt-in `GraphicsMode::NativeContext` enables `drm_native_context=true`
         let mut native_cfg = cfg.clone();
         native_cfg.graphics = GraphicsMode::NativeContext;
+        native_cfg.memory_mib = 8192;
         let spec = build_qemu_command(&native_cfg, &fake_caps(true, true), &rt, &opts).unwrap();
         assert_eq!(spec.graphics_backend, GraphicsBackend::NativeContext);
         assert!(spec.args.contains(

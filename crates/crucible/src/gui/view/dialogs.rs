@@ -3,10 +3,10 @@
 //! `PreferencesGroup`, typed form rows (`ActionRow`, `SwitchRow`, `ComboRow`,
 //! `SpinRow`, `EntryRow`), and `AlertDialog`.
 
-use crucible_core::{CreationMode, GraphicsMode, PortProtocol};
+use crucible_core::{CreationMode, FeatureMode, GraphicsMode, PortProtocol};
 use triton_design::icon::Icon;
 use triton_design::shape::SPACE;
-use triton_engine::{Element, NodeKey, ViewContext, col, row};
+use triton_engine::{Element, InputEvent, Key, NodeKey, ViewContext, col, row};
 use triton_kit::{
     ActionRow, AlertAction, AlertDialog, Button, ButtonSize, ButtonTone, ComboRow, DialogCard,
     EntryRow, IconButton, ListFill, MenuEntry, MenuItem, PillStatus, PreferencesGroup, ScrollArea,
@@ -545,6 +545,90 @@ fn build_prefs_resources(
         }
     }
 
+    const FEATURE_CHOICES: &[(FeatureMode, &str)] = &[
+        (FeatureMode::Auto, "Auto"),
+        (FeatureMode::Enabled, "On"),
+        (FeatureMode::Disabled, "Off"),
+    ];
+    let sb_selected = FEATURE_CHOICES
+        .iter()
+        .position(|(m, _)| *m == vm.config.secure_boot)
+        .unwrap_or(0);
+    let vm_sb = vm.config.name.clone();
+    let mut sb_row = ComboRow::new(
+        NodeKey::named("prefs-row-secure-boot"),
+        "Secure Boot",
+        FEATURE_CHOICES
+            .iter()
+            .map(|(_, l)| (*l).to_owned())
+            .collect(),
+        sb_selected,
+        move |idx| {
+            let mode = FEATURE_CHOICES
+                .get(idx)
+                .map(|(m, _)| *m)
+                .unwrap_or(FeatureMode::Auto);
+            Msg::SetSecureBoot {
+                vm: vm_sb.clone(),
+                mode,
+            }
+        },
+    )
+    .icon(Icon::VpnKey);
+    if is_running {
+        sb_row = sb_row.subtitle(if vm.status.secure_boot {
+            "Active (UEFI SMM)"
+        } else {
+            "Inactive"
+        });
+    } else {
+        sb_row = sb_row.subtitle("UEFI Secure Boot with SMM");
+    }
+
+    let tpm_selected = FEATURE_CHOICES
+        .iter()
+        .position(|(m, _)| *m == vm.config.tpm)
+        .unwrap_or(0);
+    let vm_tpm = vm.config.name.clone();
+    let mut tpm_row = ComboRow::new(
+        NodeKey::named("prefs-row-tpm"),
+        "TPM 2.0",
+        FEATURE_CHOICES
+            .iter()
+            .map(|(_, l)| (*l).to_owned())
+            .collect(),
+        tpm_selected,
+        move |idx| {
+            let mode = FEATURE_CHOICES
+                .get(idx)
+                .map(|(m, _)| *m)
+                .unwrap_or(FeatureMode::Auto);
+            Msg::SetTpm {
+                vm: vm_tpm.clone(),
+                mode,
+            }
+        },
+    )
+    .icon(Icon::Lock);
+    if is_running {
+        tpm_row = tpm_row.subtitle(if vm.status.tpm {
+            "Active (swtpm CRB)"
+        } else {
+            "Inactive"
+        });
+    } else {
+        tpm_row = tpm_row.subtitle("Emulated TPM 2.0 (swtpm)");
+    }
+
+    let security_group = preferences_group(
+        theme,
+        PreferencesGroup::new()
+            .title("Firmware & Security")
+            .fill(ListFill::Veil)
+            .row(combo_row(theme, ctx, sb_row))
+            .row(combo_row(theme, ctx, tpm_row)),
+    );
+
     let delete_vm = vm.config.name.clone();
     let delete_btn = button(
         theme,
@@ -577,6 +661,7 @@ fn build_prefs_resources(
                 .fill(ListFill::Veil)
                 .rows(rows),
         ))
+        .child(security_group)
         .child(danger)
 }
 
@@ -850,7 +935,10 @@ fn build_prefs_network(
             NodeKey::named("prefs-pf-add-row"),
             "Add port forward",
             &app.port_input,
-            |ev| Some(Msg::PortInputEvent(ev.clone())),
+            |ev| {
+                (!matches!(ev, InputEvent::KeyDown { key: Key::Tab, .. }))
+                    .then(|| Msg::PortInputEvent(ev.clone()))
+            },
         )
         .placeholder("8080:80 or 8080:80/udp")
         .icon(Icon::Add);
@@ -919,7 +1007,10 @@ pub(super) fn build_create_dialog(
             NodeKey::named("create-name-row"),
             "Name",
             &dialog.name,
-            |ev| Some(Msg::CreateNameInput(ev.clone())),
+            |ev| {
+                (!matches!(ev, InputEvent::KeyDown { key: Key::Tab, .. }))
+                    .then(|| Msg::CreateNameInput(ev.clone()))
+            },
         )
         .placeholder("e.g. mercury-dev")
         .icon(Icon::DesktopWindows);
@@ -1023,6 +1114,63 @@ pub(super) fn build_create_dialog(
     }
 
     if dialog.mode != CreationMode::LiveIso {
+        const FEATURE_CHOICES: &[(FeatureMode, &str)] = &[
+            (FeatureMode::Auto, "Auto"),
+            (FeatureMode::Enabled, "On"),
+            (FeatureMode::Disabled, "Off"),
+        ];
+        let sb_idx = FEATURE_CHOICES
+            .iter()
+            .position(|(m, _)| *m == dialog.secure_boot)
+            .unwrap_or(0);
+        form_rows.push(combo_row(
+            theme,
+            ctx,
+            ComboRow::new(
+                NodeKey::named("create-secure-boot-row"),
+                "Secure Boot",
+                FEATURE_CHOICES
+                    .iter()
+                    .map(|(_, l)| (*l).to_owned())
+                    .collect(),
+                sb_idx,
+                |idx| {
+                    let mode = FEATURE_CHOICES
+                        .get(idx)
+                        .map(|(m, _)| *m)
+                        .unwrap_or(FeatureMode::Auto);
+                    Msg::CreateSetSecureBoot(mode)
+                },
+            )
+            .icon(Icon::VpnKey),
+        ));
+
+        let tpm_idx = FEATURE_CHOICES
+            .iter()
+            .position(|(m, _)| *m == dialog.tpm)
+            .unwrap_or(0);
+        form_rows.push(combo_row(
+            theme,
+            ctx,
+            ComboRow::new(
+                NodeKey::named("create-tpm-row"),
+                "TPM 2.0",
+                FEATURE_CHOICES
+                    .iter()
+                    .map(|(_, l)| (*l).to_owned())
+                    .collect(),
+                tpm_idx,
+                |idx| {
+                    let mode = FEATURE_CHOICES
+                        .get(idx)
+                        .map(|(m, _)| *m)
+                        .unwrap_or(FeatureMode::Auto);
+                    Msg::CreateSetTpm(mode)
+                },
+            )
+            .icon(Icon::Lock),
+        ));
+
         form_rows.push(switch_row(
             theme,
             ctx,
@@ -1042,22 +1190,33 @@ pub(super) fn build_create_dialog(
         (_, false) => "Create",
     };
 
+    let form_scroll = scroll_area(
+        ScrollArea {
+            key: NodeKey::named("create-dialog-scroll"),
+            extent: ScrollExtent::AtMost(420.0),
+            options: ScrollAreaOptions {
+                gap: SPACE[2],
+                ..ScrollAreaOptions::default()
+            },
+        },
+        theme,
+        ctx.widgets(),
+        vec![preferences_group(
+            theme,
+            PreferencesGroup::new().fill(ListFill::Veil).rows(form_rows),
+        )],
+    );
+
     dialog_card(
         theme,
         DialogCard {
             key: NodeKey::named("create-vm-dialog"),
             icon: Some(Icon::Add),
             title: "New VM".into(),
-            subtitle: None,
+            subtitle: dialog.detected_os.map(|os| format!("Detected: {os}")),
             body: None,
             width: Some(540.0),
-            content: vec![
-                mode_seg,
-                preferences_group(
-                    theme,
-                    PreferencesGroup::new().fill(ListFill::Veil).rows(form_rows),
-                ),
-            ],
+            content: vec![mode_seg, form_scroll],
             actions: vec![
                 button(
                     theme,

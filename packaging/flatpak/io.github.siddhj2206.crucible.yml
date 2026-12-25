@@ -117,6 +117,40 @@ modules:
         url: https://github.com/stevegrubb/libcap-ng/archive/refs/tags/v0.8.5.tar.gz
         sha256: e4be07fdd234f10b866433f224d183626003c65634ed0552b02e654a380244c2
 
+  - name: libtpms
+    buildsystem: autotools
+    config-opts:
+      - --with-tpm2
+      - --with-openssl
+      - --disable-static
+    cleanup:
+      - /include
+      - /lib/pkgconfig
+      - /lib/*.la
+      - /share/man
+    sources:
+      - type: git
+        url: https://github.com/stefanberger/libtpms.git
+        tag: v0.10.3
+
+  - name: swtpm
+    buildsystem: autotools
+    config-opts:
+      - --with-openssl
+      - --without-selinux
+      - --without-seccomp
+      - --without-cuse
+      - --without-gnutls
+      - --disable-static
+    cleanup:
+      - /include
+      - /lib/*.la
+      - /share/man
+    sources:
+      - type: git
+        url: https://github.com/stefanberger/swtpm.git
+        tag: v0.10.2
+
   - name: passt
     buildsystem: simple
     build-commands:

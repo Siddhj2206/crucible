@@ -1,9 +1,10 @@
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::acpi::build_fw_cfg_bundle;
 use crate::error::Result;
 use crate::memory::{GuestMemory, HIGH_RAM_START, PCI_MMIO_HOLE_START};
 use crate::pci::{ACPI_PM_TIMER_PORT, ACPI_PM1A_CNT_PORT};
+use crate::smbios::build_smbios_bundle;
 
 /// Standard x86 CMOS/RTC I/O ports.
 pub const CMOS_INDEX_PORT: u16 = 0x70;
@@ -99,11 +100,58 @@ impl CmosRtc {
     }
 
     pub fn read(&self, port: u16) -> u8 {
-        if port == CMOS_DATA_PORT {
-            self.regs.get(self.index as usize).copied().unwrap_or(0)
-        } else {
-            0xff
+        if port != CMOS_DATA_PORT {
+            return 0xff;
         }
+        // Serve live host UTC time for RTC date/time registers (BCD encoded).
+        if matches!(
+            self.index,
+            0x00 | 0x02 | 0x04 | 0x06 | 0x07 | 0x08 | 0x09 | 0x32
+        ) {
+            return read_host_utc_bcd(self.index);
+        }
+        self.regs.get(self.index as usize).copied().unwrap_or(0)
+    }
+}
+
+fn to_bcd(val: u32) -> u8 {
+    (((val / 10) % 10) << 4 | (val % 10)) as u8
+}
+
+/// Computes current host UTC date/time in CMOS BCD format (Howard Hinnant civil-from-days).
+fn read_host_utc_bcd(reg: u8) -> u8 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let sec = (secs % 60) as u32;
+    let min = ((secs / 60) % 60) as u32;
+    let hour = ((secs / 3600) % 24) as u32;
+    let days = (secs / 86400) as i64;
+    let dow = (((days + 4).rem_euclid(7)) + 1) as u32; // 1 = Sunday .. 7 = Saturday
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut year = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    match reg {
+        0x00 => to_bcd(sec),
+        0x02 => to_bcd(min),
+        0x04 => to_bcd(hour),
+        0x06 => to_bcd(dow),
+        0x07 => to_bcd(day),
+        0x08 => to_bcd(month),
+        0x09 => to_bcd((year.rem_euclid(100)) as u32),
+        0x32 => to_bcd(((year / 100).rem_euclid(100)) as u32),
+        _ => 0,
     }
 }
 
@@ -200,11 +248,26 @@ impl FwCfg {
         cfg.add_file("etc/e820", e820);
 
         // Expose ACPI tables + QEMU/OVMF table-loader so AcpiPlatformDxe installs ACPI cleanly.
-        let acpi = build_fw_cfg_bundle(num_cpus.min(255) as u8);
+        let acpi = build_fw_cfg_bundle(num_cpus.min(255) as u8, ram_bytes);
         cfg.add_file("etc/acpi/tables", acpi.tables);
         cfg.add_file("etc/acpi/rsdp", acpi.rsdp);
         cfg.add_file("etc/table-loader", acpi.table_loader);
+
+        // Expose SMBIOS 3.0 tables so OVMF SmbiosPlatformDxe populates system/CPU/RAM info.
+        let smbios = build_smbios_bundle(num_cpus, ram_bytes);
+        cfg.add_file("etc/smbios/smbios-anchor", smbios.anchor);
+        cfg.add_file("etc/smbios/smbios-tables", smbios.tables);
         cfg
+    }
+
+    /// Exposes an OpenFirmware `bootorder` file (`\n`-separated device paths) to OVMF BDS.
+    pub fn set_bootorder(&mut self, entries: &[String]) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut payload = entries.join("\n");
+        payload.push('\n');
+        self.add_file("bootorder", payload.into_bytes());
     }
 
     pub fn add_file(&mut self, name: impl Into<String>, data: Vec<u8>) {

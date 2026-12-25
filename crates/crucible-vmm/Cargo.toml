@@ -18,3 +18,6 @@ serde.workspace = true
 thiserror.workspace = true
 vm-memory = { version = "0.18", features = ["backend-mmap"] }
 vmm-sys-util = "0.15"
+
+[dev-dependencies]
+tempfile.workspace = true

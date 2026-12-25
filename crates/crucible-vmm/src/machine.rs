@@ -18,6 +18,7 @@ use kvm_bindings::{
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 use vmm_sys_util::eventfd::EventFd;
 
+use crate::acpi::PCI_RESET_PORT;
 use crate::boot::{
     KVM_IDENTITY_MAP_ADDR, KVM_TSS_ADDR, configure_vcpu_for_linux_64bit, load_linux_bzimage,
 };
@@ -27,9 +28,11 @@ use crate::firmware::{AcpiPm, CMOS_DATA_PORT, CMOS_INDEX_PORT, CmosRtc, FwCfg, O
 use crate::kvm::{GuestOsFamily, IrqRouter, build_vcpu_cpuid, map_kvm_err};
 use crate::memory::GuestMemory;
 use crate::pci::PciBus;
+use crate::pflash::CfiPflash01;
 use crate::serial::{COM1_IRQ, COM1_PORT_BASE, COM1_PORT_END, Serial16550};
 use crate::virtio::blk::VirtioBlk;
 use crate::virtio::gpu::VirtioGpu;
+use crate::virtio::scsi::VirtioScsiCdrom;
 use crate::virtio::{VirtioMmioBus, VirtioRng};
 
 const FOUR_GIB: u64 = 0x1_0000_0000;
@@ -73,7 +76,12 @@ pub enum BootSource {
     /// Raw 16-bit real-mode code loaded at `load_addr` (for unit/self-tests).
     RealModePayload { load_addr: u64, code: Vec<u8> },
     /// UEFI firmware (`OVMF_CODE.fd` + `OVMF_VARS.fd`) mapped right below 4 GiB.
-    UefiFirmware { code: PathBuf, vars: PathBuf },
+    /// When `vars_writable` is true, CFI `pflash01` writes persist directly to `vars`.
+    UefiFirmware {
+        code: PathBuf,
+        vars: PathBuf,
+        vars_writable: bool,
+    },
 }
 
 /// Configuration for a Crucible native VMM instance.
@@ -87,6 +95,7 @@ pub struct VmSpec {
     pub enable_gpu: bool,
     pub display_size: (u32, u32),
     pub disks: Vec<DiskSpec>,
+    pub cdrom_iso: Option<PathBuf>,
 }
 
 /// Stop condition for deterministic runs and automated tests.
@@ -128,6 +137,7 @@ pub struct VmRunSummary {
 pub enum StopReason {
     Halted,
     Shutdown,
+    Reset,
     SerialMatched,
     FirmwareLogMatched,
     FirstFrameRendered,
@@ -142,6 +152,7 @@ struct SharedPlatform {
     irqs: Arc<IrqRouter>,
     serial: Mutex<Serial16550>,
     pci_bus: Mutex<PciBus>,
+    pflash: Mutex<Option<CfiPflash01>>,
     cmos: Mutex<CmosRtc>,
     acpi_pm: Mutex<AcpiPm>,
     fw_cfg: Mutex<FwCfg>,
@@ -181,7 +192,6 @@ pub struct VmmMachine {
     _kvm: Kvm,
     _vm: Arc<VmFd>,
     _pflash_code: Option<GuestMemory>,
-    _pflash_vars: Option<GuestMemory>,
     vcpus: Vec<VcpuFd>,
     platform: Arc<SharedPlatform>,
 }
@@ -245,10 +255,17 @@ impl VmmMachine {
 
         let mut virtio_bus = VirtioMmioBus::new();
         let mut pci_bus = PciBus::new_q35_modern();
+        let mut boot_paths = Vec::new();
 
         for disk in &spec.disks {
             let blk = VirtioBlk::open(&disk.path, disk.read_only, &disk.serial)?;
-            pci_bus.add_virtio_device(0x01, 0x00, Box::new(blk));
+            let (slot, _) = pci_bus.add_virtio_device(0x01, 0x00, Box::new(blk));
+            boot_paths.push(format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0"));
+        }
+        if let Some(iso_path) = &spec.cdrom_iso {
+            let cdrom = VirtioScsiCdrom::open(iso_path, "crucible-cdrom")?;
+            let (slot, _) = pci_bus.add_virtio_device(0x01, 0x00, Box::new(cdrom));
+            boot_paths.push(format!("/pci@i0cf8/scsi@{slot:x}/channel@0/disk@0,0"));
         }
         if spec.enable_gpu {
             let gpu = VirtioGpu::new(disp_w.max(64), disp_h.max(64), Arc::clone(&surface));
@@ -266,9 +283,10 @@ impl VmmMachine {
 
         let cmos = CmosRtc::new(num_vcpus as u16, mem_size as u64);
         let acpi_pm = AcpiPm::new();
-        let fw_cfg = FwCfg::new(num_vcpus as u16, mem_size as u64);
+        let mut fw_cfg = FwCfg::new(num_vcpus as u16, mem_size as u64);
+        fw_cfg.set_bootorder(&boot_paths);
         let mut pflash_code = None;
-        let mut pflash_vars = None;
+        let mut pflash_vars: Option<CfiPflash01> = None;
 
         let mut vcpus = Vec::with_capacity(num_vcpus as usize);
         for id in 0..num_vcpus {
@@ -329,7 +347,11 @@ impl VmmMachine {
                     .set_regs(&regs)
                     .map_err(|e| map_kvm_err("KVM_SET_REGS", e))?;
             }
-            BootSource::UefiFirmware { code, vars } => {
+            BootSource::UefiFirmware {
+                code,
+                vars,
+                vars_writable,
+            } => {
                 let code_bytes = fs::read(code)?;
                 let vars_bytes = fs::read(vars)?;
                 if code_bytes.is_empty() || !code_bytes.len().is_multiple_of(4096) {
@@ -361,23 +383,11 @@ impl VmmMachine {
                         .map_err(|e| map_kvm_err("KVM_SET_USER_MEMORY_REGION(code)", e))?;
                 }
 
-                let vars_mem = GuestMemory::new(vars_bytes.len())?;
-                vars_mem.write_slice(0, &vars_bytes)?;
-                let vars_region = kvm_userspace_memory_region {
-                    slot: 2,
-                    flags: 0,
-                    guest_phys_addr: vars_gpa,
-                    memory_size: vars_bytes.len() as u64,
-                    userspace_addr: vars_mem.host_addr(),
-                };
-                // SAFETY: `vars_mem` is stored in `VmmMachine` for the lifetime of `vm`.
-                unsafe {
-                    vm.set_user_memory_region(vars_region)
-                        .map_err(|e| map_kvm_err("KVM_SET_USER_MEMORY_REGION(vars)", e))?;
-                }
-
+                // Expose `OVMF_VARS.fd` via CFI `pflash01` MMIO so OVMF detects real flash
+                // (`FD behaves as FLASH`) and persists UEFI NVRAM (`BootOrder`, Secure Boot).
+                let backing = vars_writable.then_some(vars.as_path());
                 pflash_code = Some(code_mem);
-                pflash_vars = Some(vars_mem);
+                pflash_vars = Some(CfiPflash01::new(vars_gpa, vars_bytes, backing)?);
 
                 for (idx, vcpu) in vcpus.iter().enumerate() {
                     let cpuid = build_vcpu_cpuid(&kvm, idx as u32, num_vcpus, spec.os_family)?;
@@ -417,6 +427,7 @@ impl VmmMachine {
             irqs,
             serial: Mutex::new(Serial16550::new()),
             pci_bus: Mutex::new(pci_bus),
+            pflash: Mutex::new(pflash_vars),
             cmos: Mutex::new(cmos),
             acpi_pm: Mutex::new(acpi_pm),
             fw_cfg: Mutex::new(fw_cfg),
@@ -434,7 +445,6 @@ impl VmmMachine {
             _kvm: kvm,
             _vm: vm,
             _pflash_code: pflash_code,
-            _pflash_vars: pflash_vars,
             vcpus,
             platform,
         })
@@ -640,6 +650,10 @@ fn run_vcpu_loop(
                     for &byte in data {
                         cmos.write(port, byte);
                     }
+                } else if port == PCI_RESET_PORT && (data.first().copied().unwrap_or(0) & 0x06) != 0
+                {
+                    platform.request_stop(StopReason::Reset);
+                    break;
                 } else {
                     let pci_handled = platform
                         .pci_bus
@@ -703,38 +717,54 @@ fn run_vcpu_loop(
                 }
             }
             VcpuExit::MmioRead(addr, data) => {
-                let handled = {
-                    let mut pci = platform.pci_bus.lock().unwrap_or_else(|e| e.into_inner());
-                    pci.ecam_read(addr, data) || pci.mmio_read(addr, data)
-                };
-                if !handled {
-                    let mmio_handled = platform
-                        .virtio_bus
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .read(addr, data);
-                    if !mmio_handled {
-                        data.fill(0xff);
+                let pflash_handled = platform
+                    .pflash
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|pf| pf.mmio_read(addr, data));
+                if !pflash_handled {
+                    let handled = {
+                        let mut pci = platform.pci_bus.lock().unwrap_or_else(|e| e.into_inner());
+                        pci.ecam_read(addr, data) || pci.mmio_read(addr, data)
+                    };
+                    if !handled {
+                        let mmio_handled = platform
+                            .virtio_bus
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .read(addr, data);
+                        if !mmio_handled {
+                            data.fill(0xff);
+                        }
                     }
                 }
             }
             VcpuExit::MmioWrite(addr, data) => {
-                let pci_handled = {
-                    let mut pci = platform.pci_bus.lock().unwrap_or_else(|e| e.into_inner());
-                    if pci.ecam_write(addr, data) {
-                        true
-                    } else {
-                        pci.mmio_write(addr, data, &platform.memory, Some(&platform.irqs))?
-                    }
-                };
-                if !pci_handled {
-                    let irq = platform
-                        .virtio_bus
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .write(addr, data, &platform.memory)?;
-                    if let Some(irq) = irq {
-                        let _ = platform.irqs.pulse_irq(irq);
+                let pflash_handled = platform
+                    .pflash
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                    .is_some_and(|pf| pf.mmio_write(addr, data));
+                if !pflash_handled {
+                    let pci_handled = {
+                        let mut pci = platform.pci_bus.lock().unwrap_or_else(|e| e.into_inner());
+                        if pci.ecam_write(addr, data) {
+                            true
+                        } else {
+                            pci.mmio_write(addr, data, &platform.memory, Some(&platform.irqs))?
+                        }
+                    };
+                    if !pci_handled {
+                        let irq = platform
+                            .virtio_bus
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .write(addr, data, &platform.memory)?;
+                        if let Some(irq) = irq {
+                            let _ = platform.irqs.pulse_irq(irq);
+                        }
                     }
                 }
             }
@@ -799,6 +829,7 @@ mod tests {
             enable_gpu: false,
             display_size: (1280, 720),
             disks: Vec::new(),
+            cdrom_iso: None,
         })
         .expect("create KVM VM");
 
@@ -830,6 +861,7 @@ mod tests {
             enable_gpu: false,
             display_size: (1280, 720),
             disks: Vec::new(),
+            cdrom_iso: None,
         })
         .expect("create Linux KVM VM");
 
@@ -854,21 +886,22 @@ mod tests {
     }
 
     #[test]
-    fn kvm_boots_real_ovmf_uefi_smp_with_virtio_gpu_and_iso_disk() {
+    fn kvm_boots_real_ovmf_uefi_smp_with_pflash_virtio_scsi_cdrom_and_gpu() {
         if !Path::new("/dev/kvm").exists() {
             return;
         }
-        let Some((code_path, vars_path)) = find_host_ovmf() else {
+        let Some((code_path, vars_template)) = find_host_ovmf() else {
             return;
         };
 
-        let mut disks = Vec::new();
-        if let Some(iso) = find_host_iso() {
-            disks.push(DiskSpec {
-                path: iso,
-                read_only: true,
-                serial: "crucible-iso".into(),
-            });
+        // Copy OVMF_VARS.fd to a writable temp file so CFI pflash01 persists real UEFI NVRAM.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vars_path = dir.path().join("OVMF_VARS.fd");
+        fs::copy(&vars_template, &vars_path).expect("copy OVMF_VARS.fd");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&vars_path, fs::Permissions::from_mode(0o644))
+                .expect("make OVMF_VARS.fd writable");
         }
 
         let mut vm = VmmMachine::create(&VmSpec {
@@ -878,18 +911,20 @@ mod tests {
             boot: BootSource::UefiFirmware {
                 code: code_path,
                 vars: vars_path,
+                vars_writable: true,
             },
             enable_rng: true,
             enable_gpu: true,
             display_size: (1280, 720),
-            disks,
+            disks: Vec::new(),
+            cdrom_iso: find_host_iso(),
         })
-        .expect("create 4-vCPU UEFI KVM VM with VirtIO-GPU & VirtIO-BLK");
+        .expect("create 4-vCPU UEFI KVM VM with pflash, VirtIO-SCSI CD-ROM & VirtIO-GPU");
 
         let summary = vm
             .run(&RunBudget {
                 max_exits: 5_000_000,
-                timeout: Duration::from_secs(10),
+                timeout: Duration::from_secs(15),
                 stop_on_serial_contains: None,
                 stop_on_firmware_log_contains: None,
                 stop_on_first_frame: true,
@@ -903,9 +938,31 @@ mod tests {
             "expected OVMF VirtIO-GPU GOP to flush a live frame, got {:?}\nframe_gen={}\nfirmware_log (tail):\n{}",
             summary.stop_reason,
             summary.frame_generation,
-            &summary.firmware_log[summary.firmware_log.len().saturating_sub(2000)..]
+            &summary.firmware_log[summary.firmware_log.len().saturating_sub(2500)..]
         );
         assert!(summary.frame_generation >= 1);
+        let flash_lines: Vec<&str> = summary
+            .firmware_log
+            .lines()
+            .filter(|l| {
+                l.contains("Flash")
+                    || l.contains("Scsi")
+                    || l.contains("Smbios")
+                    || l.contains("SMBIOS")
+            })
+            .collect();
+        assert!(
+            summary
+                .firmware_log
+                .contains("QemuFlashDetected => FD behaves as FLASH, writable"),
+            "expected OVMF to detect real CFI pflash01 NVRAM; relevant lines:\n{}",
+            flash_lines.join("\n")
+        );
+        assert!(
+            summary
+                .firmware_log
+                .contains("DetectSmbiosVersion: SMBIOS version from QEMU: 0x0300")
+        );
         assert!(
             summary
                 .firmware_log

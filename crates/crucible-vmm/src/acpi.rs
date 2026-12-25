@@ -1,4 +1,20 @@
+use crate::memory::{HIGH_RAM_START, PCI_MMIO_HOLE_START};
 use crate::pci::{ACPI_PM_TIMER_PORT, ACPI_PM1A_CNT_PORT, PCIE_ECAM_BASE};
+
+/// Standard x86 PCI Reset Control Register (`0xCF9`).
+pub const PCI_RESET_PORT: u16 = 0x0cf9;
+pub const PCI_RESET_VALUE: u8 = 0x06;
+
+/// Size of the 64-bit prefetchable PCIe MMIO window advertised in ACPI `DSDT` `_CRS` (16 GiB).
+pub const HIGH_PCI_MMIO_SIZE: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Computes the 4 GiB-aligned base address of the 64-bit PCIe MMIO aperture above high RAM.
+pub fn high_pci_mmio_base(ram_bytes: u64) -> u64 {
+    let high_ram = ram_bytes.saturating_sub(PCI_MMIO_HOLE_START);
+    let ram_top = HIGH_RAM_START.saturating_add(high_ram);
+    let align = 4 * 1024 * 1024 * 1024u64;
+    (ram_top + align - 1) & !(align - 1)
+}
 
 /// Computes the standard ACPI 8-bit wrapping checksum (sum of all bytes == 0 mod 256).
 pub fn acpi_checksum(table: &[u8]) -> u8 {
@@ -26,23 +42,191 @@ fn finalize_sdt(mut table: Vec<u8>) -> Vec<u8> {
     table
 }
 
-/// Builds a minimal ACPI DSDT with an `_S5_` sleep package so Linux `poweroff` works cleanly.
-pub fn build_dsdt() -> Vec<u8> {
-    // Minimal AML: Name(_S5_, Package(4) { 0x05, 0x00, 0x00, 0x00 })
-    let aml: &[u8] = &[
+/// Encodes an ACPI AML PkgLength prefix for `body_len` bytes (including the PkgLength field itself).
+fn aml_pkg(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 4);
+    let len1 = body.len() + 1;
+    if len1 < 0x40 {
+        out.push(len1 as u8);
+    } else {
+        let len2 = body.len() + 2;
+        if len2 < 0x1000 {
+            out.push(0x40 | ((len2 & 0x0f) as u8));
+            out.push((len2 >> 4) as u8);
+        } else {
+            let len3 = body.len() + 3;
+            out.push(0x80 | ((len3 & 0x0f) as u8));
+            out.push(((len3 >> 4) & 0xff) as u8);
+            out.push(((len3 >> 12) & 0xff) as u8);
+        }
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+/// Encodes an EISA ID (e.g. `"PNP0A08"`, `"PNP0A03"`, `"PNP0C0C"`) as an AML DWordPrefix.
+fn aml_eisaid(id: &str) -> [u8; 5] {
+    let b = id.as_bytes();
+    let c0 = u32::from(b[0].saturating_sub(0x40)) & 0x1f;
+    let c1 = u32::from(b[1].saturating_sub(0x40)) & 0x1f;
+    let c2 = u32::from(b[2].saturating_sub(0x40)) & 0x1f;
+    let hex = |c: u8| -> u32 {
+        match c {
+            b'0'..=b'9' => u32::from(c - b'0'),
+            b'A'..=b'F' => u32::from(c - b'A' + 10),
+            b'a'..=b'f' => u32::from(c - b'a' + 10),
+            _ => 0,
+        }
+    };
+    let d0 = hex(b[3]);
+    let d1 = hex(b[4]);
+    let d2 = hex(b[5]);
+    let d3 = hex(b[6]);
+    let encoded: u32 = ((c0 << 2) | (c1 >> 3))
+        | ((((c1 & 0x07) << 5) | c2) << 8)
+        | (((d0 << 4) | d1) << 16)
+        | (((d2 << 4) | d3) << 24);
+    let bytes = encoded.to_le_bytes();
+    [0x0c, bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+fn aml_name_obj(name: &[u8; 4], value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + value.len());
+    out.push(0x08); // NameOp
+    out.extend_from_slice(name);
+    out.extend_from_slice(value);
+    out
+}
+
+fn aml_device(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut inner = Vec::with_capacity(4 + body.len());
+    inner.extend_from_slice(name);
+    inner.extend_from_slice(body);
+    let mut out = vec![0x5b, 0x82]; // ExtOpPrefix + DeviceOp
+    out.extend_from_slice(&aml_pkg(&inner));
+    out
+}
+
+fn aml_scope(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut inner = Vec::with_capacity(4 + body.len());
+    inner.extend_from_slice(name);
+    inner.extend_from_slice(body);
+    let mut out = vec![0x10]; // ScopeOp
+    out.extend_from_slice(&aml_pkg(&inner));
+    out
+}
+
+fn aml_buffer(data: &[u8]) -> Vec<u8> {
+    let mut inner = Vec::with_capacity(data.len() + 3);
+    if data.len() <= 0xff {
+        inner.push(0x0a); // BytePrefix
+        inner.push(data.len() as u8);
+    } else {
+        inner.push(0x0b); // WordPrefix
+        inner.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    }
+    inner.extend_from_slice(data);
+    let mut out = vec![0x11]; // BufferOp
+    out.extend_from_slice(&aml_pkg(&inner));
+    out
+}
+
+fn res_word_address_space(res_type: u8, type_flags: u8, min: u16, max: u16) -> Vec<u8> {
+    let len = max.wrapping_sub(min).wrapping_add(1);
+    let mut out = vec![0x88, 13, 0, res_type, 0x0c, type_flags];
+    out.extend_from_slice(&0u16.to_le_bytes()); // granularity
+    out.extend_from_slice(&min.to_le_bytes());
+    out.extend_from_slice(&max.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // translation
+    out.extend_from_slice(&len.to_le_bytes());
+    out
+}
+
+fn res_dword_memory(cacheable: bool, min: u32, max: u32) -> Vec<u8> {
+    let len = max.wrapping_sub(min).wrapping_add(1);
+    let type_flags = if cacheable { 0x03 } else { 0x01 }; // RW + optional prefetch/cache
+    let mut out = vec![0x87, 23, 0, 0x00, 0x0c, type_flags];
+    out.extend_from_slice(&0u32.to_le_bytes()); // granularity
+    out.extend_from_slice(&min.to_le_bytes());
+    out.extend_from_slice(&max.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // translation
+    out.extend_from_slice(&len.to_le_bytes());
+    out
+}
+
+fn res_qword_memory(cacheable: bool, min: u64, max: u64) -> Vec<u8> {
+    let len = max.wrapping_sub(min).wrapping_add(1);
+    let type_flags = if cacheable { 0x07 } else { 0x01 }; // RW + prefetchable
+    let mut out = vec![0x8a, 43, 0, 0x00, 0x0c, type_flags];
+    out.extend_from_slice(&0u64.to_le_bytes()); // granularity
+    out.extend_from_slice(&min.to_le_bytes());
+    out.extend_from_slice(&max.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes()); // translation
+    out.extend_from_slice(&len.to_le_bytes());
+    out
+}
+
+/// Builds an ACPI DSDT containing:
+/// - `\_S5_` sleep package (clean Linux/Windows `poweroff`)
+/// - `\_SB_.PWRB` (`PNP0C0C` ACPI Power Button)
+/// - `\_SB_.PCI0` (`PNP0A08` PCIe Root Bridge with 32-bit and 64-bit `_CRS` windows)
+pub fn build_dsdt(ram_bytes: u64) -> Vec<u8> {
+    let mut aml = Vec::new();
+
+    // 1. Name(_S5_, Package(4) { 0x05, 0x00, 0x00, 0x00 })
+    aml.extend_from_slice(&[
         0x08, b'_', b'S', b'5', b'_', // NameOp "_S5_"
         0x12, 0x08, 0x04, // PackageOp, PkgLength=8, NumElements=4
         0x0a, 0x05, // BytePrefix 0x05 (SLP_TYP_A)
         0x00, // ZeroOp (SLP_TYP_B)
-        0x00, // ZeroOp (reserved)
-        0x00, // ZeroOp (reserved)
-    ];
+        0x00, // ZeroOp
+        0x00, // ZeroOp
+    ]);
+
+    // 2. Scope(\_SB_) { Device(PWRB) { ... } Device(PCI0) { ... } }
+    let mut sb_body = Vec::new();
+
+    // Device(PWRB) { Name(_HID, EisaId("PNP0C0C")) }
+    let pwrb_body = aml_name_obj(b"_HID", &aml_eisaid("PNP0C0C"));
+    sb_body.extend_from_slice(&aml_device(b"PWRB", &pwrb_body));
+
+    // Device(PCI0)
+    let mut pci0_body = Vec::new();
+    pci0_body.extend_from_slice(&aml_name_obj(b"_HID", &aml_eisaid("PNP0A08")));
+    pci0_body.extend_from_slice(&aml_name_obj(b"_CID", &aml_eisaid("PNP0A03")));
+    pci0_body.extend_from_slice(&aml_name_obj(b"_ADR", &[0x00])); // ZeroOp
+    pci0_body.extend_from_slice(&aml_name_obj(b"_UID", &[0x00])); // ZeroOp
+    pci0_body.extend_from_slice(&aml_name_obj(b"_BBN", &[0x00])); // ZeroOp
+
+    // _CRS ResourceTemplate: Bus 0..255, I/O ports, 32-bit MMIO, 64-bit prefetchable MMIO
+    let mut crs = Vec::new();
+    crs.extend_from_slice(&res_word_address_space(0x02, 0x00, 0x0000, 0x00ff)); // Bus 0..255
+    crs.extend_from_slice(&res_word_address_space(0x01, 0x03, 0x0000, 0x0cf7)); // I/O low
+    crs.extend_from_slice(&res_word_address_space(0x01, 0x03, 0x0d00, 0xffff)); // I/O high
+    crs.extend_from_slice(&res_dword_memory(
+        false,
+        PCI_MMIO_HOLE_START as u32,
+        (PCIE_ECAM_BASE - 1) as u32,
+    ));
+    let high_base = high_pci_mmio_base(ram_bytes);
+    crs.extend_from_slice(&res_qword_memory(
+        true,
+        high_base,
+        high_base + HIGH_PCI_MMIO_SIZE - 1,
+    ));
+    crs.extend_from_slice(&[0x79, 0x00]); // EndTag (checksum 0)
+    pci0_body.extend_from_slice(&aml_name_obj(b"_CRS", &aml_buffer(&crs)));
+
+    sb_body.extend_from_slice(&aml_device(b"PCI0", &pci0_body));
+    aml.extend_from_slice(&aml_scope(b"_SB_", &sb_body));
+
     let mut table = build_sdt_header(b"DSDT", (36 + aml.len()) as u32, 2);
-    table[36..].copy_from_slice(aml);
+    table[36..].copy_from_slice(&aml);
     finalize_sdt(table)
 }
 
-/// Builds an ACPI 2.0+ FADT (`FACP`) with PM Timer (`0x608`) and PM1a_CNT (`0x604`).
+/// Builds an ACPI 2.0+ FADT (`FACP`) with PM Timer (`0x608`), PM1a_CNT (`0x604`),
+/// and `RESET_REG` (`0xCF9` = `0x06`).
 /// `dsdt_offset` is filled as a relative offset inside `etc/acpi/tables` and patched by OVMF.
 pub fn build_fadt(dsdt_offset: u32) -> Vec<u8> {
     let mut table = build_sdt_header(b"FACP", 244, 4);
@@ -58,9 +242,13 @@ pub fn build_fadt(dsdt_offset: u32) -> Vec<u8> {
     table[88] = 4;
     table[89] = 2;
     table[91] = 4;
-    // Flags (offset 112): WBINVD (0) | PROC_C1 (2) | PWR_BUTTON (4) | SLP_BUTTON (5) | TMR_VAL_EXT (8)
-    let flags: u32 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 8);
+    // Flags (offset 112): WBINVD (0) | PROC_C1 (2) | PWR_BUTTON (4) | SLP_BUTTON (5) | TMR_VAL_EXT (8) | RESET_REG_SUP (10)
+    let flags: u32 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 10);
     table[112..116].copy_from_slice(&flags.to_le_bytes());
+    // RESET_REG GAS (offset 116..128): SystemIO (1), 8-bit, byte access (1), port 0xCF9
+    write_io_gas(&mut table[116..128], 8, 1, u64::from(PCI_RESET_PORT));
+    // RESET_VALUE (offset 128)
+    table[128] = PCI_RESET_VALUE;
     // X_DSDT (offset 140)
     table[140..148].copy_from_slice(&u64::from(dsdt_offset).to_le_bytes());
     // X_PM1a_CNT_BLK GAS (offset 172, 12 bytes): SystemIO (1), 16-bit, offset 0, word access (2)
@@ -152,7 +340,7 @@ const TABLES_FILE: &str = "etc/acpi/tables";
 const RSDP_FILE: &str = "etc/acpi/rsdp";
 
 /// Builds the full ACPI table set and QEMU/OVMF `etc/table-loader` linker script.
-pub fn build_fw_cfg_bundle(num_vcpus: u8) -> AcpiFwCfgBundle {
+pub fn build_fw_cfg_bundle(num_vcpus: u8, ram_bytes: u64) -> AcpiFwCfgBundle {
     let mut tables = Vec::new();
     let mut loader = Vec::new();
 
@@ -161,7 +349,7 @@ pub fn build_fw_cfg_bundle(num_vcpus: u8) -> AcpiFwCfgBundle {
     push_loader_allocate(&mut loader, RSDP_FILE, 16, 2);
 
     // 2. Pack DSDT, FADT, MADT, MCFG, XSDT into `etc/acpi/tables` (16-byte aligned)
-    let dsdt_off = append_aligned(&mut tables, &build_dsdt());
+    let dsdt_off = append_aligned(&mut tables, &build_dsdt(ram_bytes));
     let fadt = build_fadt(dsdt_off as u32);
     let fadt_len = fadt.len() as u32;
     let fadt_off = append_aligned(&mut tables, &fadt);
@@ -305,19 +493,22 @@ mod tests {
         assert_eq!(acpi_checksum(&madt), 0);
         assert_eq!(&madt[0..4], b"APIC");
 
-        let dsdt = build_dsdt();
+        let dsdt = build_dsdt(4 * 1024 * 1024 * 1024);
         assert_eq!(acpi_checksum(&dsdt), 0);
         assert_eq!(&dsdt[0..4], b"DSDT");
+        assert!(dsdt.windows(4).any(|w| w == b"PCI0"));
+        assert!(dsdt.windows(4).any(|w| w == b"PWRB"));
 
         let fadt = build_fadt(0);
         assert_eq!(acpi_checksum(&fadt), 0);
         assert_eq!(&fadt[0..4], b"FACP");
+        assert_eq!(fadt[128], PCI_RESET_VALUE);
 
         let rsdp = build_rsdp(0x000e_0100);
         assert_eq!(acpi_checksum(&rsdp[..20]), 0);
         assert_eq!(acpi_checksum(&rsdp), 0);
 
-        let bundle = build_fw_cfg_bundle(2);
+        let bundle = build_fw_cfg_bundle(4, 4 * 1024 * 1024 * 1024);
         assert!(bundle.table_loader.len().is_multiple_of(128));
         assert!(!bundle.tables.is_empty());
         assert_eq!(bundle.rsdp.len(), 36);

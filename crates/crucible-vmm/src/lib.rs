@@ -13,7 +13,9 @@ pub mod kvm;
 pub mod machine;
 pub mod memory;
 pub mod pci;
+pub mod pflash;
 pub mod serial;
+pub mod smbios;
 pub mod virtio;
 
 pub use cua::{

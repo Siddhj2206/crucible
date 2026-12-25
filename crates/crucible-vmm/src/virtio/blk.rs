@@ -1,9 +1,18 @@
 //! Modern VirtIO 1.1+ Block device (`virtio-blk`, device ID 2).
 //!
-//! Supports both read-only bootable ISOs (`VIRTIO_BLK_F_RO`) and read-write raw disks
-//! using stateless positional I/O (`pread`/`pwrite` via `FileExt`).
+//! Supports sparse raw disks and read-only images using stateless positional I/O
+//! (`pread`/`pwrite` via `FileExt`), `VIRTIO_BLK_F_DISCARD` / `VIRTIO_BLK_F_WRITE_ZEROES`
+//! (`fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` so guest `fstrim` frees host
+//! disk space live), and zero-copy Btrfs/XFS `FICLONE` reflink snapshots.
+
+#![allow(
+    unsafe_code,
+    reason = "Audited Linux fallocate(FALLOC_FL_PUNCH_HOLE) and FICLONE reflink ioctl"
+)]
 
 use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -18,11 +27,15 @@ const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
 const VIRTIO_BLK_F_RO: u64 = 1 << 5;
 const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
+const VIRTIO_BLK_F_DISCARD: u64 = 1 << 13;
+const VIRTIO_BLK_F_WRITE_ZEROES: u64 = 1 << 14;
 
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
 const VIRTIO_BLK_T_GET_ID: u32 = 8;
+const VIRTIO_BLK_T_DISCARD: u32 = 11;
+const VIRTIO_BLK_T_WRITE_ZEROES: u32 = 13;
 
 const VIRTIO_BLK_S_OK: u8 = 0;
 const VIRTIO_BLK_S_IOERR: u8 = 1;
@@ -30,7 +43,26 @@ const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 const SECTOR_SIZE: u64 = 512;
 
-/// VirtIO Block device backed by a host file (raw disk image or ISO).
+/// Linux `FICLONE` ioctl number (`_IOW(0x94, 9, int)`).
+const FICLONE: libc::c_ulong = 0x4004_9409;
+
+/// Creates an instant copy-on-write clone of `src` at `dst` using Linux `FICLONE`
+/// (Btrfs/XFS), falling back to a sparse file copy on filesystems without reflink support.
+pub fn clone_disk_reflink(src: &Path, dst: &Path) -> Result<bool> {
+    let src_file = File::open(src)?;
+    let dst_file = OpenOptions::new().write(true).create_new(true).open(dst)?;
+
+    // SAFETY: `dst_file` and `src_file` are valid open file descriptors; `FICLONE` takes `src_fd`.
+    let ret = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+    if ret == 0 {
+        return Ok(true);
+    }
+    drop(dst_file);
+    std::fs::copy(src, dst)?;
+    Ok(false)
+}
+
+/// VirtIO Block device backed by a host file (sparse raw disk image or ISO).
 pub struct VirtioBlk {
     file: File,
     capacity_sectors: u64,
@@ -55,6 +87,28 @@ impl VirtioBlk {
     pub fn capacity_sectors(&self) -> u64 {
         self.capacity_sectors
     }
+
+    fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `self.file` is a valid writable fd; `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`
+        // zeroes the range and releases backing blocks on sparse/CoW filesystems.
+        let ret = unsafe {
+            libc::fallocate(
+                self.file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                offset as libc::off_t,
+                len as libc::off_t,
+            )
+        };
+        if ret < 0 {
+            let err = io::Error::last_os_error();
+            // EOPNOTSUPP is harmless for DISCARD; WRITE_ZEROES falls back to explicit zero write.
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 impl VirtioDevice for VirtioBlk {
@@ -70,6 +124,8 @@ impl VirtioDevice for VirtioBlk {
             | VIRTIO_BLK_F_FLUSH;
         if self.read_only {
             f |= VIRTIO_BLK_F_RO;
+        } else {
+            f |= VIRTIO_BLK_F_DISCARD | VIRTIO_BLK_F_WRITE_ZEROES;
         }
         f
     }
@@ -84,6 +140,13 @@ impl VirtioDevice for VirtioBlk {
         cfg[8..12].copy_from_slice(&(1024u32 * 1024).to_le_bytes()); // size_max = 1 MiB
         cfg[12..16].copy_from_slice(&128u32.to_le_bytes()); // seg_max = 128
         cfg[20..24].copy_from_slice(&(SECTOR_SIZE as u32).to_le_bytes()); // blk_size = 512
+        // Discard & write-zeroes limits (offsets 36..56 per VirtIO 1.2)
+        cfg[36..40].copy_from_slice(&0x10_0000u32.to_le_bytes()); // max_discard_sectors (512 MiB)
+        cfg[40..44].copy_from_slice(&1u32.to_le_bytes()); // max_discard_seg
+        cfg[44..48].copy_from_slice(&8u32.to_le_bytes()); // discard_sector_alignment (4 KiB)
+        cfg[48..52].copy_from_slice(&0x10_0000u32.to_le_bytes()); // max_write_zeroes_sectors
+        cfg[52..56].copy_from_slice(&1u32.to_le_bytes()); // max_write_zeroes_seg
+        cfg[56] = 1; // write_zeroes_may_unmap = true
 
         let off = offset as usize;
         for (i, dst) in data.iter_mut().enumerate() {
@@ -135,7 +198,6 @@ impl VirtioDevice for VirtioBlk {
                         }
                         let mut buf = vec![0u8; desc.len as usize];
                         if self.file.read_exact_at(&mut buf, file_offset).is_err() {
-                            // Partial read at EOF is zero-padded; real I/O error fails.
                             match self.file.read_at(&mut buf, file_offset) {
                                 Ok(n) => buf[n..].fill(0),
                                 Err(_) => {
@@ -188,6 +250,46 @@ impl VirtioDevice for VirtioBlk {
                             total_written = total_written.saturating_add(write_len as u32);
                         } else {
                             status = VIRTIO_BLK_S_IOERR;
+                        }
+                    }
+                }
+                VIRTIO_BLK_T_DISCARD | VIRTIO_BLK_T_WRITE_ZEROES => {
+                    if self.read_only {
+                        status = VIRTIO_BLK_S_IOERR;
+                    } else {
+                        for desc in data_descs {
+                            if desc.len < 16 {
+                                continue;
+                            }
+                            let mut seg = [0u8; 16];
+                            if mem.read_slice(desc.addr, &mut seg).is_err() {
+                                status = VIRTIO_BLK_S_IOERR;
+                                break;
+                            }
+                            let seg_sector = u64::from_le_bytes([
+                                seg[0], seg[1], seg[2], seg[3], seg[4], seg[5], seg[6], seg[7],
+                            ]);
+                            let num_sectors =
+                                u64::from(u32::from_le_bytes([seg[8], seg[9], seg[10], seg[11]]));
+                            let off = seg_sector.saturating_mul(SECTOR_SIZE);
+                            let len = num_sectors.saturating_mul(SECTOR_SIZE);
+                            if self.punch_hole(off, len).is_err()
+                                && req_type == VIRTIO_BLK_T_WRITE_ZEROES
+                            {
+                                // Fallback: explicitly zero-fill if FS doesn't support hole punch.
+                                let chunk = vec![0u8; (len as usize).min(65536)];
+                                let mut rem = len;
+                                let mut cur = off;
+                                while rem > 0 {
+                                    let n = (rem as usize).min(chunk.len());
+                                    if self.file.write_all_at(&chunk[..n], cur).is_err() {
+                                        status = VIRTIO_BLK_S_IOERR;
+                                        break;
+                                    }
+                                    cur += n as u64;
+                                    rem -= n as u64;
+                                }
+                            }
                         }
                     }
                 }

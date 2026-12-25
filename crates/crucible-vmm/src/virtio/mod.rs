@@ -1,6 +1,7 @@
 pub mod blk;
 pub mod gpu;
 pub mod pci;
+pub mod scsi;
 
 use std::fs::File;
 use std::io::Read;
@@ -21,12 +22,14 @@ pub const VIRTIO_DEVICE_NET: u32 = 1;
 pub const VIRTIO_DEVICE_BLK: u32 = 2;
 pub const VIRTIO_DEVICE_CONSOLE: u32 = 3;
 pub const VIRTIO_DEVICE_RNG: u32 = 4;
+pub const VIRTIO_DEVICE_SCSI: u32 = 8;
 pub const VIRTIO_DEVICE_GPU: u32 = 16;
 pub const VIRTIO_DEVICE_INPUT: u32 = 18;
 
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 pub const VIRTQ_DESC_F_NEXT: u16 = 1;
 pub const VIRTQ_DESC_F_WRITE: u16 = 2;
+pub const VIRTQ_DESC_F_INDIRECT: u16 = 4;
 
 /// A single split-virtqueue descriptor chain entry.
 #[derive(Debug, Clone, Copy)]
@@ -74,15 +77,27 @@ impl VirtQueue {
         self.next_avail = self.next_avail.wrapping_add(1);
 
         let mut chain = Vec::new();
+        let mut table_addr = self.desc_addr;
+        let mut max_steps = self.size;
+        let mut steps = 0u16;
         let mut idx = head;
-        for _ in 0..self.size {
-            let base = self.desc_addr + u64::from(idx) * 16;
+        while steps < max_steps {
+            steps += 1;
+            let base = table_addr + u64::from(idx) * 16;
             let desc = VirtqDesc {
                 addr: mem.read_u64(base)?,
                 len: mem.read_u32(base + 8)?,
                 flags: mem.read_u16(base + 12)?,
                 next: mem.read_u16(base + 14)?,
             };
+            if (desc.flags & VIRTQ_DESC_F_INDIRECT) != 0 && table_addr == self.desc_addr {
+                // Follow indirect descriptor table once.
+                table_addr = desc.addr;
+                max_steps = (desc.len / 16).min(1024) as u16;
+                steps = 0;
+                idx = 0;
+                continue;
+            }
             let has_next = (desc.flags & VIRTQ_DESC_F_NEXT) != 0;
             let next_idx = desc.next;
             chain.push(desc);

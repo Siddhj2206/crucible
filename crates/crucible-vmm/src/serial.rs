@@ -27,6 +27,18 @@ const IIR_THR_EMPTY: u8 = 0x02;
 const IIR_RX_DATA: u8 = 0x04;
 const IIR_FIFO_ENABLED: u8 = 0xc0;
 
+#[derive(Debug, Clone)]
+pub struct SerialSnapshot {
+    ier: u8,
+    lcr: u8,
+    mcr: u8,
+    scr: u8,
+    dll: u8,
+    dlm: u8,
+    thr_empty_irq_pending: bool,
+    rx_fifo: VecDeque<u8>,
+}
+
 /// Minimal, spec-compliant 16550A UART emulation for `COM1`.
 ///
 /// Captures guest TX bytes into an internal buffer (and optional streaming callback)
@@ -69,6 +81,30 @@ impl Serial16550 {
     pub fn with_tx_callback(mut self, cb: impl FnMut(u8) + Send + 'static) -> Self {
         self.on_tx = Some(Box::new(cb));
         self
+    }
+
+    pub fn snapshot(&self) -> SerialSnapshot {
+        SerialSnapshot {
+            ier: self.ier,
+            lcr: self.lcr,
+            mcr: self.mcr,
+            scr: self.scr,
+            dll: self.dll,
+            dlm: self.dlm,
+            thr_empty_irq_pending: self.thr_empty_irq_pending,
+            rx_fifo: self.rx_fifo.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, snap: &SerialSnapshot) {
+        self.ier = snap.ier;
+        self.lcr = snap.lcr;
+        self.mcr = snap.mcr;
+        self.scr = snap.scr;
+        self.dll = snap.dll;
+        self.dlm = snap.dlm;
+        self.thr_empty_irq_pending = snap.thr_empty_irq_pending;
+        self.rx_fifo = snap.rx_fifo.clone();
     }
 
     /// Queues host-to-guest input bytes. Returns `true` if COM1 should assert its IRQ.

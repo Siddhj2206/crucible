@@ -1,11 +1,12 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::checkpoint::SnapshotSupport;
 use crate::error::Result;
 use crate::kvm::{IrqRouter, SmmController};
 use crate::memory::GuestMemory;
 use crate::virtio::VirtioDevice;
-use crate::virtio::pci::{VIRTIO_PCI_BAR_SIZE, VirtioPciDevice};
+use crate::virtio::pci::{VIRTIO_PCI_BAR_SIZE, VirtioPciDevice, VirtioTransportSnapshot};
 use crate::virtio::vhost::VhostBackend;
 
 /// PCIe ECAM base address (256 MiB window: `0xE000_0000..0xF000_0000`, matching Q35 / OVMF).
@@ -187,6 +188,14 @@ struct BarInfo {
     is_high_half: bool,
 }
 
+/// Snapshot of a single PCIe endpoint's configuration space and optional VirtIO transport state.
+#[derive(Clone)]
+pub struct PciDeviceSnapshot {
+    pub bdf: (u8, u8, u8),
+    pub config: Box<[u8; 4096]>,
+    pub virtio: Option<VirtioTransportSnapshot>,
+}
+
 /// Generic PCIe endpoint trait implemented by host/LPC bridges and VirtIO 1.2 devices.
 pub trait PciEndpoint: Send {
     fn bdf(&self) -> (u8, u8, u8);
@@ -203,6 +212,17 @@ pub trait PciEndpoint: Send {
         _irqs: Option<&Arc<IrqRouter>>,
     ) -> Result<bool> {
         Ok(false)
+    }
+    fn snapshot_support(&self) -> (String, SnapshotSupport) {
+        (format!("pci-{:?}", self.bdf()), SnapshotSupport::Full)
+    }
+    fn quiesce(&mut self) {}
+    fn resume(&mut self) {}
+    fn capture_state(&self) -> Option<PciDeviceSnapshot> {
+        None
+    }
+    fn restore_state(&mut self, _snap: &PciDeviceSnapshot) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -249,6 +269,14 @@ impl PciFunction {
     pub fn set_interrupt(&mut self, line: u8, pin: u8) {
         self.config[0x3c] = line;
         self.config[0x3d] = pin;
+    }
+
+    pub fn config_snapshot(&self) -> Box<[u8; 4096]> {
+        Box::new(self.config)
+    }
+
+    pub fn restore_config(&mut self, config: &[u8; 4096]) {
+        self.config.copy_from_slice(config);
     }
 
     pub fn add_capability(&mut self, cap: &[u8]) -> u8 {
@@ -642,6 +670,68 @@ impl PciBus {
         ep.lock()
             .unwrap_or_else(|e| e.into_inner())
             .mmio_write(addr, data, mem, irqs)
+    }
+
+    /// Returns `(device_label, SnapshotSupport)` for every PCI endpoint that cannot
+    /// participate in deterministic live rewind.
+    pub fn snapshot_blockers(&self) -> Vec<(String, SnapshotSupport)> {
+        self.endpoints
+            .iter()
+            .filter_map(|slot| {
+                let (name, support) = slot
+                    .endpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot_support();
+                (!support.is_rewindable()).then_some((name, support))
+            })
+            .collect()
+    }
+
+    pub fn quiesce_all(&self) {
+        for slot in &self.endpoints {
+            slot.endpoint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quiesce();
+        }
+    }
+
+    pub fn resume_all(&self) {
+        for slot in &self.endpoints {
+            slot.endpoint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resume();
+        }
+    }
+
+    pub fn capture_state(&self) -> (u32, Vec<PciDeviceSnapshot>) {
+        let cfg_addr = self.config_address.load(Ordering::Acquire);
+        let devices = self
+            .endpoints
+            .iter()
+            .filter_map(|slot| {
+                slot.endpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .capture_state()
+            })
+            .collect();
+        (cfg_addr, devices)
+    }
+
+    pub fn restore_state(&self, cfg_addr: u32, devices: &[PciDeviceSnapshot]) -> Result<()> {
+        self.config_address.store(cfg_addr, Ordering::Release);
+        for snap in devices {
+            if let Some(ep_lock) = self.find(snap.bdf.0, snap.bdf.1, snap.bdf.2) {
+                ep_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .restore_state(snap)?;
+            }
+        }
+        Ok(())
     }
 }
 

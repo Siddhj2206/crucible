@@ -55,6 +55,18 @@ struct MsixBinding {
     irqfd: EventFd,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct InterruptSnapshot {
+    isr_status: u8,
+    intx_asserted: bool,
+    msix_enabled: bool,
+    msix_func_masked: bool,
+    msix_config_vector: u16,
+    queue_msix_vectors: Vec<u16>,
+    msix_table: [MsixEntry; MSIX_MAX_VECTORS],
+    msix_pba: u64,
+}
+
 pub(crate) struct InterruptController {
     irq: u32,
     isr_status: u8,
@@ -110,6 +122,37 @@ impl InterruptController {
         self.msix_config_vector = VIRTIO_MSI_NO_VECTOR;
         self.queue_msix_vectors.fill(VIRTIO_MSI_NO_VECTOR);
         self.release_all_bindings();
+    }
+
+    pub(crate) fn snapshot(&self) -> InterruptSnapshot {
+        InterruptSnapshot {
+            isr_status: self.isr_status,
+            intx_asserted: self.intx_asserted,
+            msix_enabled: self.msix_enabled,
+            msix_func_masked: self.msix_func_masked,
+            msix_config_vector: self.msix_config_vector,
+            queue_msix_vectors: self.queue_msix_vectors.clone(),
+            msix_table: self.msix_table,
+            msix_pba: self.msix_pba,
+        }
+    }
+
+    pub(crate) fn restore(&mut self, snap: &InterruptSnapshot) {
+        self.deassert_intx();
+        self.release_all_bindings();
+        self.isr_status = snap.isr_status;
+        self.msix_enabled = snap.msix_enabled;
+        self.msix_func_masked = snap.msix_func_masked;
+        self.msix_config_vector = snap.msix_config_vector;
+        self.queue_msix_vectors = snap.queue_msix_vectors.clone();
+        self.msix_table = snap.msix_table;
+        self.msix_pba = snap.msix_pba;
+        for idx in 0..MSIX_MAX_VECTORS {
+            self.sync_binding(idx);
+        }
+        if snap.intx_asserted && !self.msix_enabled {
+            self.assert_intx();
+        }
     }
 
     pub(crate) fn set_msix_control(&mut self, enabled: bool, func_masked: bool) {

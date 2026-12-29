@@ -45,6 +45,12 @@ const FW_CFG_DMA_CTL_SKIP: u32 = 0x04;
 const FW_CFG_DMA_CTL_SELECT: u32 = 0x08;
 const FW_CFG_DMA_CTL_WRITE: u32 = 0x10;
 
+#[derive(Debug, Clone)]
+pub struct CmosSnapshot {
+    index: u8,
+    regs: [u8; 128],
+}
+
 /// Minimal CMOS / RTC device reporting guest RAM sizing to OVMF.
 pub struct CmosRtc {
     index: u8,
@@ -112,6 +118,18 @@ impl CmosRtc {
         }
     }
 
+    pub fn snapshot(&self) -> CmosSnapshot {
+        CmosSnapshot {
+            index: self.index,
+            regs: self.regs,
+        }
+    }
+
+    pub fn restore(&mut self, snap: &CmosSnapshot) {
+        self.index = snap.index;
+        self.regs = snap.regs;
+    }
+
     pub fn read(&self, port: u16) -> u8 {
         if port != CMOS_DATA_PORT {
             return 0xff;
@@ -176,6 +194,18 @@ pub struct AcpiPmWriteOutcome {
     pub trigger_smi: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct AcpiPmSnapshot {
+    elapsed_nanos: u128,
+    pm1_sts: u16,
+    pm1_en: u16,
+    pm1a_cnt: u16,
+    smi_en: u32,
+    smi_sts: u32,
+    apm_cnt: u8,
+    apm_sts: u8,
+}
+
 /// ACPI PM Timer (3.579545 MHz), PM1a_EVT/CNT S5 shutdown registers, and ICH9 SMI/APM registers.
 pub struct AcpiPm {
     epoch: Instant,
@@ -208,6 +238,34 @@ impl AcpiPm {
             apm_cnt: 0,
             apm_sts: 0,
         }
+    }
+
+    pub fn snapshot(&self) -> AcpiPmSnapshot {
+        AcpiPmSnapshot {
+            elapsed_nanos: self.epoch.elapsed().as_nanos(),
+            pm1_sts: self.pm1_sts,
+            pm1_en: self.pm1_en,
+            pm1a_cnt: self.pm1a_cnt,
+            smi_en: self.smi_en,
+            smi_sts: self.smi_sts,
+            apm_cnt: self.apm_cnt,
+            apm_sts: self.apm_sts,
+        }
+    }
+
+    pub fn restore(&mut self, snap: &AcpiPmSnapshot) {
+        let elapsed =
+            std::time::Duration::from_nanos(u64::try_from(snap.elapsed_nanos).unwrap_or(u64::MAX));
+        self.epoch = Instant::now()
+            .checked_sub(elapsed)
+            .unwrap_or_else(Instant::now);
+        self.pm1_sts = snap.pm1_sts;
+        self.pm1_en = snap.pm1_en;
+        self.pm1a_cnt = snap.pm1a_cnt;
+        self.smi_en = snap.smi_en;
+        self.smi_sts = snap.smi_sts;
+        self.apm_cnt = snap.apm_cnt;
+        self.apm_sts = snap.apm_sts;
     }
 
     /// Asserts `PM1_STS.PWRBTN_STS` (bit 8) to signal an ACPI power button press.

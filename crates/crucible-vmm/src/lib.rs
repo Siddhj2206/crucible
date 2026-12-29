@@ -22,7 +22,7 @@ pub mod smbios;
 pub mod tpm;
 pub mod virtio;
 
-pub use checkpoint::{CheckpointInfo, RewindReport};
+pub use checkpoint::{CheckpointInfo, RewindReport, SnapshotSupport};
 pub use cua::{
     ActionBatch, BatchReport, CuaAction, DamageRect, FrameMeta, FrameSurface, InputActuator,
     MouseButton, PointerCoord, execute_batch,

@@ -27,6 +27,13 @@ enum FlashMode {
     BufferWriteConfirm,
 }
 
+#[derive(Debug, Clone)]
+pub struct PflashSnapshot {
+    data: Vec<u8>,
+    mode: FlashMode,
+    status: u8,
+}
+
 /// CFI `pflash01` MMIO flash device backing `OVMF_VARS.fd`.
 pub struct CfiPflash01 {
     gpa_base: u64,
@@ -76,6 +83,28 @@ impl CfiPflash01 {
 
     pub fn smm_only_writes(&self) -> bool {
         self.smm_only_writes
+    }
+
+    pub fn snapshot(&self) -> PflashSnapshot {
+        PflashSnapshot {
+            data: self.data.clone(),
+            mode: self.mode,
+            status: self.status,
+        }
+    }
+
+    pub fn restore(&mut self, snap: &PflashSnapshot) -> Result<()> {
+        if snap.data.len() != self.data.len() {
+            return Err(VmmError::Config("pflash snapshot size mismatch".into()));
+        }
+        self.data.copy_from_slice(&snap.data);
+        self.mode = snap.mode;
+        self.status = snap.status;
+        if let Some(file) = &self.backing_file {
+            file.write_all_at(&self.data, 0)?;
+            file.sync_data()?;
+        }
+        Ok(())
     }
 
     /// Handles an MMIO write with SMM privilege enforcement.

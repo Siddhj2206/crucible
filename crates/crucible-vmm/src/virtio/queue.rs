@@ -6,7 +6,7 @@
 //! - Detection of cyclic, truncated, or out-of-bounds descriptor chains.
 //! - Per-request descriptor count, readable byte, and writable byte budgets.
 
-use virtio_queue::{Queue, QueueT};
+use virtio_queue::{Queue, QueueState, QueueT};
 use vm_memory::GuestAddress;
 
 use crate::error::{Result, VmmError};
@@ -118,6 +118,14 @@ pub fn write_to_descs(descs: &[ValidatedDesc], data: &[u8], mem: &DmaMemory) -> 
     Ok(u32::try_from(written).unwrap_or(u32::MAX))
 }
 
+/// Serializable snapshot of a split-virtqueue's configuration and ring indices.
+#[derive(Debug, Clone)]
+pub struct VirtQueueSnapshot {
+    pub state: QueueState,
+    pub allow_indirect: bool,
+    pub event_idx: bool,
+}
+
 /// Split-virtqueue backed by `virtio_queue::Queue` with strict [`DmaMemory`] validation.
 #[derive(Debug)]
 pub struct VirtQueue {
@@ -220,6 +228,29 @@ impl VirtQueue {
         self.used_addr = addr;
         self.inner
             .set_used_ring_address(Some(addr as u32), Some((addr >> 32) as u32));
+    }
+
+    pub fn snapshot(&self) -> VirtQueueSnapshot {
+        VirtQueueSnapshot {
+            state: self.inner.state(),
+            allow_indirect: self.allow_indirect,
+            event_idx: self.event_idx,
+        }
+    }
+
+    pub fn restore(&mut self, snap: &VirtQueueSnapshot) -> Result<()> {
+        let restored = Queue::try_from(snap.state)
+            .map_err(|e| VmmError::Config(format!("invalid virtqueue snapshot state: {e}")))?;
+        self.inner = restored;
+        self.max_size = snap.state.max_size;
+        self.size = snap.state.size;
+        self.ready = snap.state.ready;
+        self.desc_addr = snap.state.desc_table;
+        self.avail_addr = snap.state.avail_ring;
+        self.used_addr = snap.state.used_ring;
+        self.allow_indirect = snap.allow_indirect;
+        self.event_idx = snap.event_idx;
+        Ok(())
     }
 
     /// Validates that the configured descriptor table, avail ring, and used ring

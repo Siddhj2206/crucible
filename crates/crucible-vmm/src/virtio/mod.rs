@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::fd::RawFd;
 
+use crate::checkpoint::SnapshotSupport;
 use crate::error::Result;
 use crate::memory::DmaMemory;
 
@@ -57,6 +58,9 @@ pub trait VirtioDevice: Send {
     }
     fn config_write(&mut self, _offset: u64, _data: &[u8]) {}
     fn reset(&mut self) {}
+    fn snapshot_support(&self) -> SnapshotSupport {
+        SnapshotSupport::Full
+    }
     fn host_wake_fd(&self) -> Option<RawFd> {
         None
     }

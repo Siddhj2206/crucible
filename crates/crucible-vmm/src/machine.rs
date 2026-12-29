@@ -22,7 +22,10 @@ use crate::acpi::{PCI_RESET_PORT, high_pci_mmio_base};
 use crate::boot::{
     KVM_IDENTITY_MAP_ADDR, KVM_TSS_ADDR, configure_vcpu_for_linux_64bit, load_linux_bzimage,
 };
-use crate::checkpoint::{CheckpointEngine, CheckpointInfo, QuiescedVm, RewindReport, VcpuSnapshot};
+use crate::checkpoint::{
+    CheckpointEngine, CheckpointInfo, PlatformStateSnapshot, QuiescedVm, RewindError, RewindReport,
+    SnapshotSupport, VcpuSnapshot,
+};
 use crate::cua::FrameSurface;
 use crate::cua_server::CuaServer;
 use crate::display_proto::DisplayServer;
@@ -369,7 +372,8 @@ impl LifecycleCoordinator {
         require_acks: bool,
     ) -> std::sync::MutexGuard<'a, LifecycleInner> {
         let deadline = Instant::now() + QUIESCE_TIMEOUT;
-        while (st.paused_vcpus < st.active_vcpus
+        while (st.active_vcpus == 0
+            || st.paused_vcpus < st.active_vcpus
             || (require_acks && st.acked_count < st.active_vcpus))
             && !self.is_stop_requested()
         {
@@ -409,7 +413,7 @@ impl LifecycleCoordinator {
         kick();
         let mut st =
             self.wait_until_quiesced(self.inner.lock().unwrap_or_else(|e| e.into_inner()), false);
-        if st.paused_vcpus >= st.active_vcpus && !self.is_stop_requested() {
+        if st.active_vcpus > 0 && st.paused_vcpus >= st.active_vcpus && !self.is_stop_requested() {
             st.lifecycle = VmLifecycleState::Paused;
             Ok(())
         } else {
@@ -542,10 +546,89 @@ impl SharedPlatform {
         self.kick_all_vcpus();
     }
 
+    fn validate_snapshot_profile(&self) -> Result<()> {
+        let mut blockers = self.pci_bus.snapshot_blockers();
+        if self.tpm.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            blockers.push(("swtpm".into(), SnapshotSupport::ExternalState));
+        }
+        if self.smm.is_some() {
+            blockers.push(("smm-tseg".into(), SnapshotSupport::Unsupported));
+        }
+        if !blockers.is_empty() {
+            let desc = blockers
+                .into_iter()
+                .map(|(name, sup)| format!("{name} ({sup:?})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(VmmError::Config(format!(
+                "live checkpoint/rewind unavailable for this VM profile: {desc}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn capture_platform_state(&self) -> PlatformStateSnapshot {
+        let (pci_config_address, pci_devices) = self.pci_bus.capture_state();
+        PlatformStateSnapshot {
+            serial: self
+                .serial
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            cmos: self
+                .cmos
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            acpi_pm: self
+                .acpi_pm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            pflash: self
+                .pflash
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(CfiPflash01::snapshot),
+            pci_config_address,
+            pci_devices,
+        }
+    }
+
+    fn restore_platform_state(&self, snap: &PlatformStateSnapshot) -> Result<()> {
+        self.serial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore(&snap.serial);
+        self.cmos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore(&snap.cmos);
+        self.acpi_pm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore(&snap.acpi_pm);
+        if let Some(pf_snap) = &snap.pflash
+            && let Some(pf) = self
+                .pflash
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+        {
+            pf.restore(pf_snap)?;
+        }
+        self.pci_bus
+            .restore_state(snap.pci_config_address, &snap.pci_devices)?;
+        Ok(())
+    }
+
     fn with_vcpus_paused<R>(
         &self,
         capture_vcpus: bool,
-        f: impl FnOnce(Vec<VcpuSnapshot>) -> Result<(R, Option<Vec<VcpuSnapshot>>)>,
+        f: impl FnOnce(
+            Vec<VcpuSnapshot>,
+        ) -> std::result::Result<(R, Option<Vec<VcpuSnapshot>>), RewindError>,
     ) -> Result<R> {
         let _op = self
             .lifecycle
@@ -591,7 +674,8 @@ impl SharedPlatform {
                     .unwrap_or_else(|e| e.into_inner()),
                 capture_vcpus,
             );
-            let ok = st.paused_vcpus >= st.active_vcpus
+            let ok = st.active_vcpus > 0
+                && st.paused_vcpus >= st.active_vcpus
                 && (!capture_vcpus || st.acked_count >= st.active_vcpus)
                 && !self.lifecycle.is_stop_requested();
             let err = st.op_error.take();
@@ -614,10 +698,22 @@ impl SharedPlatform {
             snaps
         };
 
-        let (ret, restore_vcpus) = match f(captured) {
-            Ok((r, restore)) => (Ok(r), restore),
-            Err(e) => (Err(e), None),
+        // Quiesce all local PCI/VirtIO device workers while vCPUs are parked.
+        self.pci_bus.quiesce_all();
+
+        let (ret, restore_vcpus, fatal) = match f(captured) {
+            Ok((r, restore)) => (Ok(r), restore, false),
+            Err(e) => {
+                let is_fatal = e.is_fatal();
+                (Err(e.into_vmm_error()), None, is_fatal)
+            }
         };
+
+        if fatal {
+            // Never resume a VM after a partial post-mutation restore failure.
+            self.request_stop(StopReason::Failed);
+            return ret;
+        }
 
         if let Some(snaps) = restore_vcpus {
             let mut st = self
@@ -640,13 +736,15 @@ impl SharedPlatform {
             let all_acked = st.acked_count >= st.active_vcpus;
             st.command = PauseCommand::None;
             if !all_acked || err.is_some() {
-                // Never silently resume partially restored state.
-                st.lifecycle = VmLifecycleState::Failed;
+                drop(st);
+                self.request_stop(StopReason::Failed);
                 return Err(VmmError::Config(err.unwrap_or_else(|| {
                     "timed out waiting for vCPUs to restore checkpoint state".into()
                 })));
             }
         }
+
+        self.pci_bus.resume_all();
 
         let mut st = self
             .lifecycle
@@ -761,18 +859,24 @@ impl VmmControlHandle {
     }
 
     pub fn checkpoint(&self, name: &str) -> Result<CheckpointInfo> {
+        self.platform.validate_snapshot_profile()?;
         let ctx = self.quiesced_ctx();
         self.platform.with_vcpus_paused(true, |vcpus| {
+            let platform_snap = self.platform.capture_platform_state();
             let mut engine = self
                 .platform
                 .checkpoints
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            Ok((engine.create_checkpoint(name, vcpus, &ctx)?, None))
+            let info = engine
+                .create_checkpoint(name, vcpus, platform_snap, &ctx)
+                .map_err(RewindError::PreMutation)?;
+            Ok((info, None))
         })
     }
 
     pub fn rewind(&self, name: &str) -> Result<RewindReport> {
+        self.platform.validate_snapshot_profile()?;
         let ctx = self.quiesced_ctx();
         self.platform.with_vcpus_paused(false, |_| {
             let mut engine = self
@@ -780,7 +884,8 @@ impl VmmControlHandle {
                 .checkpoints
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let (report, vcpus) = engine.rewind_to(name, &ctx)?;
+            let (report, vcpus) =
+                engine.rewind_to(name, &ctx, |ps| self.platform.restore_platform_state(ps))?;
             Ok((report, Some(vcpus)))
         })
     }
@@ -1686,9 +1791,19 @@ fn run_vcpu_loop(
 ) -> Result<()> {
     let _guard = VcpuThreadGuard::register(platform, vcpu_id, vcpu);
     let bounded_exits = budget.max_exits < u64::MAX;
+    let mut pending_kvm_completion = false;
 
     while !platform.lifecycle.is_stop_requested() {
         if platform.lifecycle.is_pause_requested() {
+            if pending_kvm_completion {
+                // Linux KVM API requirement: complete any pending userspace IoIn/MmioRead
+                // exit in-kernel before capturing vCPU architectural registers.
+                vcpu.set_kvm_immediate_exit(1);
+                let _ = vcpu.run();
+                vcpu.set_kvm_immediate_exit(0);
+                drain_pending_kick_signal();
+                pending_kvm_completion = false;
+            }
             platform.lifecycle.park_vcpu(vcpu_id, vcpu);
             continue;
         }
@@ -1737,14 +1852,21 @@ fn run_vcpu_loop(
         };
 
         let mut inject_self_smi = false;
+        pending_kvm_completion = false;
         match exit {
             VcpuExit::IoOut(port, data) => {
                 if handle_io_out(vcpu_id, port, data, platform, budget, &mut inject_self_smi)? {
                     break;
                 }
             }
-            VcpuExit::IoIn(port, data) => handle_io_in(port, data, platform),
-            VcpuExit::MmioRead(addr, data) => handle_mmio_read(addr, data, platform),
+            VcpuExit::IoIn(port, data) => {
+                handle_io_in(port, data, platform);
+                pending_kvm_completion = true;
+            }
+            VcpuExit::MmioRead(addr, data) => {
+                handle_mmio_read(addr, data, platform);
+                pending_kvm_completion = true;
+            }
             VcpuExit::MmioWrite(addr, data) => {
                 let mut buf = [0u8; 8];
                 let len = data.len().min(buf.len());
@@ -2101,6 +2223,79 @@ mod tests {
             })
             .expect("run VM");
         client.join().expect("client thread joins");
+        assert_eq!(summary.stop_reason, StopReason::Shutdown);
+    }
+
+    #[test]
+    fn kvm_checkpoint_rejects_unsupported_profile_and_restores_platform_state() {
+        if !require_kvm("kvm_checkpoint_rejects_unsupported_profile_and_restores_platform_state") {
+            return;
+        }
+        assert!(SnapshotSupport::Full.is_rewindable());
+        assert!(SnapshotSupport::Reconstructible.is_rewindable());
+        assert!(!SnapshotSupport::ExternalState.is_rewindable());
+        assert!(!SnapshotSupport::Unsupported.is_rewindable());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 1. A VM with SMM enabled must be rejected before pausing/mutating.
+        let mut smm_spec = VmSpec::minimal(BootSource::RealModePayload {
+            load_addr: 0x1000,
+            code: vec![0xf4],
+        });
+        smm_spec.enable_smm = true;
+        smm_spec.checkpoint_dir = Some(dir.path().join("cp-smm"));
+        let smm_vm = VmmMachine::create(&smm_spec).expect("create SMM VM");
+        let err = smm_vm
+            .control_handle()
+            .checkpoint("blocked")
+            .expect_err("SMM profile must reject live checkpoint");
+        assert!(
+            err.to_string().contains("smm-tseg"),
+            "unexpected error: {err}"
+        );
+
+        // 2. An OS-dev profile with VirtIO RNG + Serial + CMOS restores PCI/VirtIO/platform state.
+        let code: Vec<u8> = vec![0xeb, 0xfe]; // jmp $ (tight loop while paused/rewound)
+        let mut spec = VmSpec::minimal(BootSource::RealModePayload {
+            load_addr: 0x1000,
+            code,
+        });
+        spec.enable_rng = true;
+        spec.checkpoint_dir = Some(dir.path().join("cp-osdev"));
+        let mut vm = VmmMachine::create(&spec).expect("create OS-dev VM");
+        let ctl = vm.control_handle();
+        let plat = Arc::clone(&vm.platform);
+
+        let worker = thread::spawn(move || {
+            ctl.pause().expect("pause");
+            // Mutate Serial scratch register & PCI config address before checkpoint.
+            plat.serial.lock().unwrap().write(7, 0x42);
+            plat.pci_bus.io_write(0xcf8, &0x8000_0800u32.to_le_bytes());
+
+            ctl.checkpoint("baseline").expect("checkpoint baseline");
+
+            // Mutate both after checkpoint, then rewind and verify exact restoration.
+            plat.serial.lock().unwrap().write(7, 0x99);
+            plat.pci_bus.io_write(0xcf8, &0x8000_1000u32.to_le_bytes());
+            assert_eq!(plat.serial.lock().unwrap().read(7), 0x99);
+
+            ctl.rewind("baseline").expect("rewind baseline");
+            assert_eq!(plat.serial.lock().unwrap().read(7), 0x42);
+            let mut cfg = [0u8; 4];
+            plat.pci_bus.io_read(0xcf8, &mut cfg);
+            assert_eq!(u32::from_le_bytes(cfg), 0x8000_0800);
+
+            ctl.request_shutdown();
+        });
+
+        let summary = vm
+            .run(&RunBudget {
+                max_exits: 1_000_000,
+                timeout: Some(Duration::from_secs(5)),
+                ..RunBudget::default()
+            })
+            .expect("run OS-dev VM");
+        worker.join().expect("worker joins");
         assert_eq!(summary.stop_reason, StopReason::Shutdown);
     }
 

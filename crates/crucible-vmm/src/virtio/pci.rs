@@ -11,17 +11,21 @@
 
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::EventFd;
 
+use crate::checkpoint::SnapshotSupport;
 use crate::error::Result;
 use crate::kvm::IrqRouter;
 use crate::memory::GuestMemory;
-use crate::pci::{PciEndpoint, PciFunction};
-use crate::virtio::interrupt::{InterruptController, MSIX_MAX_VECTORS, VIRTIO_MSI_NO_VECTOR};
+use crate::pci::{PciDeviceSnapshot, PciEndpoint, PciFunction};
+use crate::virtio::interrupt::{
+    InterruptController, InterruptSnapshot, MSIX_MAX_VECTORS, VIRTIO_MSI_NO_VECTOR,
+};
+use crate::virtio::queue::VirtQueueSnapshot;
 use crate::virtio::vhost::VhostBackend;
 use crate::virtio::{VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice};
 
@@ -83,6 +87,19 @@ impl VirtioBackend {
     }
 }
 
+/// Serializable snapshot of a [`VirtioPciDevice`]'s transport, queue, and interrupt state.
+#[derive(Clone)]
+pub struct VirtioTransportSnapshot {
+    device_feature_select: u32,
+    driver_feature_select: u32,
+    driver_features: u64,
+    queue_select: u16,
+    device_status: u8,
+    config_generation: u8,
+    queues: Vec<VirtQueueSnapshot>,
+    intr: InterruptSnapshot,
+}
+
 struct TransportState {
     backend: VirtioBackend,
     queues: Vec<VirtQueue>,
@@ -93,6 +110,7 @@ struct TransportState {
     queue_select: u16,
     device_status: u8,
     config_generation: u8,
+    quiesced: bool,
 }
 
 impl TransportState {
@@ -138,6 +156,7 @@ pub struct VirtioPciDevice {
     bar0_base: Arc<AtomicU64>,
     shm_bar: Option<(usize, Arc<AtomicU64>)>,
     state: Arc<Mutex<TransportState>>,
+    quiesce_cv: Arc<Condvar>,
     ioevents: Arc<Mutex<Vec<Option<RegisteredIoevent>>>>,
     last_mem: Option<Arc<GuestMemory>>,
     irqs: Option<Arc<IrqRouter>>,
@@ -146,6 +165,7 @@ pub struct VirtioPciDevice {
 
 impl Drop for VirtioPciDevice {
     fn drop(&mut self) {
+        self.resume();
         self.unregister_all_ioevents();
         self.worker = None;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -230,7 +250,9 @@ impl VirtioPciDevice {
                 queue_select: 0,
                 device_status: 0,
                 config_generation: 0,
+                quiesced: false,
             })),
+            quiesce_cv: Arc::new(Condvar::new()),
             ioevents: Arc::new(Mutex::new(
                 std::iter::repeat_with(|| None).take(nq).collect(),
             )),
@@ -294,6 +316,7 @@ impl VirtioPciDevice {
 
         let ep_bg = Arc::clone(&epoll);
         let state = Arc::clone(&self.state);
+        let quiesce_cv = Arc::clone(&self.quiesce_cv);
         let ioevents_ref = Arc::clone(&self.ioevents);
         let relay_fds = Arc::new(Mutex::new(Vec::<(usize, EventFd)>::new()));
         let relay_fds_ref = Arc::clone(&relay_fds);
@@ -335,6 +358,9 @@ impl VirtioPciDevice {
                         }
                         if token == EPOLL_TOKEN_HOST_EVENT || token == EPOLL_TOKEN_EXTRA_POLL {
                             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.quiesced {
+                                st = quiesce_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
                             let wake = {
                                 let TransportState {
                                     backend, queues, ..
@@ -372,6 +398,9 @@ impl VirtioPciDevice {
                             continue;
                         }
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.quiesced {
+                            st = quiesce_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
                         let raised = {
                             let TransportState {
                                 backend, queues, ..
@@ -874,6 +903,83 @@ impl PciEndpoint for VirtioPciDevice {
                 .write_msix_table(offset - u64::from(MSIX_TABLE_OFFSET), data, irqs);
         }
         Ok(true)
+    }
+
+    fn snapshot_support(&self) -> (String, SnapshotSupport) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &st.backend {
+            VirtioBackend::Local(d) => (
+                format!("virtio-id{}-slot{}", d.device_id(), self.func.device),
+                d.snapshot_support(),
+            ),
+            VirtioBackend::Vhost(v) => (
+                format!("vhost-id{}-slot{}", v.device_id(), self.func.device),
+                SnapshotSupport::ExternalState,
+            ),
+        }
+    }
+
+    fn quiesce(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.quiesced = true;
+    }
+
+    fn resume(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.quiesced = false;
+        self.quiesce_cv.notify_all();
+    }
+
+    fn capture_state(&self) -> Option<PciDeviceSnapshot> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Some(PciDeviceSnapshot {
+            bdf: self.bdf(),
+            config: self.func.config_snapshot(),
+            virtio: Some(VirtioTransportSnapshot {
+                device_feature_select: st.device_feature_select,
+                driver_feature_select: st.driver_feature_select,
+                driver_features: st.driver_features,
+                queue_select: st.queue_select,
+                device_status: st.device_status,
+                config_generation: st.config_generation,
+                queues: st.queues.iter().map(VirtQueue::snapshot).collect(),
+                intr: st.intr.snapshot(),
+            }),
+        })
+    }
+
+    fn restore_state(&mut self, snap: &PciDeviceSnapshot) -> Result<()> {
+        let Some(vt) = &snap.virtio else {
+            return Ok(());
+        };
+        self.func.restore_config(&snap.config);
+        let bar = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
+        let valid_bar = bar != 0 && (bar & 0xffff_0000_0000) != 0xffff_0000_0000;
+        self.bar0_base
+            .store(if valid_bar { bar } else { 0 }, Ordering::Release);
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if vt.queues.len() != st.queues.len() {
+                return Err(crate::error::VmmError::Config(
+                    "virtio queue count mismatch during restore".into(),
+                ));
+            }
+            st.device_feature_select = vt.device_feature_select;
+            st.driver_feature_select = vt.driver_feature_select;
+            st.driver_features = vt.driver_features;
+            st.queue_select = vt.queue_select;
+            st.device_status = vt.device_status;
+            st.config_generation = vt.config_generation;
+            for (q, qsnap) in st.queues.iter_mut().zip(&vt.queues) {
+                q.restore(qsnap)?;
+            }
+            st.intr.restore(&vt.intr);
+        }
+        self.unregister_all_ioevents();
+        if valid_bar && let (Some(mem), Some(irqs)) = (self.last_mem.clone(), self.irqs.clone()) {
+            self.register_all_ready_local_ioevents(&mem, &irqs);
+        }
+        Ok(())
     }
 }
 

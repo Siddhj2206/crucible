@@ -578,6 +578,10 @@ impl VirtioDevice for VirtioSnd {
         &[64, 64, 128, 64]
     }
 
+    fn snapshot_support(&self) -> crate::checkpoint::SnapshotSupport {
+        crate::checkpoint::SnapshotSupport::Reconstructible
+    }
+
     fn config_read(&self, offset: u64, data: &mut [u8]) {
         let mut cfg = [0u8; 12];
         cfg[0..4].copy_from_slice(&0u32.to_le_bytes()); // jacks = 0

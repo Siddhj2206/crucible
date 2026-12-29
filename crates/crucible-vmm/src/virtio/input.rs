@@ -408,6 +408,10 @@ impl VirtioDevice for VirtioInput {
         &[64, 64]
     }
 
+    fn snapshot_support(&self) -> crate::checkpoint::SnapshotSupport {
+        crate::checkpoint::SnapshotSupport::Reconstructible
+    }
+
     fn config_read(&self, offset: u64, data: &mut [u8]) {
         let payload = self.build_config_payload();
         let mut cfg = [0u8; 136];

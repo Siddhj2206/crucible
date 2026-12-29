@@ -1341,6 +1341,14 @@ impl VirtioDevice for VirtioGpu {
         &[256, 64]
     }
 
+    fn snapshot_support(&self) -> crate::checkpoint::SnapshotSupport {
+        if self.virgl.is_some() {
+            crate::checkpoint::SnapshotSupport::Unsupported
+        } else {
+            crate::checkpoint::SnapshotSupport::Reconstructible
+        }
+    }
+
     fn config_read(&self, offset: u64, data: &mut [u8]) {
         let mut cfg = [0u8; 16];
         cfg[0..4].copy_from_slice(&self.events_read.to_le_bytes());

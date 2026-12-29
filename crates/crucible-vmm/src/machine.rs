@@ -38,13 +38,13 @@ use crate::pci::PciBus;
 use crate::pflash::CfiPflash01;
 use crate::serial::{COM1_IRQ, COM1_PORT_BASE, COM1_PORT_END, Serial16550};
 use crate::tpm::TpmCrb;
+use crate::virtio::VirtioRng;
 use crate::virtio::blk::{DiskCheckpointHandle, VirtioBlk};
 use crate::virtio::gpu::{GPU_SHM_BAR_SIZE, Gpu3dConfig, VirtioGpu};
 use crate::virtio::input::{VirtioInput, VirtioInputKind, VirtioInputMux};
 use crate::virtio::scsi::VirtioScsiCdrom;
 use crate::virtio::snd::VirtioSnd;
-use crate::virtio::vhost_pci::{VhostPciDevice, derive_vm_mac};
-use crate::virtio::{VirtioMmioBus, VirtioRng};
+use crate::virtio::vhost::{VhostBackend, derive_vm_mac};
 
 const FOUR_GIB: u64 = 0x1_0000_0000;
 const VCPU_KICK_SIGNAL: libc::c_int = libc::SIGUSR1;
@@ -362,7 +362,6 @@ struct SharedPlatform {
     cmos: Mutex<CmosRtc>,
     acpi_pm: Mutex<AcpiPm>,
     fw_cfg: Mutex<FwCfg>,
-    virtio_bus: Mutex<VirtioMmioBus>,
     firmware_log: Mutex<Vec<u8>>,
     surface: Arc<FrameSurface>,
     disks: Vec<DiskCheckpointHandle>,
@@ -786,7 +785,6 @@ impl VmmMachine {
         let (disp_w, disp_h) = spec.display_size;
         let surface = Arc::new(FrameSurface::new(disp_w.max(64), disp_h.max(64)));
 
-        let mut virtio_bus = VirtioMmioBus::new();
         let mut pci_bus = PciBus::new_q35_modern_with_smm(smm_ctrl.clone());
         let mut boot_paths = Vec::new();
         let mut disk_checkpoint_handles = Vec::new();
@@ -884,35 +882,22 @@ impl VmmMachine {
         }
 
         if let Some(net_sock) = &spec.vhost_net_socket {
-            let (slot, bar, irq) = pci_bus.alloc_slot_bar_irq();
             let mac = derive_vm_mac(spec.vm_name.as_deref().unwrap_or("crucible"));
-            let net = VhostPciDevice::new_vhost_user_net(slot, bar, irq, net_sock, mac)?;
-            pci_bus.add_endpoint(Box::new(net));
+            pci_bus.add_vhost_device(VhostBackend::connect_user_net(net_sock, mac)?);
         }
 
         for fs_spec in &spec.shared_fs {
-            let (slot, bar, irq) = pci_bus.alloc_slot_bar_irq();
-            let fs_dev = VhostPciDevice::new_vhost_user_fs(
-                slot,
-                bar,
-                irq,
+            pci_bus.add_vhost_device(VhostBackend::connect_user_fs(
                 &fs_spec.socket_path,
                 &fs_spec.tag,
-            )?;
-            pci_bus.add_endpoint(Box::new(fs_dev));
+            )?);
         }
 
         if let Some(cid) = spec.vsock_cid {
-            let (slot, bar, irq) = pci_bus.alloc_slot_bar_irq();
-            let vsock = VhostPciDevice::new_vhost_vsock(slot, bar, irq, memory.mmap_arc(), cid)?;
-            pci_bus.add_endpoint(Box::new(vsock));
+            pci_bus.add_vhost_device(VhostBackend::open_kern_vsock(memory.mmap_arc(), cid)?);
         }
         if spec.enable_rng {
-            if matches!(spec.boot, BootSource::LinuxDirect { .. }) {
-                virtio_bus.add_device(Box::new(VirtioRng::new()?));
-            } else {
-                pci_bus.add_virtio_device(0x00, 0xff, Box::new(VirtioRng::new()?));
-            }
+            pci_bus.add_virtio_device(0x00, 0xff, Box::new(VirtioRng::new()?));
         }
 
         let tpm = match &spec.tpm_socket {
@@ -946,14 +931,7 @@ impl VmmMachine {
                 initrd,
                 cmdline,
             } => {
-                let mut full_cmdline = cmdline.clone();
-                for arg in virtio_bus.kernel_cmdline_args() {
-                    if !full_cmdline.is_empty() {
-                        full_cmdline.push(' ');
-                    }
-                    full_cmdline.push_str(&arg);
-                }
-                let loaded = load_linux_bzimage(&memory, kernel, initrd.as_deref(), &full_cmdline)?;
+                let loaded = load_linux_bzimage(&memory, kernel, initrd.as_deref(), cmdline)?;
                 configure_vcpu_for_linux_64bit(
                     &kvm,
                     &vcpus[0],
@@ -1131,7 +1109,6 @@ impl VmmMachine {
             cmos: Mutex::new(cmos),
             acpi_pm: Mutex::new(acpi_pm),
             fw_cfg: Mutex::new(fw_cfg),
-            virtio_bus: Mutex::new(virtio_bus),
             firmware_log: Mutex::new(Vec::new()),
             surface: Arc::clone(&surface),
             disks: disk_checkpoint_handles,
@@ -1599,14 +1576,7 @@ fn run_vcpu_loop(
                         pci.ecam_read(addr, data) || pci.mmio_read(addr, data)
                     };
                     if !handled {
-                        let mmio_handled = platform
-                            .virtio_bus
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .read(addr, data);
-                        if !mmio_handled {
-                            data.fill(0xff);
-                        }
+                        data.fill(0xff);
                     }
                 }
             }
@@ -1642,23 +1612,9 @@ fn run_vcpu_loop(
                     }
                 };
                 if !tpm_handled && !pflash_handled {
-                    let pci_handled = {
-                        let mut pci = platform.pci_bus.lock().unwrap_or_else(|e| e.into_inner());
-                        if pci.ecam_write(addr, mmio_data) {
-                            true
-                        } else {
-                            pci.mmio_write(addr, mmio_data, &platform.memory, Some(&platform.irqs))?
-                        }
-                    };
-                    if !pci_handled {
-                        let irq = platform
-                            .virtio_bus
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .write(addr, mmio_data, &platform.dma_memory)?;
-                        if let Some(irq) = irq {
-                            let _ = platform.irqs.pulse_irq(irq);
-                        }
+                    let mut pci = platform.pci_bus.lock().unwrap_or_else(|e| e.into_inner());
+                    if !pci.ecam_write(addr, mmio_data) {
+                        pci.mmio_write(addr, mmio_data, &platform.memory, Some(&platform.irqs))?;
                     }
                 }
             }

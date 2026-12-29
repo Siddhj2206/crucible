@@ -5,6 +5,7 @@ use crate::kvm::{IrqRouter, SmmController};
 use crate::memory::GuestMemory;
 use crate::virtio::VirtioDevice;
 use crate::virtio::pci::{VIRTIO_PCI_BAR_SIZE, VirtioPciDevice};
+use crate::virtio::vhost::VhostBackend;
 
 /// PCIe ECAM base address (256 MiB window: `0xE000_0000..0xF000_0000`, matching Q35 / OVMF).
 pub const PCIE_ECAM_BASE: u64 = 0xe000_0000;
@@ -521,6 +522,15 @@ impl PciBus {
 
     pub fn add_endpoint(&mut self, endpoint: Box<dyn PciEndpoint>) {
         self.endpoints.push(endpoint);
+    }
+
+    /// Attaches a `VhostBackend` onto the PCIe root bus using the unified VirtIO 1.2 transport.
+    /// Returns the assigned `(slot, irq)`.
+    pub fn add_vhost_device(&mut self, backend: VhostBackend) -> (u8, u32) {
+        let (slot, bar_base, irq) = self.alloc_slot_bar_irq();
+        let endpoint = VirtioPciDevice::new_vhost(slot, bar_base, irq, backend);
+        self.endpoints.push(Box::new(endpoint));
+        (slot, irq)
     }
 
     /// Attaches a `VirtioDevice` onto the PCIe root bus using modern VirtIO 1.1+ transport.

@@ -109,6 +109,7 @@ struct IrqRoutingState {
     next_msi_gsi: u32,
     free_msi_gsis: Vec<u32>,
     msi_routes: BTreeMap<u32, MsiRoute>,
+    intx_levels: [u32; 24],
 }
 
 /// Manages KVM interrupt routing (`KVM_SET_GSI_ROUTING`), `irqfd` MSI-X delivery,
@@ -126,11 +127,12 @@ impl IrqRouter {
                 next_msi_gsi: FIRST_MSI_GSI,
                 free_msi_gsis: Vec::new(),
                 msi_routes: BTreeMap::new(),
+                intx_levels: [0; 24],
             }),
         }
     }
 
-    /// Pulses a legacy/IOAPIC GSI line (used for COM1 IRQ4 and non-MSI-X INTx fallback).
+    /// Pulses a legacy/IOAPIC GSI line (used for edge-triggered COM1 IRQ4).
     pub fn pulse_irq(&self, gsi: u32) -> Result<()> {
         self.vm
             .set_irq_line(gsi, true)
@@ -138,6 +140,39 @@ impl IrqRouter {
         self.vm
             .set_irq_line(gsi, false)
             .map_err(|e| map_kvm_err("KVM_IRQ_LINE(low)", e))?;
+        Ok(())
+    }
+
+    /// Reference-counted level-triggered PCI INTx assertion/deassertion on GSI `0..24`.
+    /// Multiple PCI endpoints may share an INTx line; the line stays high until all
+    /// asserting endpoints have deasserted.
+    pub fn set_irq_level(&self, gsi: u32, high: bool) -> Result<()> {
+        let idx = usize::try_from(gsi).unwrap_or(usize::MAX);
+        if idx >= 24 {
+            return self
+                .vm
+                .set_irq_line(gsi, high)
+                .map_err(|e| map_kvm_err("KVM_IRQ_LINE(level)", e));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let count = &mut state.intx_levels[idx];
+        if high {
+            let prev = *count;
+            *count = prev.saturating_add(1);
+            if prev == 0
+                && let Err(e) = self.vm.set_irq_line(gsi, true)
+            {
+                *count = prev;
+                return Err(map_kvm_err("KVM_IRQ_LINE(assert)", e));
+            }
+        } else if *count > 0 {
+            *count -= 1;
+            if *count == 0 {
+                self.vm
+                    .set_irq_line(gsi, false)
+                    .map_err(|e| map_kvm_err("KVM_IRQ_LINE(deassert)", e))?;
+            }
+        }
         Ok(())
     }
 

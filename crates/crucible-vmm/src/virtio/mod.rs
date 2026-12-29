@@ -1,11 +1,12 @@
 pub mod blk;
 pub mod gpu;
 pub mod input;
+pub mod interrupt;
 pub mod pci;
 pub mod queue;
 pub mod scsi;
 pub mod snd;
-pub mod vhost_pci;
+pub mod vhost;
 pub mod virgl;
 
 use std::fs::File;
@@ -16,15 +17,6 @@ use crate::error::Result;
 use crate::memory::DmaMemory;
 
 pub use queue::{QueueLimits, ValidatedChain, ValidatedDesc, VirtQueue, write_to_descs};
-
-/// Base guest physical address for VirtIO-MMIO v2 devices (4 KiB per slot).
-pub const VIRTIO_MMIO_BASE: u64 = 0xd000_0000;
-pub const VIRTIO_MMIO_STRIDE: u64 = 0x1000;
-pub const VIRTIO_MMIO_IRQ_BASE: u32 = 5;
-
-const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976; // "virt"
-const VIRTIO_MMIO_VERSION: u32 = 2; // Modern VirtIO 1.1+
-const VIRTIO_VENDOR_CRUCIBLE: u32 = 0x4352_5543; // "CRUC"
 
 pub const VIRTIO_DEVICE_NET: u32 = 1;
 pub const VIRTIO_DEVICE_BLK: u32 = 2;
@@ -53,33 +45,24 @@ pub struct HostEventWake {
     pub config_changed: bool,
 }
 
-/// Trait implemented by VirtIO 1.1+ devices plugged into MMIO or PCI transports.
+/// Trait implemented by in-process VirtIO 1.2 devices plugged into [`pci::VirtioPciDevice`].
 pub trait VirtioDevice: Send {
     fn device_id(&self) -> u32;
     fn features(&self) -> u64 {
         VIRTIO_F_VERSION_1
     }
     fn queue_max_sizes(&self) -> &[u16];
-    /// Reads device-specific configuration space bytes starting at `offset`.
     fn config_read(&self, _offset: u64, data: &mut [u8]) {
         data.fill(0);
     }
-    /// Writes device-specific configuration space bytes starting at `offset`.
     fn config_write(&mut self, _offset: u64, _data: &[u8]) {}
-    /// Resets device state when the guest writes 0 to `device_status`.
     fn reset(&mut self) {}
-    /// Optional non-blocking `EventFd` raw descriptor that wakes the PCI worker
-    /// thread when host-side events (input, display resize) need guest delivery.
     fn host_wake_fd(&self) -> Option<RawFd> {
         None
     }
-    /// Optional external non-`EventFd` poll descriptors (such as `virgl_renderer_get_poll_fd()`)
-    /// monitored by the PCI worker epoll loop without `read(8)` draining; readiness invokes
-    /// [`Self::poll_host_events`].
     fn extra_poll_fds(&self) -> Vec<RawFd> {
         Vec::new()
     }
-    /// Handles a host-side wake event from [`Self::host_wake_fd`].
     fn poll_host_events(
         &mut self,
         _queues: &mut [VirtQueue],
@@ -87,172 +70,12 @@ pub trait VirtioDevice: Send {
     ) -> Result<HostEventWake> {
         Ok(HostEventWake::default())
     }
-    /// Processes newly queued descriptors on `queue_idx`. Returns `true` if an IRQ should fire.
     fn process_queue(
         &mut self,
         queue_idx: usize,
         queue: &mut VirtQueue,
         mem: &DmaMemory,
     ) -> Result<bool>;
-}
-
-/// Modern VirtIO-MMIO v2 transport wrapping any `VirtioDevice`.
-pub struct VirtioMmioTransport {
-    device: Box<dyn VirtioDevice>,
-    queues: Vec<VirtQueue>,
-    queue_sel: u32,
-    device_features_sel: u32,
-    driver_features_sel: u32,
-    driver_features: u64,
-    status: u32,
-    interrupt_status: u32,
-    pub base_addr: u64,
-    pub irq: u32,
-}
-
-impl VirtioMmioTransport {
-    pub fn new(device: Box<dyn VirtioDevice>, base_addr: u64, irq: u32) -> Self {
-        let queues = device
-            .queue_max_sizes()
-            .iter()
-            .map(|&max| VirtQueue::new(max))
-            .collect();
-        Self {
-            device,
-            queues,
-            queue_sel: 0,
-            device_features_sel: 0,
-            driver_features_sel: 0,
-            driver_features: 0,
-            status: 0,
-            interrupt_status: 0,
-            base_addr,
-            irq,
-        }
-    }
-
-    /// Formats the Linux `virtio_mmio.device=` kernel command-line parameter for this slot.
-    pub fn kernel_cmdline_arg(&self) -> String {
-        format!("virtio_mmio.device=4K@{:#x}:{}", self.base_addr, self.irq)
-    }
-
-    pub fn read(&self, offset: u64) -> u32 {
-        match offset {
-            0x000 => VIRTIO_MMIO_MAGIC,
-            0x004 => VIRTIO_MMIO_VERSION,
-            0x008 => self.device.device_id(),
-            0x00c => VIRTIO_VENDOR_CRUCIBLE,
-            0x010 => {
-                let features = self.device.features();
-                if self.device_features_sel == 0 {
-                    features as u32
-                } else {
-                    (features >> 32) as u32
-                }
-            }
-            0x034 => self
-                .queues
-                .get(self.queue_sel as usize)
-                .map_or(0, |q| u32::from(q.max_size)),
-            0x044 => self
-                .queues
-                .get(self.queue_sel as usize)
-                .map_or(0, |q| u32::from(q.ready)),
-            0x060 => self.interrupt_status,
-            0x070 => self.status,
-            0x0fc => 0, // ConfigGeneration
-            _ => 0,
-        }
-    }
-
-    /// Handles a 32-bit MMIO register write. Returns `true` if `self.irq` should be pulsed.
-    pub fn write(&mut self, offset: u64, val: u32, mem: &DmaMemory) -> Result<bool> {
-        let mut raise_irq = false;
-        match offset {
-            0x014 => self.device_features_sel = val,
-            0x020 => {
-                if self.driver_features_sel == 0 {
-                    self.driver_features =
-                        (self.driver_features & 0xffff_ffff_0000_0000) | u64::from(val);
-                } else {
-                    self.driver_features =
-                        (self.driver_features & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
-                }
-            }
-            0x024 => self.driver_features_sel = val,
-            0x030 => self.queue_sel = val,
-            0x038 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    q.set_size(val as u16);
-                }
-            }
-            0x044 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    q.apply_features(self.driver_features & self.device.features());
-                    q.set_ready(val != 0);
-                }
-            }
-            0x050 => {
-                // QueueNotify
-                let qidx = val as usize;
-                if let Some(q) = self.queues.get_mut(qidx)
-                    && self.device.process_queue(qidx, q, mem)?
-                {
-                    self.interrupt_status |= 0x01; // Used buffer notification
-                    raise_irq = true;
-                }
-            }
-            0x064 => self.interrupt_status &= !val,
-            0x070 => {
-                self.status = val;
-                if val == 0 {
-                    self.interrupt_status = 0;
-                    for q in &mut self.queues {
-                        q.reset();
-                    }
-                    self.device.reset();
-                }
-            }
-            0x080 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    let addr = (q.desc_addr & 0xffff_ffff_0000_0000) | u64::from(val);
-                    q.set_desc_addr(addr);
-                }
-            }
-            0x084 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    let addr = (q.desc_addr & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
-                    q.set_desc_addr(addr);
-                }
-            }
-            0x090 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    let addr = (q.avail_addr & 0xffff_ffff_0000_0000) | u64::from(val);
-                    q.set_avail_addr(addr);
-                }
-            }
-            0x094 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    let addr = (q.avail_addr & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
-                    q.set_avail_addr(addr);
-                }
-            }
-            0x0a0 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    let addr = (q.used_addr & 0xffff_ffff_0000_0000) | u64::from(val);
-                    q.set_used_addr(addr);
-                }
-            }
-            0x0a4 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    let addr = (q.used_addr & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
-                    q.set_used_addr(addr);
-                }
-            }
-            _ => {}
-        }
-        Ok(raise_irq)
-    }
 }
 
 /// VirtIO Entropy (`virtio-rng`, device ID 4) backed by host `/dev/urandom`.
@@ -299,63 +122,5 @@ impl VirtioDevice for VirtioRng {
             }
         }
         Ok(notified)
-    }
-}
-
-/// Manages a bank of VirtIO-MMIO v2 devices mapped at `VIRTIO_MMIO_BASE`.
-#[derive(Default)]
-pub struct VirtioMmioBus {
-    devices: Vec<VirtioMmioTransport>,
-}
-
-impl VirtioMmioBus {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn add_device(&mut self, device: Box<dyn VirtioDevice>) -> (u64, u32) {
-        let idx = self.devices.len() as u64;
-        let base_addr = VIRTIO_MMIO_BASE + idx * VIRTIO_MMIO_STRIDE;
-        let irq = VIRTIO_MMIO_IRQ_BASE + (idx as u32);
-        self.devices
-            .push(VirtioMmioTransport::new(device, base_addr, irq));
-        (base_addr, irq)
-    }
-
-    pub fn kernel_cmdline_args(&self) -> Vec<String> {
-        self.devices
-            .iter()
-            .map(VirtioMmioTransport::kernel_cmdline_arg)
-            .collect()
-    }
-
-    pub fn read(&self, addr: u64, data: &mut [u8]) -> bool {
-        for dev in &self.devices {
-            if addr >= dev.base_addr && addr < dev.base_addr + VIRTIO_MMIO_STRIDE {
-                let val = dev.read(addr - dev.base_addr).to_le_bytes();
-                let n = data.len().min(4);
-                data[..n].copy_from_slice(&val[..n]);
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Dispatches an MMIO write. Returns `Ok(Some(irq))` if a device raised an interrupt.
-    pub fn write(&mut self, addr: u64, data: &[u8], mem: &DmaMemory) -> Result<Option<u32>> {
-        for dev in &mut self.devices {
-            if addr >= dev.base_addr && addr < dev.base_addr + VIRTIO_MMIO_STRIDE {
-                let mut bytes = [0u8; 4];
-                let n = data.len().min(4);
-                bytes[..n].copy_from_slice(&data[..n]);
-                let val = u32::from_le_bytes(bytes);
-                let irq = dev.irq;
-                if dev.write(addr - dev.base_addr, val, mem)? {
-                    return Ok(Some(irq));
-                }
-                return Ok(None);
-            }
-        }
-        Ok(None)
     }
 }

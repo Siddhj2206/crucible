@@ -49,9 +49,9 @@ pub use probe::{
     OvmfFirmware,
 };
 pub use supervisor::{
-    ProcessIdentity, RuntimeState, VmLifecycleLock, VmSupervisor, cleanup_runtime_files,
-    cleanup_stale_runtime, configure_detached_session, is_pid_alive, is_vm_running,
-    redirect_stdio_to_devnull, stop_running_vm, vmm_control_command,
+    ProcessIdentity, RuntimeState, VmLifecycleLock, VmSupervisor, VmmHandshake,
+    cleanup_runtime_files, cleanup_stale_runtime, configure_detached_session, is_pid_alive,
+    is_vm_running, redirect_stdio_to_devnull, stop_running_vm, vmm_control_command,
 };
 
 /// Default XDG application identifier used for `~/.local/share/crucible` and

@@ -362,6 +362,7 @@ dependencies = [
  "kvm-ioctls",
  "libc",
  "png",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

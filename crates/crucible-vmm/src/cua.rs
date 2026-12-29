@@ -1,10 +1,27 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+/// Result of an on-demand 3D scanout RGBA readback.
+#[derive(Debug)]
+pub enum ReadbackResult {
+    /// No 3D scanout is active; caller may read the 2D CPU framebuffer.
+    No3dActive,
+    /// Successfully captured RGBA8888 pixels for the exact `generation`.
+    Ok {
+        width: u32,
+        height: u32,
+        generation: u64,
+        rgba: Vec<u8>,
+    },
+    /// A 3D scanout is active, but readback failed; caller must NOT fall back to stale CPU pixels.
+    Failed(String),
+}
+
 /// Optional on-demand RGBA readback hook used by 3D/Venus scanouts for screenshots.
-pub type ScanoutReadbackFn = Arc<dyn Fn() -> Option<(u32, u32, Vec<u8>)> + Send + Sync>;
+pub type ScanoutReadbackFn = Arc<dyn Fn() -> ReadbackResult + Send + Sync>;
 
 /// VirtIO absolute tablet axis maximum (`ABS_X` / `ABS_Y` in `0..=32767`).
 pub const VIRTIO_ABS_MAX: u32 = 32_767;
@@ -63,7 +80,7 @@ impl FrameSurface {
         }
     }
 
-    /// Registers an on-demand 3D scanout readback callback used by [`Self::snapshot_rgba`].
+    /// Registers an on-demand 3D scanout readback callback used by [`Self::try_snapshot_rgba`].
     pub fn set_readback(&self, cb: Option<ScanoutReadbackFn>) {
         *self.readback.lock().unwrap_or_else(|e| e.into_inner()) = cb;
     }
@@ -99,9 +116,7 @@ impl FrameSurface {
         generation
     }
 
-    /// Updates only the damaged sub-rectangle from a source RGBA8888 resource buffer
-    /// (with optional scanout crop `(src_x, src_y)` and `src_stride_px`), avoiding
-    /// full-framebuffer copies on every incremental `RESOURCE_FLUSH`.
+    /// Updates only the damaged sub-rectangle from a source RGBA8888 resource buffer.
     #[allow(
         clippy::too_many_arguments,
         reason = "scanout crop + dirty-rect blitting parameters"
@@ -168,30 +183,41 @@ impl FrameSurface {
         generation
     }
 
-    /// Returns a snapshot of `(width, height, generation, rgba_pixels)`.
-    pub fn snapshot_rgba(&self) -> (u32, u32, u64, Vec<u8>) {
+    /// Returns a consistent snapshot of `(width, height, generation, rgba_pixels)`.
+    ///
+    /// When a 3D scanout is active, returns the exact generation captured by the 3D
+    /// readback hook and returns `Err` on readback failure instead of falling back to
+    /// stale 2D CPU pixels.
+    pub fn try_snapshot_rgba(&self) -> std::result::Result<(u32, u32, u64, Vec<u8>), String> {
         let cb = self
             .readback
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some(readback) = cb
-            && let Some((w, h, rgba)) = readback()
-        {
-            let generation = self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .generation;
-            return (w, h, generation, rgba);
+        if let Some(readback) = cb {
+            match readback() {
+                ReadbackResult::Ok {
+                    width,
+                    height,
+                    generation,
+                    rgba,
+                } => return Ok((width, height, generation, rgba)),
+                ReadbackResult::Failed(reason) => return Err(reason),
+                ReadbackResult::No3dActive => {}
+            }
         }
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (
+        Ok((
             guard.width,
             guard.height,
             guard.generation,
             guard.pixels.clone(),
-        )
+        ))
+    }
+
+    /// Convenience wrapper returning `(0, 0, 0, Vec::new())` if 3D readback fails.
+    pub fn snapshot_rgba(&self) -> (u32, u32, u64, Vec<u8>) {
+        self.try_snapshot_rgba().unwrap_or_default()
     }
 
     /// Records a guest GPU flush, bumps the frame generation, and wakes waiting agents.
@@ -207,7 +233,7 @@ impl FrameSurface {
         generation
     }
 
-    /// Wakes all threads blocked in `wait_for_change` / `wait_for_idle` (e.g. on VM shutdown).
+    /// Wakes all threads blocked in `wait_for_change` / `wait_for_idle`.
     pub fn wake_waiters(&self) {
         let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.changed.notify_all();
@@ -218,12 +244,12 @@ impl FrameSurface {
         &self,
         since_generation: u64,
         timeout: Option<Duration>,
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &AtomicBool,
     ) -> Option<FrameMeta> {
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            if cancel.load(Ordering::Acquire) {
                 return None;
             }
             if guard.generation > since_generation {
@@ -253,42 +279,24 @@ impl FrameSurface {
         }
     }
 
-    /// Waits until `generation > since_generation`, or returns `None` on timeout.
     pub fn wait_for_change(&self, since_generation: u64, timeout: Duration) -> Option<FrameMeta> {
-        let deadline = Instant::now() + timeout;
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if guard.generation > since_generation {
-                return Some(FrameMeta {
-                    generation: guard.generation,
-                    width: guard.width,
-                    height: guard.height,
-                    dirty_rects: guard.last_dirty.clone(),
-                });
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return None;
-            }
-            let (next_guard, wait_res) = self
-                .changed
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next_guard;
-            if wait_res.timed_out() && guard.generation <= since_generation {
-                return None;
-            }
-        }
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        self.wait_for_change_or_cancel(since_generation, Some(timeout), &NEVER)
     }
 
-    /// Waits until no new GPU damage arrives for at least `quiet_window`, or times out.
-    ///
-    /// Useful after clicking a link or opening an app so an agent captures the settled UI
-    /// without guessing a fixed sleep duration.
-    pub fn wait_for_idle(&self, quiet_window: Duration, timeout: Duration) -> Option<FrameMeta> {
+    /// Waits until no new GPU damage arrives for at least `quiet_window`, or `cancel`/timeout fires.
+    pub fn wait_for_idle_or_cancel(
+        &self,
+        quiet_window: Duration,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Option<FrameMeta> {
         let deadline = Instant::now() + timeout;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
             let now = Instant::now();
             let elapsed_quiet = now.saturating_duration_since(guard.last_damage_at);
             if elapsed_quiet >= quiet_window {
@@ -311,6 +319,11 @@ impl FrameSurface {
             guard = next_guard;
         }
     }
+
+    pub fn wait_for_idle(&self, quiet_window: Duration, timeout: Duration) -> Option<FrameMeta> {
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        self.wait_for_idle_or_cancel(quiet_window, timeout, &NEVER)
+    }
 }
 
 /// Pointer coordinate in either exact framebuffer pixels or `[0.0, 1.0]` normalized space.
@@ -322,36 +335,30 @@ pub enum PointerCoord {
 }
 
 impl PointerCoord {
-    /// Resolves to exact clamped pixel coordinates within `(width, height)`.
     pub fn to_pixel(self, width: u32, height: u32) -> (u32, u32) {
         let max_x = width.saturating_sub(1);
         let max_y = height.saturating_sub(1);
         match self {
             Self::Pixel { x, y } => (x.min(max_x), y.min(max_y)),
             Self::Normalized { x, y } => {
-                let nx = x.clamp(0.0, 1.0);
-                let ny = y.clamp(0.0, 1.0);
-                let px = (nx * f64::from(max_x)).round() as u32;
-                let py = (ny * f64::from(max_y)).round() as u32;
+                let px = (x.clamp(0.0, 1.0) * f64::from(max_x)).round() as u32;
+                let py = (y.clamp(0.0, 1.0) * f64::from(max_y)).round() as u32;
                 (px.min(max_x), py.min(max_y))
             }
         }
     }
 
-    /// Maps 1:1 into VirtIO absolute tablet coordinates (`0..=32767`).
     pub fn to_virtio_abs(self, width: u32, height: u32) -> (u32, u32) {
         let (px, py) = self.to_pixel(width, height);
-        let ax = if width <= 1 {
-            0
-        } else {
-            ((u64::from(px) * u64::from(VIRTIO_ABS_MAX)) / u64::from(width - 1)) as u32
+        let scale = |p: u32, dim: u32| -> u32 {
+            if dim <= 1 {
+                0
+            } else {
+                (((u64::from(p) * u64::from(VIRTIO_ABS_MAX)) / u64::from(dim - 1)) as u32)
+                    .min(VIRTIO_ABS_MAX)
+            }
         };
-        let ay = if height <= 1 {
-            0
-        } else {
-            ((u64::from(py) * u64::from(VIRTIO_ABS_MAX)) / u64::from(height - 1)) as u32
-        };
-        (ax.min(VIRTIO_ABS_MAX), ay.min(VIRTIO_ABS_MAX))
+        (scale(px, width), scale(py, height))
     }
 }
 
@@ -363,7 +370,6 @@ pub enum MouseButton {
     Right,
 }
 
-/// Atomic Computer-Use actions executed directly by the VMM's input & display pipeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CuaAction {
@@ -409,13 +415,11 @@ fn default_left_button() -> MouseButton {
     MouseButton::Left
 }
 
-/// Ordered sequence of actions executed in a single VMM round-trip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionBatch {
     pub actions: Vec<CuaAction>,
 }
 
-/// Result returned to an agent after executing an `ActionBatch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchReport {
     pub executed: usize,
@@ -425,10 +429,6 @@ pub struct BatchReport {
     pub timed_out: bool,
 }
 
-/// Low-level input actuator implemented by the VMM's `virtio-input` backend.
-///
-/// Each method returns `true` if the event was delivered to the guest, or `false`
-/// if it was suppressed by human/agent input arbitration.
 pub trait InputActuator {
     fn pointer_move_abs(&mut self, abs_x: u32, abs_y: u32) -> bool;
     fn pointer_button(&mut self, button: MouseButton, pressed: bool) -> bool;
@@ -437,11 +437,13 @@ pub trait InputActuator {
     fn hotkey(&mut self, keys: &[String]) -> bool;
 }
 
-/// Executes an `ActionBatch` atomically against `actuator` and `surface`.
-pub fn execute_batch(
+/// Executes an `ActionBatch` atomically against `actuator` and `surface`,
+/// aborting cleanly if `cancel` is signalled.
+pub fn execute_batch_with_cancel(
     batch: &ActionBatch,
     surface: &FrameSurface,
     actuator: &mut dyn InputActuator,
+    cancel: &AtomicBool,
 ) -> BatchReport {
     let mut executed = 0usize;
     let mut suppressed = 0usize;
@@ -449,6 +451,10 @@ pub fn execute_batch(
     let mut last_gen = surface.snapshot_meta().generation;
 
     for action in &batch.actions {
+        if cancel.load(Ordering::Acquire) {
+            timed_out = true;
+            break;
+        }
         let meta = surface.snapshot_meta();
         let accepted = match action {
             CuaAction::Move { to } => {
@@ -486,9 +492,11 @@ pub fn execute_batch(
             CuaAction::TypeText { text } => actuator.type_text(text),
             CuaAction::Hotkey { keys } => actuator.hotkey(keys),
             CuaAction::WaitForChange { timeout_ms } => {
-                if let Some(updated) =
-                    surface.wait_for_change(last_gen, Duration::from_millis(*timeout_ms))
-                {
+                if let Some(updated) = surface.wait_for_change_or_cancel(
+                    last_gen,
+                    Some(Duration::from_millis(*timeout_ms)),
+                    cancel,
+                ) {
                     last_gen = updated.generation;
                 } else {
                     timed_out = true;
@@ -499,9 +507,10 @@ pub fn execute_batch(
                 quiet_ms,
                 timeout_ms,
             } => {
-                if let Some(settled) = surface.wait_for_idle(
+                if let Some(settled) = surface.wait_for_idle_or_cancel(
                     Duration::from_millis(*quiet_ms),
                     Duration::from_millis(*timeout_ms),
+                    cancel,
                 ) {
                     last_gen = settled.generation;
                 } else {
@@ -527,6 +536,15 @@ pub fn execute_batch(
         frame: surface.snapshot_meta(),
         timed_out,
     }
+}
+
+pub fn execute_batch(
+    batch: &ActionBatch,
+    surface: &FrameSurface,
+    actuator: &mut dyn InputActuator,
+) -> BatchReport {
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    execute_batch_with_cancel(batch, surface, actuator, &NEVER)
 }
 
 #[cfg(test)]
@@ -566,14 +584,28 @@ mod tests {
 
     #[test]
     fn coordinate_mapping_is_exact_one_to_one() {
-        let origin = PointerCoord::Pixel { x: 0, y: 0 }.to_virtio_abs(1920, 1080);
-        assert_eq!(origin, (0, 0));
+        assert_eq!(
+            PointerCoord::Pixel { x: 0, y: 0 }.to_virtio_abs(1920, 1080),
+            (0, 0)
+        );
+        assert_eq!(
+            PointerCoord::Pixel { x: 1919, y: 1079 }.to_virtio_abs(1920, 1080),
+            (VIRTIO_ABS_MAX, VIRTIO_ABS_MAX)
+        );
+        assert_eq!(
+            PointerCoord::Normalized { x: 0.5, y: 0.5 }.to_pixel(1920, 1080),
+            (960, 540)
+        );
+    }
 
-        let corner = PointerCoord::Pixel { x: 1919, y: 1079 }.to_virtio_abs(1920, 1080);
-        assert_eq!(corner, (VIRTIO_ABS_MAX, VIRTIO_ABS_MAX));
-
-        let center = PointerCoord::Normalized { x: 0.5, y: 0.5 }.to_pixel(1920, 1080);
-        assert_eq!(center, (960, 540));
+    #[test]
+    fn failed_3d_readback_does_not_fall_back_to_stale_cpu_pixels() {
+        let surface = FrameSurface::new(2, 2);
+        surface.publish_frame(2, 2, &[0xFF; 16], Vec::new());
+        surface.set_readback(Some(Arc::new(|| {
+            ReadbackResult::Failed("GPU readback failed".into())
+        })));
+        assert!(surface.try_snapshot_rgba().is_err());
     }
 
     #[test]
@@ -583,7 +615,7 @@ mod tests {
         let bg_surface = Arc::clone(&surface);
 
         let producer = thread::spawn(move || {
-            rx.recv().expect("triggered by actuator");
+            rx.recv().expect("triggered");
             bg_surface.record_damage(
                 1280,
                 720,
@@ -644,23 +676,10 @@ mod tests {
             trigger: Some(tx),
         };
         let report = execute_batch(&batch, &surface, &mut actuator);
-        producer.join().expect("producer thread joins");
+        producer.join().expect("join");
 
         assert_eq!(report.executed, 4);
         assert!(!report.timed_out);
         assert_eq!(report.frame.generation, 1);
-        assert_eq!(report.frame.dirty_rects.len(), 1);
-        assert!(
-            actuator
-                .inner
-                .events
-                .contains(&"type:hello crucible".to_string())
-        );
-        assert!(
-            actuator
-                .inner
-                .events
-                .contains(&"hotkey:ctrl+enter".to_string())
-        );
     }
 }

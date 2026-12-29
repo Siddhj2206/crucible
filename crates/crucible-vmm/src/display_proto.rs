@@ -1,25 +1,23 @@
 //! Crucible Native Display Protocol over `display.sock` (`AF_UNIX` `SOCK_SEQPACKET`
 //! + `SCM_RIGHTS` FD passing).
 //!
-//! - Server (VMM) -> Client (Triton GUI): versioned `ScanoutMemfd` / multi-plane
-//!   `ScanoutDmaBuf` (with crop & generation via `SCM_RIGHTS`), `Damage`,
-//!   `CursorDefine`, `CursorMove`, `Disabled`.
-//! - Client (Triton GUI) -> Server (VMM): `Key`, `MouseButton`, `MouseAbs`,
-//!   `MouseRel`, `Scroll120`, `SetDisplayInfo`.
-
-#![allow(
-    unsafe_code,
-    reason = "Audited AF_UNIX SOCK_SEQPACKET + SCM_RIGHTS sendmsg/recvmsg and epoll loop"
-)]
+//! Zero `unsafe` code: uses `rustix::net` for `SOCK_SEQPACKET` + `SCM_RIGHTS` and
+//! `vmm_sys_util::epoll::Epoll` for the 0%-idle-CPU server loop.
 
 use std::collections::VecDeque;
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::io::{self, IoSlice, IoSliceMut};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+use rustix::net::{
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
+    SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
+    accept_with, bind, connect, listen, recvmsg, sendmsg, socket_with,
+};
+use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::cua::DamageRect;
@@ -90,30 +88,21 @@ pub enum DisplayClientMsg {
 
 /// Connects to a VMM's `display.sock` as a `SOCK_SEQPACKET` client.
 pub fn connect_display_socket(path: &Path) -> io::Result<OwnedFd> {
-    // SAFETY: Standard Linux `socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)`.
-    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `raw` is a newly created valid socket fd.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let (addr, addr_len) = make_unix_addr(path)?;
-    // SAFETY: `fd` and `addr` are valid for `connect`.
-    if unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
-            addr_len,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(io::Error::from)?;
+    let addr = SocketAddrUnix::new(path)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    connect(&fd, &addr).map_err(io::Error::from)?;
     Ok(fd)
 }
 
 /// Sends a [`DisplayClientMsg`] over a `SOCK_SEQPACKET` `display.sock` fd.
-pub fn send_client_msg(fd: RawFd, msg: DisplayClientMsg) -> io::Result<()> {
+pub fn send_client_msg(fd: impl AsFd, msg: DisplayClientMsg) -> io::Result<()> {
     let mut w = PacketWriter::with_capacity(16);
     match msg {
         DisplayClientMsg::Key { evdev, pressed } => w.u8(TAG_KEY).u32(evdev).bool(pressed),
@@ -127,14 +116,14 @@ pub fn send_client_msg(fd: RawFd, msg: DisplayClientMsg) -> io::Result<()> {
             w.u8(TAG_SET_DISPLAY_INFO).u32(width).u32(height)
         }
     };
-    send_packet(fd, &w.buf, &[])
+    send_packet(fd.as_fd(), &w.buf, &[])
 }
 
 /// Receives a [`DisplayServerMsg`] (including any attached `SCM_RIGHTS` FDs).
 /// Returns `Ok(None)` on clean EOF.
-pub fn recv_server_msg(fd: RawFd) -> io::Result<Option<DisplayServerMsg>> {
+pub fn recv_server_msg(fd: impl AsFd) -> io::Result<Option<DisplayServerMsg>> {
     let mut buf = vec![0u8; MAX_PACKET_BYTES];
-    let (n, mut fds) = recv_packet(fd, &mut buf)?;
+    let (n, mut fds) = recv_packet(fd.as_fd(), &mut buf)?;
     if n == 0 {
         return Ok(None);
     }
@@ -260,14 +249,15 @@ impl DisplayServer {
             let _ = sink_w.write(1);
         });
 
-        let (stop_raw, wake_raw) = (stop_fd.as_raw_fd(), wake_fd.as_raw_fd());
+        let stop_bg = stop_fd.try_clone()?;
+        let wake_bg = Arc::clone(&wake_fd);
         let handle = thread::Builder::new()
             .name("crucible-display-srv".into())
             .spawn(move || {
                 run_display_server_loop(
                     listen_fd,
-                    wake_raw,
-                    stop_raw,
+                    wake_bg,
+                    stop_bg,
                     initial_size,
                     queue,
                     input,
@@ -297,7 +287,7 @@ impl Drop for DisplayServer {
     }
 }
 
-fn send_gpu_event(cli_fd: RawFd, ev: &GpuDisplayEvent) -> io::Result<()> {
+fn send_gpu_event(cli_fd: BorrowedFd<'_>, ev: &GpuDisplayEvent) -> io::Result<()> {
     match ev {
         GpuDisplayEvent::ScanoutMemfd {
             generation,
@@ -312,7 +302,7 @@ fn send_gpu_event(cli_fd: RawFd, ev: &GpuDisplayEvent) -> io::Result<()> {
                 .u32(*height)
                 .u32(*stride)
                 .u64(*generation);
-            send_packet(cli_fd, &w.buf, &[fd.as_raw_fd()])
+            send_packet(cli_fd, &w.buf, &[fd.as_fd()])
         }
         GpuDisplayEvent::ScanoutDmaBuf(sc) => {
             let n_planes = sc.planes.len().min(MAX_DMABUF_PLANES);
@@ -332,12 +322,12 @@ fn send_gpu_event(cli_fd: RawFd, ev: &GpuDisplayEvent) -> io::Result<()> {
                 w.u32(x).u32(y).u32(cw).u32(ch);
             }
             w.u8(n_planes as u8);
-            let mut fds = [0 as RawFd; MAX_DMABUF_PLANES];
-            for (i, p) in sc.planes[..n_planes].iter().enumerate() {
-                fds[i] = p.fd.as_raw_fd();
+            let mut fds = Vec::with_capacity(n_planes);
+            for p in &sc.planes[..n_planes] {
+                fds.push(p.fd.as_fd());
                 w.u32(p.offset).u32(p.stride);
             }
-            send_packet(cli_fd, &w.buf, &fds[..n_planes])
+            send_packet(cli_fd, &w.buf, &fds)
         }
         GpuDisplayEvent::Damage(r) => {
             let mut w = PacketWriter::with_capacity(17);
@@ -378,24 +368,19 @@ fn send_gpu_event(cli_fd: RawFd, ev: &GpuDisplayEvent) -> io::Result<()> {
 
 fn run_display_server_loop(
     listen_fd: OwnedFd,
-    wake_raw: RawFd,
-    stop_raw: RawFd,
+    wake_fd: Arc<EventFd>,
+    stop_fd: EventFd,
     initial_size: (u32, u32),
     queue: Arc<Mutex<VecDeque<GpuDisplayEvent>>>,
     input: VirtioInputMux,
     gpu: VirtioGpuHandle,
 ) {
-    // SAFETY: Standard Linux `epoll_create1(EPOLL_CLOEXEC)`.
-    let raw_ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-    if raw_ep < 0 {
+    let Ok(epoll) = Epoll::new() else {
         return;
-    }
-    // SAFETY: `raw_ep` is a valid newly created epoll fd.
-    let ep_fd = unsafe { OwnedFd::from_raw_fd(raw_ep) };
-    let ep = ep_fd.as_raw_fd();
-    let _ = epoll_add(ep, listen_fd.as_raw_fd(), EPOLL_LISTEN);
-    let _ = epoll_add(ep, wake_raw, EPOLL_EVENT_WAKE);
-    let _ = epoll_add(ep, stop_raw, EPOLL_STOP);
+    };
+    let _ = epoll_add(&epoll, listen_fd.as_raw_fd(), EPOLL_LISTEN);
+    let _ = epoll_add(&epoll, wake_fd.as_raw_fd(), EPOLL_EVENT_WAKE);
+    let _ = epoll_add(&epoll, stop_fd.as_raw_fd(), EPOLL_STOP);
 
     let mut client: Option<OwnedFd> = None;
     let mut cached_scanout: Option<GpuDisplayEvent> = None;
@@ -403,47 +388,35 @@ fn run_display_server_loop(
     let mut cached_cursor_pos: Option<GpuDisplayEvent> = None;
     let mut needs_scanout_resync = false;
     let mut scanout_size = initial_size;
-    let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+    let mut events = [EpollEvent::new(EventSet::empty(), 0); 16];
     let mut recv_buf = [0u8; 256];
 
     loop {
-        // SAFETY: `ep` is valid and `events` is a valid buffer.
-        let n = unsafe { libc::epoll_wait(ep, events.as_mut_ptr(), events.len() as i32, -1) };
-        if n < 0 {
-            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break;
-        }
-        for ev in &events[..n as usize] {
-            match ev.u64 {
+        let n = match epoll.wait(-1, &mut events) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        for ev in &events[..n] {
+            match ev.data() {
                 EPOLL_STOP => return,
                 EPOLL_LISTEN => {
-                    // SAFETY: `listen_fd` is a non-blocking listening socket.
-                    let raw_cli = unsafe {
-                        libc::accept4(
-                            listen_fd.as_raw_fd(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                        )
-                    };
-                    if raw_cli >= 0 {
-                        // SAFETY: `raw_cli` is a valid accepted socket fd.
-                        let new_cli = unsafe { OwnedFd::from_raw_fd(raw_cli) };
+                    if let Ok(new_cli) =
+                        accept_with(&listen_fd, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC)
+                    {
                         if let Some(old) = client.take() {
-                            let _ = epoll_del(ep, old.as_raw_fd());
+                            let _ = epoll_del(&epoll, old.as_raw_fd());
                             input.release_source(InputSource::Human);
                         }
-                        if epoll_add(ep, new_cli.as_raw_fd(), EPOLL_CLIENT).is_ok() {
+                        if epoll_add(&epoll, new_cli.as_raw_fd(), EPOLL_CLIENT).is_ok() {
                             needs_scanout_resync = cached_scanout
                                 .as_ref()
-                                .is_some_and(|sc| send_gpu_event(new_cli.as_raw_fd(), sc).is_err());
+                                .is_some_and(|sc| send_gpu_event(new_cli.as_fd(), sc).is_err());
                             if let Some(cur) = &cached_cursor {
-                                let _ = send_gpu_event(new_cli.as_raw_fd(), cur);
+                                let _ = send_gpu_event(new_cli.as_fd(), cur);
                             }
                             if let Some(pos) = &cached_cursor_pos {
-                                let _ = send_gpu_event(new_cli.as_raw_fd(), pos);
+                                let _ = send_gpu_event(new_cli.as_fd(), pos);
                             }
                             client = Some(new_cli);
                         }
@@ -453,7 +426,7 @@ fn run_display_server_loop(
                     let mut disconnect = false;
                     if let Some(cli) = &client {
                         loop {
-                            match recv_packet(cli.as_raw_fd(), &mut recv_buf) {
+                            match recv_packet(cli.as_fd(), &mut recv_buf) {
                                 Ok((0, _)) => {
                                     disconnect = true;
                                     break;
@@ -472,20 +445,12 @@ fn run_display_server_loop(
                         }
                     }
                     if disconnect && let Some(old) = client.take() {
-                        let _ = epoll_del(ep, old.as_raw_fd());
+                        let _ = epoll_del(&epoll, old.as_raw_fd());
                         input.release_source(InputSource::Human);
                     }
                 }
                 EPOLL_EVENT_WAKE => {
-                    let mut counter = 0u64;
-                    // SAFETY: `wake_raw` is a valid non-blocking EventFd.
-                    let _ = unsafe {
-                        libc::read(
-                            wake_raw,
-                            (&mut counter as *mut u64).cast::<libc::c_void>(),
-                            8,
-                        )
-                    };
+                    let _ = wake_fd.read();
                     let drained: Vec<GpuDisplayEvent> = queue
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -495,49 +460,49 @@ fn run_display_server_loop(
                         match &gpu_ev {
                             GpuDisplayEvent::ScanoutMemfd { width, height, .. } => {
                                 scanout_size = (*width, *height);
-                                needs_scanout_resync = client.as_ref().is_some_and(|c| {
-                                    send_gpu_event(c.as_raw_fd(), &gpu_ev).is_err()
-                                });
+                                needs_scanout_resync = client
+                                    .as_ref()
+                                    .is_some_and(|c| send_gpu_event(c.as_fd(), &gpu_ev).is_err());
                                 cached_scanout = Some(gpu_ev);
                             }
                             GpuDisplayEvent::ScanoutDmaBuf(sc) => {
                                 scanout_size = sc
                                     .crop
                                     .map_or((sc.width, sc.height), |[_, _, cw, ch]| (cw, ch));
-                                needs_scanout_resync = client.as_ref().is_some_and(|c| {
-                                    send_gpu_event(c.as_raw_fd(), &gpu_ev).is_err()
-                                });
+                                needs_scanout_resync = client
+                                    .as_ref()
+                                    .is_some_and(|c| send_gpu_event(c.as_fd(), &gpu_ev).is_err());
                                 cached_scanout = Some(gpu_ev);
                             }
                             GpuDisplayEvent::Damage(_) => {
                                 if let Some(cli) = &client {
                                     if needs_scanout_resync
                                         && let Some(sc) = &cached_scanout
-                                        && send_gpu_event(cli.as_raw_fd(), sc).is_ok()
+                                        && send_gpu_event(cli.as_fd(), sc).is_ok()
                                     {
                                         needs_scanout_resync = false;
                                     }
                                     if !needs_scanout_resync {
-                                        let _ = send_gpu_event(cli.as_raw_fd(), &gpu_ev);
+                                        let _ = send_gpu_event(cli.as_fd(), &gpu_ev);
                                     }
                                 }
                             }
                             GpuDisplayEvent::CursorDefine { .. } => {
                                 if let Some(cli) = &client {
-                                    let _ = send_gpu_event(cli.as_raw_fd(), &gpu_ev);
+                                    let _ = send_gpu_event(cli.as_fd(), &gpu_ev);
                                 }
                                 cached_cursor = Some(gpu_ev);
                             }
                             GpuDisplayEvent::CursorMove { .. } => {
                                 if let Some(cli) = &client {
-                                    let _ = send_gpu_event(cli.as_raw_fd(), &gpu_ev);
+                                    let _ = send_gpu_event(cli.as_fd(), &gpu_ev);
                                 }
                                 cached_cursor_pos = Some(gpu_ev);
                             }
                             GpuDisplayEvent::Disabled => {
                                 cached_scanout = None;
                                 if let Some(cli) = &client {
-                                    let _ = send_gpu_event(cli.as_raw_fd(), &gpu_ev);
+                                    let _ = send_gpu_event(cli.as_fd(), &gpu_ev);
                                 }
                             }
                         }
@@ -684,140 +649,55 @@ impl<'a> PacketReader<'a> {
 }
 
 fn bind_seqpacket_listener(path: &Path) -> io::Result<OwnedFd> {
-    // SAFETY: Standard Linux `socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)`.
-    let raw = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `raw` is a newly created valid socket fd.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let (addr, addr_len) = make_unix_addr(path)?;
-    // SAFETY: `fd` and `addr` are valid for `bind`.
-    if unsafe {
-        libc::bind(
-            fd.as_raw_fd(),
-            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
-            addr_len,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` is a bound Unix socket.
-    if unsafe { libc::listen(fd.as_raw_fd(), 4) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(io::Error::from)?;
+    let addr = SocketAddrUnix::new(path)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    bind(&fd, &addr).map_err(io::Error::from)?;
+    listen(&fd, 4).map_err(io::Error::from)?;
     Ok(fd)
 }
 
-fn make_unix_addr(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
-    let bytes = path.as_os_str().as_bytes();
-    // SAFETY: `libc::sockaddr_un` is a POD C struct valid when zero-initialized.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if bytes.len() >= addr.sun_path.len() {
+fn send_packet(
+    fd: BorrowedFd<'_>,
+    payload: &[u8],
+    attach_fds: &[BorrowedFd<'_>],
+) -> io::Result<()> {
+    let iov = [IoSlice::new(payload)];
+    let mut cmsg_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_DMABUF_PLANES))];
+    let mut anc = SendAncillaryBuffer::new(&mut cmsg_space);
+    if !attach_fds.is_empty() && !anc.push(SendAncillaryMessage::ScmRights(attach_fds)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Unix socket path exceeds sun_path limit",
+            "failed to encode SCM_RIGHTS control message",
         ));
     }
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (i, &b) in bytes.iter().enumerate() {
-        addr.sun_path[i] = b as libc::c_char;
-    }
-    let len =
-        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
-    Ok((addr, len))
+    sendmsg(fd, &iov, &mut anc, SendFlags::NOSIGNAL)
+        .map(|_| ())
+        .map_err(io::Error::from)
 }
 
-fn send_packet(fd: RawFd, payload: &[u8], attach_fds: &[RawFd]) -> io::Result<()> {
-    let mut iov = libc::iovec {
-        iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
-        iov_len: payload.len(),
-    };
-    let mut cmsg_space = [0u64; 8];
-    // SAFETY: `libc::msghdr` is a POD C struct valid when zero-initialized.
-    let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-    hdr.msg_iov = &mut iov;
-    hdr.msg_iovlen = 1;
-
-    if !attach_fds.is_empty() {
-        let fds_bytes = std::mem::size_of_val(attach_fds);
-        // SAFETY: `cmsg_space` (64 bytes) fits up to `MAX_DMABUF_PLANES` (4) `RawFd`s.
-        unsafe {
-            let space = libc::CMSG_SPACE(fds_bytes as u32) as usize;
-            hdr.msg_control = cmsg_space.as_mut_ptr().cast::<libc::c_void>();
-            hdr.msg_controllen = space;
-            let cmsg = libc::CMSG_FIRSTHDR(&hdr);
-            (*cmsg).cmsg_level = libc::SOL_SOCKET;
-            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes as u32) as usize;
-            std::ptr::copy_nonoverlapping(
-                attach_fds.as_ptr().cast::<u8>(),
-                libc::CMSG_DATA(cmsg),
-                fds_bytes,
-            );
-        }
-    }
-    // SAFETY: `hdr` and its buffers are valid for the duration of `sendmsg`.
-    if unsafe { libc::sendmsg(fd, &hdr, libc::MSG_NOSIGNAL) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn recv_packet(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
-        iov_len: buf.len(),
-    };
-    let mut cmsg_space = [0u64; 8];
-    // SAFETY: `libc::msghdr` is a POD C struct valid when zero-initialized.
-    let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-    hdr.msg_iov = &mut iov;
-    hdr.msg_iovlen = 1;
-    hdr.msg_control = cmsg_space.as_mut_ptr().cast::<libc::c_void>();
-    hdr.msg_controllen = std::mem::size_of_val(&cmsg_space);
-
-    // SAFETY: `hdr`, `iov`, and `cmsg_space` are valid for `recvmsg`.
-    let rc = unsafe { libc::recvmsg(fd, &mut hdr, libc::MSG_CMSG_CLOEXEC) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut received_fds = Vec::new();
-    // SAFETY: Iterating kernel-populated ancillary control messages inside `cmsg_space`.
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let data_len = (*cmsg).cmsg_len.saturating_sub(libc::CMSG_LEN(0) as usize);
-                let count = data_len / std::mem::size_of::<RawFd>();
-                let base = libc::CMSG_DATA(cmsg);
-                for i in 0..count {
-                    let mut raw_fd: RawFd = -1;
-                    std::ptr::copy_nonoverlapping(
-                        base.add(i * std::mem::size_of::<RawFd>()),
-                        (&mut raw_fd as *mut RawFd).cast::<u8>(),
-                        std::mem::size_of::<RawFd>(),
-                    );
-                    if raw_fd >= 0 {
-                        received_fds.push(OwnedFd::from_raw_fd(raw_fd));
-                    }
-                }
-            }
-            cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
-        }
-    }
-    if (hdr.msg_flags & libc::MSG_CTRUNC) != 0 {
+fn recv_packet(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+    let mut iov = [IoSliceMut::new(buf)];
+    let mut cmsg_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_DMABUF_PLANES))];
+    let mut anc = RecvAncillaryBuffer::new(&mut cmsg_space);
+    let msg = recvmsg(fd, &mut iov, &mut anc, RecvFlags::CMSG_CLOEXEC).map_err(io::Error::from)?;
+    if msg.flags.contains(ReturnFlags::CTRUNC) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "SCM_RIGHTS control message truncated",
         ));
+    }
+    let mut received_fds = Vec::new();
+    for item in anc.drain() {
+        if let RecvAncillaryMessage::ScmRights(fds) = item {
+            received_fds.extend(fds);
+        }
     }
     if received_fds.len() > MAX_DMABUF_PLANES {
         return Err(io::Error::new(
@@ -825,27 +705,23 @@ fn recv_packet(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
             format!("too many SCM_RIGHTS fds: {}", received_fds.len()),
         ));
     }
-    Ok((rc as usize, received_fds))
+    Ok((msg.bytes, received_fds))
 }
 
-fn epoll_add(ep: RawFd, fd: RawFd, token: u64) -> io::Result<()> {
-    let mut ev = libc::epoll_event {
-        events: libc::EPOLLIN as u32,
-        u64: token,
-    };
-    // SAFETY: `ep` and `fd` are valid fds.
-    if unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+fn epoll_add(epoll: &Epoll, fd: i32, token: u64) -> io::Result<()> {
+    epoll.ctl(
+        ControlOperation::Add,
+        fd,
+        EpollEvent::new(EventSet::IN, token),
+    )
 }
 
-fn epoll_del(ep: RawFd, fd: RawFd) -> io::Result<()> {
-    // SAFETY: `ep` and `fd` are valid fds.
-    if unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+fn epoll_del(epoll: &Epoll, fd: i32) -> io::Result<()> {
+    epoll.ctl(
+        ControlOperation::Delete,
+        fd,
+        EpollEvent::new(EventSet::empty(), 0),
+    )
 }
 
 #[cfg(test)]
@@ -854,13 +730,10 @@ mod tests {
     use crate::cua::FrameSurface;
     use crate::virtio::gpu::VirtioGpu;
     use crate::virtio::input::{VirtioInput, VirtioInputKind};
+    use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 
     fn test_memfd(name: &std::ffi::CStr) -> OwnedFd {
-        // SAFETY: `memfd_create` with a static C string and `MFD_CLOEXEC`.
-        let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-        assert!(raw >= 0);
-        // SAFETY: `raw` is a valid newly created memfd.
-        unsafe { OwnedFd::from_raw_fd(raw) }
+        memfd_create(name, MemfdFlags::CLOEXEC).expect("memfd_create")
     }
 
     #[test]
@@ -879,8 +752,7 @@ mod tests {
 
         let cli = connect_display_socket(&sock).unwrap();
         let mfd = test_memfd(c"test-fb");
-        // SAFETY: `mfd` is a valid memfd descriptor.
-        assert_eq!(unsafe { libc::ftruncate(mfd.as_raw_fd(), 16) }, 0);
+        ftruncate(&mfd, 16).unwrap();
 
         sink(GpuDisplayEvent::ScanoutMemfd {
             generation: 7,
@@ -890,7 +762,7 @@ mod tests {
             stride: 8,
         });
 
-        match recv_server_msg(cli.as_raw_fd()).unwrap().unwrap() {
+        match recv_server_msg(&cli).unwrap().unwrap() {
             DisplayServerMsg::ScanoutMemfd {
                 generation,
                 width,
@@ -902,7 +774,7 @@ mod tests {
         }
 
         send_client_msg(
-            cli.as_raw_fd(),
+            &cli,
             DisplayClientMsg::Key {
                 evdev: 28,
                 pressed: true,
@@ -910,7 +782,7 @@ mod tests {
         )
         .unwrap();
         send_client_msg(
-            cli.as_raw_fd(),
+            &cli,
             DisplayClientMsg::SetDisplayInfo {
                 width: 1280,
                 height: 720,
@@ -965,7 +837,7 @@ mod tests {
             height: 200,
         }));
 
-        match recv_server_msg(cli.as_raw_fd()).unwrap().unwrap() {
+        match recv_server_msg(&cli).unwrap().unwrap() {
             DisplayServerMsg::ScanoutDmaBuf(sc) => {
                 assert_eq!(sc.generation, 42);
                 assert_eq!((sc.width, sc.height), (1920, 1120));
@@ -981,7 +853,7 @@ mod tests {
             other => panic!("expected ScanoutDmaBuf, got {other:?}"),
         }
 
-        match recv_server_msg(cli.as_raw_fd()).unwrap().unwrap() {
+        match recv_server_msg(&cli).unwrap().unwrap() {
             DisplayServerMsg::Damage(rect) => {
                 assert_eq!(
                     rect,

@@ -385,14 +385,14 @@ fn run_native_display_thread(
                         DisplayClientMsg::SetDisplayInfo { width, height }
                     }
                 };
-                if send_client_msg(sock.as_raw_fd(), wire).is_err() {
+                if send_client_msg(&sock, wire).is_err() {
                     return Ok(());
                 }
             }
         }
 
         if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-            match recv_server_msg(sock.as_raw_fd()) {
+            match recv_server_msg(&sock) {
                 Ok(None) => return Ok(()),
                 Ok(Some(msg)) => match msg {
                     DisplayServerMsg::ScanoutMemfd {

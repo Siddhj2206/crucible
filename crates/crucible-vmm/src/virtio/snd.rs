@@ -1,21 +1,28 @@
 //! Modern VirtIO 1.2 Sound Device (`virtio-snd`, device ID 25) wired to host PipeWire.
 //!
-//! Exposes a stereo PCM playback stream (`44100 Hz` / `48000 Hz`, `S16_LE` / `FLOAT32`,
-//! 1–2 channels) backed by an on-demand PipeWire `pw-cat --playback --raw` helper tied to
-//! the VMM lifecycle via `PR_SET_PDEATHSIG(SIGTERM)` (0% idle CPU when no audio stream is
-//! active, and graceful null-sink fallback in headless environments).
-
-#![allow(
-    unsafe_code,
-    reason = "Audited PR_SET_PDEATHSIG in pre_exec and O_NONBLOCK on PipeWire stdin pipe"
-)]
+//! Zero `unsafe` code:
+//! - Guest PCM buffers enqueue into a bounded ring buffer (`AudioRing`) without blocking
+//!   the device worker.
+//! - A dedicated PipeWire playback thread drains the ring into `pw-cat --playback --raw`
+//!   using blocking pipe writes, so PipeWire's actual host clock drives `consumed_bytes`
+//!   accounting and wakes the worker via an `EventFd` to complete guest `txq` descriptors.
+//! - Falls back cleanly to `rustix::time` `timerfd` pacing in headless environments
+//!   without PipeWire (0% idle CPU when no stream is running).
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::process::CommandExt;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use rustix::time::{
+    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
+    timerfd_settime,
+};
+use vmm_sys_util::eventfd::EventFd;
 
 use crate::error::Result;
 use crate::memory::DmaMemory;
@@ -24,7 +31,6 @@ use crate::virtio::{
     VirtioDevice, write_to_descs,
 };
 
-// VirtIO-SND control request codes (VirtIO 1.2 §5.14.6)
 const VIRTIO_SND_R_JACK_INFO: u32 = 0x0001;
 const VIRTIO_SND_R_PCM_INFO: u32 = 0x0100;
 const VIRTIO_SND_R_PCM_SET_PARAMS: u32 = 0x0101;
@@ -34,24 +40,16 @@ const VIRTIO_SND_R_PCM_START: u32 = 0x0104;
 const VIRTIO_SND_R_PCM_STOP: u32 = 0x0105;
 const VIRTIO_SND_R_CHMAP_INFO: u32 = 0x0200;
 
-// VirtIO-SND status codes
 const VIRTIO_SND_S_OK: u32 = 0x8000;
 const VIRTIO_SND_S_BAD_MSG: u32 = 0x8001;
 const VIRTIO_SND_S_NOT_SUPP: u32 = 0x8002;
 const VIRTIO_SND_S_IO_ERR: u32 = 0x8003;
 
-// Stream direction
 const VIRTIO_SND_D_OUTPUT: u8 = 0;
-
-// PCM sample formats (VirtIO 1.2 §5.14.6.6.2.1)
 const VIRTIO_SND_PCM_FMT_S16: u8 = 5;
 const VIRTIO_SND_PCM_FMT_FLOAT: u8 = 17;
-
-// PCM sample rates (VirtIO 1.2 §5.14.6.6.2.1)
 const VIRTIO_SND_PCM_RATE_44100: u8 = 6;
 const VIRTIO_SND_PCM_RATE_48000: u8 = 7;
-
-// Channel positions (VirtIO 1.2 §5.14.6.8)
 const VIRTIO_SND_CHMAP_FL: u8 = 3;
 const VIRTIO_SND_CHMAP_FR: u8 = 4;
 
@@ -59,6 +57,9 @@ const SUPPORTED_FORMATS: u64 =
     (1u64 << VIRTIO_SND_PCM_FMT_S16) | (1u64 << VIRTIO_SND_PCM_FMT_FLOAT);
 const SUPPORTED_RATES: u64 =
     (1u64 << VIRTIO_SND_PCM_RATE_44100) | (1u64 << VIRTIO_SND_PCM_RATE_48000);
+
+/// Bounded ring capacity (~1.3 seconds at 48 kHz stereo S16).
+const AUDIO_RING_CAPACITY_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamState {
@@ -120,7 +121,188 @@ impl PcmParams {
     }
 }
 
+/// Live audio telemetry exposed for diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioMetrics {
+    pub consumed_bytes: u64,
+    pub queued_bytes: usize,
+    pub overruns: u64,
+    pub underruns: u64,
+}
+
+struct RingInner {
+    buf: VecDeque<u8>,
+    closed: bool,
+    overruns: u64,
+    underruns: u64,
+}
+
+struct AudioRing {
+    inner: Mutex<RingInner>,
+    has_data: Condvar,
+    consumed_bytes: AtomicU64,
+}
+
+impl AudioRing {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(RingInner {
+                buf: VecDeque::with_capacity(AUDIO_RING_CAPACITY_BYTES.min(32_768)),
+                closed: false,
+                overruns: 0,
+                underruns: 0,
+            }),
+            has_data: Condvar::new(),
+            consumed_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Appends PCM bytes into the bounded ring without blocking.
+    /// Returns the number of bytes accepted (dropping oldest if full).
+    fn push(&self, data: &[u8]) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || data.is_empty() {
+            return 0;
+        }
+        if data.len() >= AUDIO_RING_CAPACITY_BYTES {
+            let tail = &data[data.len() - AUDIO_RING_CAPACITY_BYTES..];
+            guard.buf.clear();
+            guard.buf.extend(tail);
+            guard.overruns = guard.overruns.saturating_add(1);
+            self.has_data.notify_one();
+            return tail.len();
+        }
+        let overflow = guard
+            .buf
+            .len()
+            .saturating_add(data.len())
+            .saturating_sub(AUDIO_RING_CAPACITY_BYTES);
+        if overflow > 0 {
+            guard.buf.drain(..overflow);
+            guard.overruns = guard.overruns.saturating_add(1);
+        }
+        guard.buf.extend(data);
+        self.has_data.notify_one();
+        data.len()
+    }
+
+    /// Blocks until at least one byte is available or the ring is closed.
+    fn pop_chunk(&self, dst: &mut Vec<u8>, max_bytes: usize) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.buf.is_empty() && !guard.closed {
+            guard.underruns = guard.underruns.saturating_add(1);
+            while guard.buf.is_empty() && !guard.closed {
+                guard = self.has_data.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        if guard.buf.is_empty() {
+            return false;
+        }
+        let n = guard.buf.len().min(max_bytes);
+        dst.clear();
+        dst.extend(guard.buf.drain(..n));
+        true
+    }
+
+    fn close(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        guard.buf.clear();
+        self.has_data.notify_all();
+    }
+
+    fn metrics(&self) -> AudioMetrics {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        AudioMetrics {
+            consumed_bytes: self.consumed_bytes.load(Ordering::Acquire),
+            queued_bytes: guard.buf.len(),
+            overruns: guard.overruns,
+            underruns: guard.underruns,
+        }
+    }
+}
+
+struct PipeWireSink {
+    ring: Arc<AudioRing>,
+    writer_thread: Option<JoinHandle<()>>,
+    child: Child,
+}
+
+impl PipeWireSink {
+    fn spawn(params: PcmParams, stream_name: &str, wake_fd: Arc<EventFd>) -> Option<Self> {
+        let mut child = Command::new("pw-cat")
+            .args([
+                "--playback",
+                "--raw",
+                "--rate",
+                &params.sample_rate_hz().to_string(),
+                "--channels",
+                &params.channels.to_string(),
+                "--format",
+                params.pw_format(),
+                "--media-name",
+                stream_name,
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let mut stdin: ChildStdin = child.stdin.take()?;
+        let ring = Arc::new(AudioRing::new());
+        let ring_bg = Arc::clone(&ring);
+        let chunk_max = (params.period_bytes as usize).clamp(1024, 16_384);
+
+        let writer_thread = thread::Builder::new()
+            .name("crucible-snd-pw".into())
+            .spawn(move || {
+                let mut chunk = Vec::with_capacity(chunk_max);
+                while ring_bg.pop_chunk(&mut chunk, chunk_max) {
+                    if stdin.write_all(&chunk).is_err() {
+                        break;
+                    }
+                    ring_bg
+                        .consumed_bytes
+                        .fetch_add(chunk.len() as u64, Ordering::Release);
+                    let _ = wake_fd.write(1);
+                }
+                // Dropping `stdin` closes the pipe, sending EOF to `pw-cat`.
+            })
+            .ok()?;
+
+        Some(Self {
+            ring,
+            writer_thread: Some(writer_thread),
+            child,
+        })
+    }
+
+    fn push_pcm(&self, data: &[u8]) -> usize {
+        self.ring.push(data)
+    }
+
+    fn consumed_bytes(&self) -> u64 {
+        self.ring.consumed_bytes.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for PipeWireSink {
+    fn drop(&mut self) {
+        self.ring.close();
+        let _ = self.child.kill();
+        if let Some(h) = self.writer_thread.take() {
+            let _ = h.join();
+        }
+        let _ = self.child.wait();
+    }
+}
+
 struct PendingTx {
+    /// Target byte offset in the active PipeWire stream (if PipeWire-paced).
+    complete_at_byte: Option<u64>,
+    /// Fallback wall-clock deadline (used when no host PipeWire sink is attached).
     due: Instant,
     head: u16,
     resp_descs: Vec<ValidatedDesc>,
@@ -128,132 +310,43 @@ struct PendingTx {
 }
 
 fn create_timerfd() -> Option<OwnedFd> {
-    // SAFETY: Standard Linux `timerfd_create` with monotonic clock + non-blocking/cloexec.
-    let raw = unsafe {
-        libc::timerfd_create(
-            libc::CLOCK_MONOTONIC,
-            libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
-        )
-    };
-    if raw < 0 {
-        None
-    } else {
-        // SAFETY: `raw` is a newly created valid timerfd.
-        Some(unsafe { OwnedFd::from_raw_fd(raw) })
-    }
+    timerfd_create(
+        TimerfdClockId::Monotonic,
+        TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC,
+    )
+    .ok()
 }
 
 fn arm_timerfd(fd: &OwnedFd, delay: Option<Duration>) {
-    let its = match delay {
+    let it_value = match delay {
         Some(d) => {
             let ns = d.as_nanos().max(1);
-            libc::itimerspec {
-                it_interval: libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                },
-                it_value: libc::timespec {
-                    tv_sec: (ns / 1_000_000_000) as libc::time_t,
-                    tv_nsec: (ns % 1_000_000_000) as libc::c_long,
-                },
+            Timespec {
+                tv_sec: (ns / 1_000_000_000) as i64,
+                tv_nsec: (ns % 1_000_000_000) as i64,
             }
         }
-        None => libc::itimerspec {
-            it_interval: libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            },
-            it_value: libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            },
+        None => Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
         },
     };
-    // SAFETY: `fd` is a valid timerfd and `its` is a valid `itimerspec`.
-    unsafe {
-        let _ = libc::timerfd_settime(fd.as_raw_fd(), 0, &its, std::ptr::null_mut());
-    }
+    let its = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value,
+    };
+    let _ = timerfd_settime(fd, TimerfdTimerFlags::empty(), &its);
 }
 
 fn drain_timerfd(fd: &OwnedFd) {
-    let mut expirations = 0u64;
-    // SAFETY: `fd` is a valid non-blocking timerfd; `expirations` is 8 bytes.
-    unsafe {
-        let _ = libc::read(
-            fd.as_raw_fd(),
-            (&mut expirations as *mut u64).cast::<libc::c_void>(),
-            8,
-        );
-    }
+    let mut buf = [0u8; 8];
+    let _ = rustix::io::read(fd, &mut buf);
 }
 
-struct PipeWireSink {
-    child: Child,
-    stdin: ChildStdin,
-}
-
-impl PipeWireSink {
-    fn spawn(params: PcmParams, stream_name: &str) -> Option<Self> {
-        let parent_pid = std::process::id();
-        let mut cmd = Command::new("pw-cat");
-        cmd.args([
-            "--playback",
-            "--raw",
-            "--rate",
-            &params.sample_rate_hz().to_string(),
-            "--channels",
-            &params.channels.to_string(),
-            "--format",
-            params.pw_format(),
-            "--media-name",
-            stream_name,
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-        // SAFETY: `pre_exec` only calls async-signal-safe `prctl`, `getppid`, and `_exit`.
-        unsafe {
-            cmd.pre_exec(move || {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                if libc::getppid() as u32 != parent_pid {
-                    libc::_exit(0);
-                }
-                Ok(())
-            });
-        }
-
-        let mut child = cmd.spawn().ok()?;
-        let stdin = child.stdin.take()?;
-
-        // Set O_NONBLOCK so a stalled PipeWire graph can never block the virtio-snd worker.
-        let fd = stdin.as_raw_fd();
-        // SAFETY: `fd` is a valid pipe file descriptor owned by `stdin`.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags >= 0 {
-                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
-
-        Some(Self { child, stdin })
-    }
-
-    fn write_pcm(&mut self, data: &[u8]) {
-        // Best-effort non-blocking write; drop excess frames on EAGAIN to keep guest timing smooth.
-        let _ = self.stdin.write(data);
-    }
-}
-
-impl Drop for PipeWireSink {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Modern VirtIO 1.2 Sound Device (`virtio-snd`) with host PipeWire playback.
+/// Modern VirtIO 1.2 Sound Device (`virtio-snd`) with bounded-ring host PipeWire playback.
 pub struct VirtioSnd {
     stream_name: String,
     enable_host_pipewire: bool,
@@ -261,6 +354,8 @@ pub struct VirtioSnd {
     state: StreamState,
     params: PcmParams,
     sink: Option<PipeWireSink>,
+    submitted_bytes: u64,
+    wake_fd: Arc<EventFd>,
     timer_fd: Option<OwnedFd>,
     pending_tx: VecDeque<PendingTx>,
     next_tx_due: Option<Instant>,
@@ -272,6 +367,10 @@ impl VirtioSnd {
             Some(name) if !name.is_empty() => format!("Crucible ({name})"),
             _ => "Crucible VM".to_owned(),
         };
+        let wake_fd = Arc::new(
+            EventFd::new(libc::EFD_NONBLOCK)
+                .unwrap_or_else(|e| panic!("virtio-snd eventfd creation failed: {e}")),
+        );
         Self {
             stream_name,
             enable_host_pipewire: true,
@@ -279,6 +378,8 @@ impl VirtioSnd {
             state: StreamState::Idle,
             params: PcmParams::default(),
             sink: None,
+            submitted_bytes: 0,
+            wake_fd,
             timer_fd: create_timerfd(),
             pending_tx: VecDeque::new(),
             next_tx_due: None,
@@ -288,6 +389,7 @@ impl VirtioSnd {
     /// Creates a `VirtioSnd` backed by a silent null sink (for deterministic unit tests).
     #[cfg(test)]
     pub fn new_null() -> Self {
+        let wake_fd = Arc::new(EventFd::new(libc::EFD_NONBLOCK).expect("eventfd"));
         Self {
             stream_name: "Crucible Test".to_owned(),
             enable_host_pipewire: false,
@@ -295,9 +397,26 @@ impl VirtioSnd {
             state: StreamState::Idle,
             params: PcmParams::default(),
             sink: None,
+            submitted_bytes: 0,
+            wake_fd,
             timer_fd: None,
             pending_tx: VecDeque::new(),
             next_tx_due: None,
+        }
+    }
+
+    /// Returns live ring/consumption metrics for the active playback stream.
+    pub fn metrics(&self) -> AudioMetrics {
+        self.sink
+            .as_ref()
+            .map_or_else(AudioMetrics::default, |s| s.ring.metrics())
+    }
+
+    fn ensure_sink(&mut self) {
+        if self.enable_host_pipewire && self.sink.is_none() {
+            self.submitted_bytes = 0;
+            self.sink =
+                PipeWireSink::spawn(self.params, &self.stream_name, Arc::clone(&self.wake_fd));
         }
     }
 
@@ -305,6 +424,8 @@ impl VirtioSnd {
         let Some(tfd) = &self.timer_fd else {
             return;
         };
+        // Only arm fallback timerfd for completions that aren't purely PipeWire-clocked,
+        // or as a safety backstop (200ms) if the PipeWire graph stalls.
         if let Some(front) = self.pending_tx.front() {
             let delay = front.due.saturating_duration_since(Instant::now());
             arm_timerfd(tfd, Some(delay.max(Duration::from_micros(50))));
@@ -315,9 +436,16 @@ impl VirtioSnd {
 
     fn flush_due_tx(&mut self, txq: &mut VirtQueue, mem: &DmaMemory, force_all: bool) -> bool {
         let now = Instant::now();
+        let consumed = self.sink.as_ref().map(PipeWireSink::consumed_bytes);
         let mut completed = false;
         while let Some(front) = self.pending_tx.front() {
-            if !force_all && front.due > now {
+            let ready = force_all
+                || front.due <= now
+                || match (front.complete_at_byte, consumed) {
+                    (Some(target), Some(done)) => done >= target,
+                    _ => false,
+                };
+            if !ready {
                 break;
             }
             if let Some(done) = self.pending_tx.pop_front() {
@@ -350,14 +478,6 @@ impl VirtioSnd {
                 }
                 let mut resp = vec![0u8; 4 + size];
                 resp[0..4].copy_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
-                // virtio_snd_pcm_info (32 bytes):
-                // [0..4]   hdr.hda_fn_nid = 0
-                // [4..8]   features = 0
-                // [8..16]  formats
-                // [16..24] rates
-                // [24]     direction = OUTPUT (0)
-                // [25]     channels_min = 1
-                // [26]     channels_max = 2
                 let info = &mut resp[4..4 + 32];
                 info[8..16].copy_from_slice(&SUPPORTED_FORMATS.to_le_bytes());
                 info[16..24].copy_from_slice(&SUPPORTED_RATES.to_le_bytes());
@@ -378,8 +498,7 @@ impl VirtioSnd {
                 let fmt_ok = format == VIRTIO_SND_PCM_FMT_S16 || format == VIRTIO_SND_PCM_FMT_FLOAT;
                 let rate_ok =
                     rate == VIRTIO_SND_PCM_RATE_44100 || rate == VIRTIO_SND_PCM_RATE_48000;
-                let ch_ok = (1..=2).contains(&channels);
-                if !fmt_ok || !rate_ok || !ch_ok {
+                if !fmt_ok || !rate_ok || !(1..=2).contains(&channels) {
                     return VIRTIO_SND_S_NOT_SUPP.to_le_bytes().to_vec();
                 }
                 self.params = PcmParams {
@@ -389,45 +508,39 @@ impl VirtioSnd {
                     period_bytes: period_bytes.max(256),
                 };
                 self.sink = None;
+                self.submitted_bytes = 0;
                 self.state = StreamState::Idle;
                 VIRTIO_SND_S_OK.to_le_bytes().to_vec()
             }
             VIRTIO_SND_R_PCM_PREPARE if req.len() >= 8 => {
-                let stream_id = read_u32_le(req, 4);
-                if stream_id != 0 {
+                if read_u32_le(req, 4) != 0 {
                     return VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec();
                 }
-                if self.enable_host_pipewire && self.sink.is_none() {
-                    self.sink = PipeWireSink::spawn(self.params, &self.stream_name);
-                }
+                self.ensure_sink();
                 self.state = StreamState::Prepared;
                 VIRTIO_SND_S_OK.to_le_bytes().to_vec()
             }
             VIRTIO_SND_R_PCM_START if req.len() >= 8 => {
-                let stream_id = read_u32_le(req, 4);
-                if stream_id != 0 {
+                if read_u32_le(req, 4) != 0 {
                     return VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec();
                 }
-                if self.enable_host_pipewire && self.sink.is_none() {
-                    self.sink = PipeWireSink::spawn(self.params, &self.stream_name);
-                }
+                self.ensure_sink();
                 self.state = StreamState::Running;
                 VIRTIO_SND_S_OK.to_le_bytes().to_vec()
             }
             VIRTIO_SND_R_PCM_STOP if req.len() >= 8 => {
-                let stream_id = read_u32_le(req, 4);
-                if stream_id != 0 {
+                if read_u32_le(req, 4) != 0 {
                     return VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec();
                 }
                 self.state = StreamState::Prepared;
                 VIRTIO_SND_S_OK.to_le_bytes().to_vec()
             }
             VIRTIO_SND_R_PCM_RELEASE if req.len() >= 8 => {
-                let stream_id = read_u32_le(req, 4);
-                if stream_id != 0 {
+                if read_u32_le(req, 4) != 0 {
                     return VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec();
                 }
                 self.sink = None;
+                self.submitted_bytes = 0;
                 self.state = StreamState::Idle;
                 VIRTIO_SND_S_OK.to_le_bytes().to_vec()
             }
@@ -440,11 +553,6 @@ impl VirtioSnd {
                 }
                 let mut resp = vec![0u8; 4 + size];
                 resp[0..4].copy_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
-                // virtio_snd_chmap_info (24 bytes):
-                // [0..4]  hdr.hda_fn_nid = 0
-                // [4]     direction = OUTPUT (0)
-                // [5]     channels = 2
-                // [6..24] positions[18] = [FL, FR, ...]
                 let info = &mut resp[4..4 + 24];
                 info[4] = VIRTIO_SND_D_OUTPUT;
                 info[5] = 2;
@@ -467,7 +575,6 @@ impl VirtioDevice for VirtioSnd {
     }
 
     fn queue_max_sizes(&self) -> &[u16] {
-        // 0: controlq, 1: eventq, 2: txq, 3: rxq
         &[64, 64, 128, 64]
     }
 
@@ -484,6 +591,7 @@ impl VirtioDevice for VirtioSnd {
 
     fn reset(&mut self) {
         self.sink = None;
+        self.submitted_bytes = 0;
         self.state = StreamState::Idle;
         self.params = PcmParams::default();
         self.pending_tx.clear();
@@ -491,6 +599,10 @@ impl VirtioDevice for VirtioSnd {
         if let Some(tfd) = &self.timer_fd {
             arm_timerfd(tfd, None);
         }
+    }
+
+    fn host_wake_fd(&self) -> Option<RawFd> {
+        Some(self.wake_fd.as_raw_fd())
     }
 
     fn extra_poll_fds(&self) -> Vec<RawFd> {
@@ -506,6 +618,7 @@ impl VirtioDevice for VirtioSnd {
         queues: &mut [VirtQueue],
         mem: &DmaMemory,
     ) -> Result<HostEventWake> {
+        let _ = self.wake_fd.read();
         if let Some(tfd) = &self.timer_fd {
             drain_timerfd(tfd);
         }
@@ -524,7 +637,6 @@ impl VirtioDevice for VirtioSnd {
         queue: &mut VirtQueue,
         mem: &DmaMemory,
     ) -> Result<bool> {
-        // eventq (1) and rxq (3) hold guest-supplied buffers until an event/capture occurs.
         if queue_idx == 1 || queue_idx == 3 {
             return Ok(false);
         }
@@ -547,14 +659,16 @@ impl VirtioDevice for VirtioSnd {
             let resp_descs = chain.writable;
 
             if queue_idx == 2 {
-                // txq: virtio_snd_pcm_xfer (4 bytes stream_id) + PCM payload
                 let pcm_bytes = req_buf.len().saturating_sub(4);
+                let mut complete_at_byte = None;
                 let status = if req_buf.len() >= 4 && read_u32_le(&req_buf, 0) == 0 {
                     if self.state == StreamState::Running
-                        && let Some(sink) = &mut self.sink
+                        && let Some(sink) = &self.sink
                         && pcm_bytes > 0
                     {
-                        sink.write_pcm(&req_buf[4..]);
+                        let accepted = sink.push_pcm(&req_buf[4..]);
+                        self.submitted_bytes = self.submitted_bytes.saturating_add(accepted as u64);
+                        complete_at_byte = Some(self.submitted_bytes);
                     }
                     VIRTIO_SND_S_OK
                 } else {
@@ -564,8 +678,6 @@ impl VirtioDevice for VirtioSnd {
                 st[0..4].copy_from_slice(&status.to_le_bytes());
                 st[4..8].copy_from_slice(&self.params.period_bytes.to_le_bytes());
 
-                // Pace TX period completions at real audio sample rate using `timerfd`
-                // so guest ALSA/PipeWire doesn't spin in a tight zero-latency refill loop.
                 if self.pace_tx
                     && self.timer_fd.is_some()
                     && self.state == StreamState::Running
@@ -575,9 +687,17 @@ impl VirtioDevice for VirtioSnd {
                     let period = self.params.duration_for_bytes(pcm_bytes);
                     let now = Instant::now();
                     let base = self.next_tx_due.map_or(now, |prev| prev.max(now));
-                    let due = base + period;
-                    self.next_tx_due = Some(due);
+                    // When PipeWire-clocked, `due` acts as a generous backstop (4x period)
+                    // so normal completion is driven by PipeWire's actual consumption clock.
+                    let deadline_step = if complete_at_byte.is_some() {
+                        period.saturating_mul(4).max(Duration::from_millis(40))
+                    } else {
+                        period
+                    };
+                    let due = base + deadline_step;
+                    self.next_tx_due = Some(base + period);
                     self.pending_tx.push_back(PendingTx {
+                        complete_at_byte,
                         due,
                         head,
                         resp_descs,
@@ -598,7 +718,6 @@ impl VirtioDevice for VirtioSnd {
                 0 => self.handle_control(&req_buf),
                 _ => VIRTIO_SND_S_NOT_SUPP.to_le_bytes().to_vec(),
             };
-
             let written = write_to_descs(&resp_descs, &resp, mem).unwrap_or(0);
             if queue.push_used(mem, head, written)? {
                 notified = true;
@@ -620,17 +739,14 @@ mod tests {
     fn virtio_snd_control_lifecycle_and_chmap_work() {
         let mut snd = VirtioSnd::new_null();
 
-        // Query config: 0 jacks, 1 stream, 1 chmap.
         let mut cfg = [0u8; 12];
         snd.config_read(0, &mut cfg);
         assert_eq!(read_u32_le(&cfg, 0), 0);
         assert_eq!(read_u32_le(&cfg, 4), 1);
         assert_eq!(read_u32_le(&cfg, 8), 1);
 
-        // PCM_INFO
         let mut req = [0u8; 16];
         req[0..4].copy_from_slice(&VIRTIO_SND_R_PCM_INFO.to_le_bytes());
-        req[4..8].copy_from_slice(&0u32.to_le_bytes());
         req[8..12].copy_from_slice(&1u32.to_le_bytes());
         req[12..16].copy_from_slice(&32u32.to_le_bytes());
         let resp = snd.handle_control(&req);
@@ -638,7 +754,6 @@ mod tests {
         assert_eq!(resp[4 + 24], VIRTIO_SND_D_OUTPUT);
         assert_eq!(resp[4 + 26], 2);
 
-        // PCM_SET_PARAMS -> PREPARE -> START -> STOP -> RELEASE
         let mut set_p = [0u8; 24];
         set_p[0..4].copy_from_slice(&VIRTIO_SND_R_PCM_SET_PARAMS.to_le_bytes());
         set_p[12..16].copy_from_slice(&4096u32.to_le_bytes());
@@ -658,7 +773,6 @@ mod tests {
             assert_eq!(read_u32_le(&snd.handle_control(&c), 0), VIRTIO_SND_S_OK);
         }
 
-        // CHMAP_INFO
         let mut ch = [0u8; 16];
         ch[0..4].copy_from_slice(&VIRTIO_SND_R_CHMAP_INFO.to_le_bytes());
         ch[8..12].copy_from_slice(&1u32.to_le_bytes());
@@ -673,14 +787,25 @@ mod tests {
     #[test]
     fn virtio_snd_rejects_oversized_control_response_sizes() {
         let mut snd = VirtioSnd::new_null();
-
         for cmd in [VIRTIO_SND_R_PCM_INFO, VIRTIO_SND_R_CHMAP_INFO] {
             let mut req = [0u8; 16];
             req[0..4].copy_from_slice(&cmd.to_le_bytes());
             req[8..12].copy_from_slice(&1u32.to_le_bytes());
             req[12..16].copy_from_slice(&(u32::MAX - 8).to_le_bytes());
-            let resp = snd.handle_control(&req);
-            assert_eq!(read_u32_le(&resp, 0), VIRTIO_SND_S_BAD_MSG);
+            assert_eq!(
+                read_u32_le(&snd.handle_control(&req), 0),
+                VIRTIO_SND_S_BAD_MSG
+            );
         }
+    }
+
+    #[test]
+    fn audio_ring_bounds_capacity_and_counts_overruns() {
+        let ring = AudioRing::new();
+        let big = vec![0x42u8; AUDIO_RING_CAPACITY_BYTES + 128];
+        ring.push(&big);
+        let m = ring.metrics();
+        assert_eq!(m.queued_bytes, AUDIO_RING_CAPACITY_BYTES);
+        assert_eq!(m.overruns, 1);
     }
 }

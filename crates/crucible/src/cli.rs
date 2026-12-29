@@ -1622,7 +1622,9 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
     // (flushing pflash NVRAM and sending swtpm PTM_SHUTDOWN) with 0% idle CPU.
     let rt_handle = crucible_vmm::VmmRuntimeHandle::new();
     spawn_vmm_signal_watcher(rt_handle.clone());
-    spawn_vmm_control_server(runtime.vmm_socket(), rt_handle.clone())?;
+    let handshake_slot: std::sync::Arc<std::sync::Mutex<Option<crucible_core::VmmHandshake>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut ctl_started = false;
 
     if env::var_os("CRUCIBLE_SERIAL_STDERR").is_some() {
         let serial_ctl = rt_handle.clone();
@@ -1644,18 +1646,45 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
         if generation > 1 {
             tracing::info!(vm = %args.vm, generation, "guest requested reset; rebooted native VMM");
         }
+        let graphics_backend = if machine.has_venus() {
+            crucible_core::GraphicsBackend::Venus
+        } else if machine.has_3d() {
+            crucible_core::GraphicsBackend::Virgl
+        } else {
+            crucible_core::GraphicsBackend::Safe2d
+        };
+        let mut degraded = Vec::new();
+        if spec.enable_3d && !machine.has_3d() {
+            degraded.push("3D acceleration unavailable; fell back to Safe2d".to_owned());
+        } else if spec.enable_3d && spec.allow_venus && !machine.has_venus() {
+            degraded.push("Vulkan Venus unavailable; fell back to Virgl".to_owned());
+        }
+        let hs = crucible_core::VmmHandshake {
+            generation,
+            graphics_backend,
+            dmabuf: machine.has_3d(),
+            secure_boot: spec.enable_smm,
+            tpm: spec.tpm_socket.is_some(),
+            networking: spec.vhost_net_socket.is_some(),
+            vsock: spec.vsock_cid.is_some(),
+            degraded,
+        };
+        *handshake_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(hs.clone());
+        if !ctl_started {
+            if let Err(err) = spawn_vmm_control_server(
+                runtime.vmm_socket(),
+                rt_handle.clone(),
+                std::sync::Arc::clone(&handshake_slot),
+            ) {
+                tracing::error!(vm = %args.vm, "failed to bind vmm.sock: {err}");
+            }
+            ctl_started = true;
+        }
         // When launched directly (not via `VmSupervisor`), publish RuntimeState so Triton GUI's
         // `ViewportManager` discovers and attaches to `display.sock`.
         if !args.supervised
             && let Ok(self_id) = crucible_core::ProcessIdentity::capture(std::process::id())
         {
-            let graphics_backend = if machine.has_venus() {
-                crucible_core::GraphicsBackend::Venus
-            } else if machine.has_3d() {
-                crucible_core::GraphicsBackend::Virgl
-            } else {
-                crucible_core::GraphicsBackend::Safe2d
-            };
             let rt_state = RuntimeState {
                 vm_name: args.vm.clone(),
                 vmm: self_id,
@@ -1668,6 +1697,7 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
                 secure_boot: spec.enable_smm,
                 tpm: spec.tpm_socket.is_some(),
                 graphics_backend,
+                capabilities: Some(hs),
             };
             let _ = rt_state.save(&runtime);
         }
@@ -1684,11 +1714,12 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
     Ok(exit_code::OK)
 }
 
-/// Spawns a 0%-idle-CPU multi-client `vmm.sock` control listener (`ping`, `powerdown`,
-/// `reset`, `quit`, `pause`, `resume`) backed by [`crucible_vmm::VmmRuntimeHandle`].
+/// Spawns a 0%-idle-CPU multi-client `vmm.sock` control listener (`ping`, `capabilities`,
+/// `powerdown`, `reset`, `quit`, `pause`, `resume`) backed by [`crucible_vmm::VmmRuntimeHandle`].
 fn spawn_vmm_control_server(
     sock_path: PathBuf,
     rt_handle: crucible_vmm::VmmRuntimeHandle,
+    handshake: std::sync::Arc<std::sync::Mutex<Option<crucible_core::VmmHandshake>>>,
 ) -> crucible_core::Result<()> {
     use std::io::{BufRead, BufReader, Write as _};
     use std::os::unix::net::UnixListener;
@@ -1705,28 +1736,35 @@ fn spawn_vmm_control_server(
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() {
                     let resp = match line.trim() {
-                        "ping" => "ok\n",
+                        "ping" => "ok\n".to_owned(),
+                        "capabilities" => {
+                            let guard = handshake.lock().unwrap_or_else(|e| e.into_inner());
+                            match guard.as_ref().and_then(|h| serde_json::to_string(h).ok()) {
+                                Some(json) => format!("{json}\n"),
+                                None => "err not ready\n".to_owned(),
+                            }
+                        }
                         "powerdown" => {
                             rt_handle.request_power_button();
-                            "ok\n"
+                            "ok\n".to_owned()
                         }
                         "reset" => {
                             rt_handle.request_reset();
-                            "ok\n"
+                            "ok\n".to_owned()
                         }
                         "quit" => {
                             rt_handle.request_shutdown();
-                            "ok\n"
+                            "ok\n".to_owned()
                         }
                         "pause" => match rt_handle.pause() {
-                            Ok(()) => "ok\n",
-                            Err(_) => "err pause failed\n",
+                            Ok(()) => "ok\n".to_owned(),
+                            Err(_) => "err pause failed\n".to_owned(),
                         },
                         "resume" => {
                             rt_handle.resume();
-                            "ok\n"
+                            "ok\n".to_owned()
                         }
-                        _ => "err unknown command\n",
+                        _ => "err unknown command\n".to_owned(),
                     };
                     let mut stream = reader.into_inner();
                     let _ = stream.write_all(resp.as_bytes());

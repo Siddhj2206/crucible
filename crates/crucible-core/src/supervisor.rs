@@ -104,6 +104,28 @@ impl VmLifecycleLock {
     }
 }
 
+/// Structured startup capability handshake reported by `crucible-vmm` over `vmm.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmmHandshake {
+    /// VM boot generation (1 on initial boot, incremented on each guest reset).
+    pub generation: u64,
+    /// Actual graphics backend initialized by `crucible-vmm` (not a host-probe guess).
+    pub graphics_backend: GraphicsBackend,
+    /// Whether zero-copy DMA-BUF export is active.
+    pub dmabuf: bool,
+    /// Whether UEFI Secure Boot / SMM is active.
+    pub secure_boot: bool,
+    /// Whether TPM 2.0 (`swtpm` + CRB) is active.
+    pub tpm: bool,
+    /// Whether vhost-user networking (`passt`) is attached.
+    pub networking: bool,
+    /// Whether host↔guest `vhost-vsock` is attached.
+    pub vsock: bool,
+    /// Any requested features that degraded during initialization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<String>,
+}
+
 /// Persisted runtime state written to `<state_dir>/<name>/state.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeState {
@@ -133,8 +155,11 @@ pub struct RuntimeState {
     /// Whether TPM 2.0 (`swtpm` + `tpm-crb`) is active for this run.
     #[serde(default)]
     pub tpm: bool,
-    /// Graphics backend selected for this launch.
+    /// Actual graphics backend active for this launch.
     pub graphics_backend: GraphicsBackend,
+    /// Structured capability handshake reported by `crucible-vmm` after boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<VmmHandshake>,
 }
 
 impl RuntimeState {
@@ -468,6 +493,24 @@ impl VmSupervisor {
                 Some(&mut stderr_file),
             )?;
         }
+        // Perform structured capability handshake with the live VMM rather than trusting
+        // only socket-path existence and optimistic host probe guesses.
+        let handshake = match vmm_control_command(
+            &runtime.vmm_socket(),
+            "capabilities",
+            SOCKET_READY_TIMEOUT,
+        ) {
+            Ok(raw) => serde_json::from_str::<VmmHandshake>(&raw).ok(),
+            Err(_) => None,
+        };
+        let actual_graphics = handshake
+            .as_ref()
+            .map_or(graphics_backend, |h| h.graphics_backend);
+        if let Some(h) = &handshake {
+            for note in &h.degraded {
+                tracing::warn!(vm = %config.name, degraded = %note, "VMM feature degraded during startup");
+            }
+        }
         let embedded_display = !options.headless;
 
         let state = RuntimeState {
@@ -481,7 +524,8 @@ impl VmSupervisor {
             embedded_display,
             secure_boot,
             tpm,
-            graphics_backend,
+            graphics_backend: actual_graphics,
+            capabilities: handshake,
         };
         state.save(&runtime)?;
 
@@ -519,9 +563,69 @@ impl VmSupervisor {
         &self.runtime
     }
 
-    /// Wait for the VMM process to exit, then tear down all helper processes
-    /// and clean up runtime state files.
+    /// Wait for the VMM process to exit while continuously monitoring helper processes
+    /// via `pidfd` + `poll` (0% idle CPU), then tear down all helpers and runtime files.
     pub fn wait(mut self) -> Result<ExitStatus> {
+        let vmm_pidfd = open_pidfd(self.vmm.id()).ok();
+        let mut helper_pidfds: Vec<(usize, Option<OwnedFd>)> = self
+            .helpers
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (i, open_pidfd(h.id()).ok()))
+            .collect();
+
+        if let Some(ref vfd) = vmm_pidfd {
+            loop {
+                let mut pfds = Vec::with_capacity(1 + helper_pidfds.len());
+                pfds.push(libc::pollfd {
+                    fd: vfd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                let mut active_indices = Vec::new();
+                for (idx, hfd) in &helper_pidfds {
+                    if let Some(fd) = hfd {
+                        pfds.push(libc::pollfd {
+                            fd: fd.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        });
+                        active_indices.push(*idx);
+                    }
+                }
+                #[allow(
+                    unsafe_code,
+                    reason = "poll on valid pidfds for zero-CPU VMM and helper monitoring"
+                )]
+                // SAFETY: `pfds` points to a valid slice of `pollfd` structs for open pidfds.
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+                if rc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                for (pfd_idx, &helper_idx) in active_indices.iter().enumerate() {
+                    if (pfds[1 + pfd_idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR))
+                        != 0
+                    {
+                        let pid = self.helpers[helper_idx].id();
+                        let exit = self.helpers[helper_idx].try_wait().ok().flatten();
+                        tracing::warn!(
+                            vm = %self.vm_name,
+                            helper_pid = pid,
+                            exit_status = ?exit,
+                            "VM helper process exited while VM is running"
+                        );
+                        helper_pidfds[helper_idx].1 = None;
+                    }
+                }
+                if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    break;
+                }
+            }
+        }
+
         let status = self
             .vmm
             .wait()
@@ -1198,6 +1302,7 @@ mod tests {
             secure_boot: false,
             tpm: false,
             graphics_backend: GraphicsBackend::Safe2d,
+            capabilities: None,
         };
         state.save(&rt).unwrap();
         fs::write(rt.vmm_socket(), b"").unwrap();

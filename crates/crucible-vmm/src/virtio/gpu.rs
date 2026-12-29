@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::cua::{DamageRect, FrameSurface};
+use crate::cua::{DamageRect, FrameSurface, ReadbackResult};
 use crate::error::Result;
 use crate::kvm::{KvmSlotLease, KvmSlotManager};
 use crate::memory::DmaMemory;
@@ -266,7 +266,8 @@ impl VirtioGpuHandle {
     }
 }
 
-type Active3dScanout = Arc<Mutex<Option<(u32, u32, u32, u32, Option<[u32; 4]>)>>>;
+/// Shared active 3D scanout state `(res_id, width, height, fourcc, crop, generation)`.
+type Active3dScanout = Arc<Mutex<Option<(u32, u32, u32, u32, Option<[u32; 4]>, u64)>>>;
 
 /// VirtIO 1.2 GPU 2D + 3D (Virgl2 + Vulkan Venus) device.
 pub struct VirtioGpu {
@@ -342,9 +343,22 @@ impl VirtioGpu {
             let rb = v.readback_handle();
             let active_ref = Arc::clone(&active_3d_scanout);
             surface.set_readback(Some(Arc::new(move || {
-                let (res_id, w, h, fourcc, crop) =
-                    (*active_ref.lock().unwrap_or_else(|e| e.into_inner()))?;
-                rb.read_scanout_rgba(res_id, w, h, fourcc, crop)
+                let Some((res_id, w, h, fourcc, crop, generation)) =
+                    *active_ref.lock().unwrap_or_else(|e| e.into_inner())
+                else {
+                    return ReadbackResult::No3dActive;
+                };
+                match rb.read_scanout_rgba(res_id, w, h, fourcc, crop) {
+                    Some((width, height, rgba)) => ReadbackResult::Ok {
+                        width,
+                        height,
+                        generation,
+                        rgba,
+                    },
+                    None => ReadbackResult::Failed(format!(
+                        "renderer readback unavailable for 3D resource {res_id}"
+                    )),
+                }
             })));
         }
         let gpu = Self {
@@ -494,7 +508,7 @@ impl VirtioGpu {
             .active_3d_scanout
             .lock()
             .unwrap_or_else(|e| e.into_inner()) =
-            Some((res_id, dma.width, dma.height, dma.fourcc, crop));
+            Some((res_id, dma.width, dma.height, dma.fourcc, crop, generation));
         self.emit(GpuDisplayEvent::ScanoutDmaBuf(ScanoutDmaBuf {
             generation,
             width: dma.width,
@@ -1385,6 +1399,7 @@ impl VirtioDevice for VirtioGpu {
         queues: &mut [VirtQueue],
         mem: &DmaMemory,
     ) -> Result<HostEventWake> {
+        let _ = self.wake_fd.read();
         let mut wake = HostEventWake::default();
         if let Some(ctrlq) = queues.first_mut()
             && self.drain_retired_fences(ctrlq, mem)

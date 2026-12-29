@@ -1,19 +1,17 @@
-#![allow(
-    unsafe_code,
-    reason = "Audited sendmsg(SCM_RIGHTS) to hand the data-channel UnixStream fd to swtpm"
-)]
-
 //! TPM 2.0 Command Response Buffer (CRB) MMIO device (`0xFED4_0000..0xFED4_5000`)
 //! backed by a supervised `swtpm` emulator over its Unix control/data sockets.
 //!
-//! Implements the TCG PC Client Platform TPM Profile (PTP) for TPM 2.0 CRB so both
-//! OVMF (`Tcg2Dxe`) and Linux (`drivers/char/tpm/tpm_crb.c`) discover `/dev/tpmrm0`
+//! Zero `unsafe` code: passes the data-channel `UnixStream` via `rustix::net::sendmsg`
+//! `SCM_RIGHTS`. Implements the TCG PC Client Platform TPM Profile (PTP) for TPM 2.0 CRB
+//! so both OVMF (`Tcg2Dxe`) and Linux (`drivers/char/tpm/tpm_crb.c`) discover `/dev/tpmrm0`
 //! and perform measured boot / LUKS TPM2 sealing without guest modifications.
 
-use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{self, IoSlice, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 
 use crate::error::{Result, VmmError};
 
@@ -99,7 +97,7 @@ impl SwtpmBackend {
 
         // 2. PTM_SET_DATAFD -> pass peer end of a UnixStream pair via SCM_RIGHTS.
         let (data_host, data_swtpm) = UnixStream::pair()?;
-        send_cmd_with_fd(&ctrl, PTM_SET_DATAFD, data_swtpm.as_raw_fd())?;
+        send_cmd_with_fd(&ctrl, PTM_SET_DATAFD, &data_swtpm)?;
         drop(data_swtpm);
         let res = read_ptm_res(&mut ctrl)?;
         if res != 0 {
@@ -206,47 +204,18 @@ fn read_ptm_res(ctrl: &mut UnixStream) -> io::Result<u32> {
     Ok(u32::from_be_bytes(buf))
 }
 
-fn send_cmd_with_fd(ctrl: &UnixStream, cmd: u32, fd: libc::c_int) -> io::Result<()> {
-    let mut payload = cmd.to_be_bytes();
-    let mut iov = libc::iovec {
-        iov_base: payload.as_mut_ptr().cast::<libc::c_void>(),
-        iov_len: payload.len(),
-    };
-
-    // SAFETY: `CMSG_SPACE` computes the aligned control buffer size for a single `c_int` fd.
-    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) };
-    let mut cmsg_buf = vec![0u8; cmsg_space as usize];
-
-    // SAFETY: Zero-initializing `msghdr` and populating pointers to live stack/vec buffers.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-    msg.msg_controllen = cmsg_buf.len();
-
-    // SAFETY: `msg_control` is sized via `CMSG_SPACE(sizeof(c_int))` so `CMSG_FIRSTHDR`
-    // and `CMSG_DATA` point to valid writable memory inside `cmsg_buf`.
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        if cmsg.is_null() {
-            return Err(io::Error::other("CMSG_FIRSTHDR returned null"));
-        }
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
-        std::ptr::copy_nonoverlapping(
-            (&raw const fd).cast::<u8>(),
-            libc::CMSG_DATA(cmsg),
-            std::mem::size_of::<libc::c_int>(),
-        );
+fn send_cmd_with_fd(ctrl: &UnixStream, cmd: u32, fd: &impl AsFd) -> io::Result<()> {
+    let payload = cmd.to_be_bytes();
+    let iov = [IoSlice::new(&payload)];
+    let mut cmsg_space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut anc = SendAncillaryBuffer::new(&mut cmsg_space);
+    let fds = [fd.as_fd()];
+    if !anc.push(SendAncillaryMessage::ScmRights(&fds)) {
+        return Err(io::Error::other("failed to encode SCM_RIGHTS cmsg"));
     }
-
-    // SAFETY: `ctrl.as_raw_fd()` is a connected Unix stream socket and `msg` is valid.
-    let sent = unsafe { libc::sendmsg(ctrl.as_raw_fd(), &msg, 0) };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    sendmsg(ctrl, &iov, &mut anc, SendFlags::empty())
+        .map(|_| ())
+        .map_err(io::Error::from)
 }
 
 /// Emulated TPM 2.0 CRB MMIO device (`0xFED4_0000..0xFED4_5000`).

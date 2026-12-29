@@ -9,16 +9,12 @@
 //! - `0x4000..0x5000`: MSI-X Vector Table (16 vectors × 16 bytes)
 //! - `0x5000..0x6000`: MSI-X Pending Bit Array
 
-#![allow(
-    unsafe_code,
-    reason = "Audited epoll_create1/epoll_ctl/epoll_wait for zero-CPU-idle ioeventfd worker"
-)]
-
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::error::Result;
@@ -119,7 +115,7 @@ struct RegisteredIoevent {
 }
 
 struct QueueWorker {
-    epoll_fd: OwnedFd,
+    epoll: Arc<Epoll>,
     stop_evt: EventFd,
     /// Keeps any vhost fallback `call_fd`s alive and drainable by the worker thread.
     relay_fds: Arc<Mutex<Vec<(usize, EventFd)>>>,
@@ -271,17 +267,14 @@ impl VirtioPciDevice {
         if self.worker.is_some() {
             return true;
         }
-        // SAFETY: `epoll_create1(EPOLL_CLOEXEC)` is a standard Linux syscall.
-        let raw_ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if raw_ep < 0 {
+        let Ok(epoll) = Epoll::new() else {
             return false;
-        }
-        // SAFETY: `raw_ep` is a valid newly created epoll fd.
-        let epoll_fd = unsafe { OwnedFd::from_raw_fd(raw_ep) };
+        };
+        let epoll = Arc::new(epoll);
         let Ok(stop_evt) = EventFd::new(libc::EFD_NONBLOCK) else {
             return false;
         };
-        if !epoll_add(epoll_fd.as_raw_fd(), stop_evt.as_raw_fd(), EPOLL_TOKEN_STOP) {
+        if !epoll_add(&epoll, stop_evt.as_raw_fd(), EPOLL_TOKEN_STOP) {
             return false;
         }
 
@@ -293,13 +286,13 @@ impl VirtioPciDevice {
             }
         };
         if let Some(hfd) = host_wake_fd {
-            epoll_add(epoll_fd.as_raw_fd(), hfd, EPOLL_TOKEN_HOST_EVENT);
+            epoll_add(&epoll, hfd, EPOLL_TOKEN_HOST_EVENT);
         }
         for efd in extra_poll_fds {
-            epoll_add(epoll_fd.as_raw_fd(), efd, EPOLL_TOKEN_EXTRA_POLL);
+            epoll_add(&epoll, efd, EPOLL_TOKEN_EXTRA_POLL);
         }
 
-        let ep_raw = epoll_fd.as_raw_fd();
+        let ep_bg = Arc::clone(&epoll);
         let state = Arc::clone(&self.state);
         let ioevents_ref = Arc::clone(&self.ioevents);
         let relay_fds = Arc::new(Mutex::new(Vec::<(usize, EventFd)>::new()));
@@ -311,20 +304,15 @@ impl VirtioPciDevice {
         let handle = thread::Builder::new()
             .name(format!("virtio-slot-{slot}"))
             .spawn(move || {
-                let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+                let mut events = [EpollEvent::new(EventSet::empty(), 0); 16];
                 loop {
-                    // SAFETY: `ep_raw` stays open until `QueueWorker::drop` joins this thread.
-                    let n = unsafe {
-                        libc::epoll_wait(ep_raw, events.as_mut_ptr(), events.len() as i32, -1)
+                    let n = match ep_bg.wait(-1, &mut events) {
+                        Ok(n) => n,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                     };
-                    if n < 0 {
-                        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                            continue;
-                        }
-                        break;
-                    }
-                    for ev in &events[..n as usize] {
-                        let token = ev.u64;
+                    for ev in &events[..n] {
+                        let token = ev.data();
                         if token == EPOLL_TOKEN_STOP {
                             return;
                         }
@@ -346,15 +334,6 @@ impl VirtioPciDevice {
                             continue;
                         }
                         if token == EPOLL_TOKEN_HOST_EVENT || token == EPOLL_TOKEN_EXTRA_POLL {
-                            if token == EPOLL_TOKEN_HOST_EVENT
-                                && let Some(hfd) = host_wake_fd
-                            {
-                                let mut counter = 0u64;
-                                // SAFETY: `hfd` is a valid non-blocking EventFd.
-                                let _ = unsafe {
-                                    libc::read(hfd, (&mut counter as *mut u64).cast(), 8)
-                                };
-                            }
                             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                             let wake = {
                                 let TransportState {
@@ -414,7 +393,7 @@ impl VirtioPciDevice {
             .ok();
 
         self.worker = Some(QueueWorker {
-            epoll_fd,
+            epoll,
             stop_evt,
             relay_fds,
             handle,
@@ -448,7 +427,7 @@ impl VirtioPciDevice {
             return;
         }
         if let Some(worker) = &self.worker
-            && !epoll_add(worker.epoll_fd.as_raw_fd(), evt.as_raw_fd(), qidx as u64)
+            && !epoll_add(&worker.epoll, evt.as_raw_fd(), qidx as u64)
         {
             let _ = irqs.unregister_ioeventfd(&evt, mmio_addr);
             return;
@@ -482,15 +461,11 @@ impl VirtioPciDevice {
         for slot in guard.iter_mut() {
             if let Some(reg) = slot.take() {
                 if let Some(worker) = &self.worker {
-                    // SAFETY: `worker.epoll_fd` and `reg.evt` are valid fds.
-                    unsafe {
-                        let _ = libc::epoll_ctl(
-                            worker.epoll_fd.as_raw_fd(),
-                            libc::EPOLL_CTL_DEL,
-                            reg.evt.as_raw_fd(),
-                            std::ptr::null_mut(),
-                        );
-                    }
+                    let _ = worker.epoll.ctl(
+                        ControlOperation::Delete,
+                        reg.evt.as_raw_fd(),
+                        EpollEvent::new(EventSet::empty(), 0),
+                    );
                 }
                 if let Some(irqs) = &self.irqs {
                     let _ = irqs.unregister_ioeventfd(&reg.evt, reg.mmio_addr);
@@ -538,7 +513,7 @@ impl VirtioPciDevice {
             let mut guard = worker.relay_fds.lock().unwrap_or_else(|e| e.into_inner());
             for (qidx, fd) in relays {
                 if epoll_add(
-                    worker.epoll_fd.as_raw_fd(),
+                    &worker.epoll,
                     fd.as_raw_fd(),
                     EPOLL_TOKEN_RELAY_BASE + qidx as u64,
                 ) {
@@ -902,13 +877,14 @@ impl PciEndpoint for VirtioPciDevice {
     }
 }
 
-fn epoll_add(ep_fd: i32, fd: i32, token: u64) -> bool {
-    let mut ev = libc::epoll_event {
-        events: libc::EPOLLIN as u32,
-        u64: token,
-    };
-    // SAFETY: Caller passes valid epoll and target fds.
-    unsafe { libc::epoll_ctl(ep_fd, libc::EPOLL_CTL_ADD, fd, &mut ev) == 0 }
+fn epoll_add(epoll: &Epoll, fd: i32, token: u64) -> bool {
+    epoll
+        .ctl(
+            ControlOperation::Add,
+            fd,
+            EpollEvent::new(EventSet::IN, token),
+        )
+        .is_ok()
 }
 
 fn init_virtio_pci_function(

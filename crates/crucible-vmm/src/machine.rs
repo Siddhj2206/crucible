@@ -18,7 +18,7 @@ use kvm_bindings::{
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::acpi::{PCI_RESET_PORT, high_pci_mmio_base};
+use crate::acpi::PCI_RESET_PORT;
 use crate::boot::{
     KVM_IDENTITY_MAP_ADDR, KVM_TSS_ADDR, configure_vcpu_for_linux_64bit, load_linux_bzimage,
 };
@@ -35,6 +35,7 @@ use crate::kvm::{
     GuestOsFamily, IrqRouter, KVM_SMM_ADDRESS_SPACE, KvmSlotManager, SmmController,
     build_vcpu_cpuid, kvm_slot_with_as, map_kvm_err,
 };
+use crate::layout::{FIRMWARE_TOP_GPA, MachineLayout};
 use crate::memory::{DmaMemory, GuestMemory};
 use crate::pci::PciBus;
 use crate::pflash::CfiPflash01;
@@ -48,7 +49,6 @@ use crate::virtio::scsi::VirtioScsiCdrom;
 use crate::virtio::snd::VirtioSnd;
 use crate::virtio::vhost::{VhostBackend, derive_vm_mac};
 
-const FOUR_GIB: u64 = 0x1_0000_0000;
 const VCPU_KICK_SIGNAL: libc::c_int = libc::SIGUSR1;
 /// `_IOW(0xAE, 0x8b, struct kvm_signal_mask)` on Linux x86_64.
 const KVM_SET_SIGNAL_MASK: libc::Ioctl = 0x4004_ae8b as libc::Ioctl;
@@ -1183,7 +1183,8 @@ impl VmmMachine {
             let (ms, ms_h) = VirtioInput::new(VirtioInputKind::Mouse)?;
             let mux = VirtioInputMux::new(kbd_h, tab_h, ms_h);
 
-            let shm_base = high_pci_mmio_base(mem_size as u64);
+            let layout = MachineLayout::new(num_vcpus, mem_size as u64);
+            let shm_base = layout.high_pci_mmio_start;
             let shm_gpa_tracker = Arc::new(AtomicU64::new(shm_base));
             let nr_memslots = u32::try_from(kvm.check_extension_int(Cap::NrMemslots))
                 .ok()
@@ -1580,7 +1581,7 @@ fn setup_boot_vcpus(
                 ));
             }
 
-            let code_gpa = FOUR_GIB - (code_bytes.len() as u64);
+            let code_gpa = FIRMWARE_TOP_GPA - (code_bytes.len() as u64);
             let vars_gpa = code_gpa - (vars_bytes.len() as u64);
             let code_mem = GuestMemory::new(code_bytes.len())?;
             code_mem.write_slice(0, &code_bytes)?;
@@ -1658,12 +1659,22 @@ fn build_serial(serial_log: Option<&PathBuf>) -> Serial16550 {
 }
 
 fn run_timeout_watchdog(plat: &SharedPlatform, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    let mut pfd = libc::pollfd {
-        fd: plat.stop_evt.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
+    use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+    let Ok(ep) = Epoll::new() else {
+        return;
     };
+    if ep
+        .ctl(
+            ControlOperation::Add,
+            plat.stop_evt.as_raw_fd(),
+            EpollEvent::new(EventSet::IN, 1),
+        )
+        .is_err()
+    {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut events = [EpollEvent::default(); 1];
     loop {
         if plat.lifecycle.is_stop_requested() {
             return;
@@ -1673,17 +1684,12 @@ fn run_timeout_watchdog(plat: &SharedPlatform, timeout: Duration) {
             plat.request_stop(StopReason::TimedOut);
             return;
         }
-        pfd.revents = 0;
-        // SAFETY: `pfd` is a valid single `pollfd`.
-        let ret = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(i32::MAX as u128) as i32) };
-        if ret < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return;
-        }
-        if ret > 0 {
-            return;
+        let ms = rem.as_millis().min(i32::MAX as u128).max(1) as i32;
+        match ep.wait(ms, &mut events) {
+            Ok(0) => {}
+            Ok(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
         }
     }
 }

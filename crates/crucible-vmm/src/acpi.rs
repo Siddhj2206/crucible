@@ -1,20 +1,12 @@
-use crate::memory::{HIGH_RAM_START, PCI_MMIO_HOLE_START};
+use crate::layout::MachineLayout;
+pub use crate::layout::{HIGH_PCI_MMIO_SIZE, PCI_RESET_PORT, PCI_RESET_VALUE};
+use crate::memory::PCI_MMIO_HOLE_START;
 use crate::pci::{ACPI_PM_IO_BASE, ACPI_PM_TIMER_PORT, ACPI_PM1A_CNT_PORT, PCIE_ECAM_BASE};
 use crate::tpm::{TPM_CRB_BASE, TPM_CRB_CTRL_AREA_ADDR, TPM_CRB_SIZE};
 
-/// Standard x86 PCI Reset Control Register (`0xCF9`).
-pub const PCI_RESET_PORT: u16 = 0x0cf9;
-pub const PCI_RESET_VALUE: u8 = 0x06;
-
-/// Size of the 64-bit prefetchable PCIe MMIO window advertised in ACPI `DSDT` `_CRS` (16 GiB).
-pub const HIGH_PCI_MMIO_SIZE: u64 = 16 * 1024 * 1024 * 1024;
-
 /// Computes the 4 GiB-aligned base address of the 64-bit PCIe MMIO aperture above high RAM.
 pub fn high_pci_mmio_base(ram_bytes: u64) -> u64 {
-    let high_ram = ram_bytes.saturating_sub(PCI_MMIO_HOLE_START);
-    let ram_top = HIGH_RAM_START.saturating_add(high_ram);
-    let align = 4 * 1024 * 1024 * 1024u64;
-    (ram_top + align - 1) & !(align - 1)
+    MachineLayout::new(1, ram_bytes).high_pci_mmio_start
 }
 
 /// Computes the standard ACPI 8-bit wrapping checksum (sum of all bytes == 0 mod 256).

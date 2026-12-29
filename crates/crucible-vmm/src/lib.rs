@@ -13,6 +13,7 @@ pub mod display_proto;
 pub mod error;
 pub mod firmware;
 pub mod kvm;
+pub mod layout;
 pub mod machine;
 pub mod memory;
 pub mod pci;

@@ -14,13 +14,17 @@
 )]
 
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::fs::OpenOptions;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
+use libloading::Library;
+use rustix::io::fcntl_dupfd_cloexec;
+use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::EventFd;
 
 /// VirtIO-GPU capset IDs (from Linux `virtio_gpu.h` / Mesa).
@@ -216,7 +220,7 @@ impl Default for VirglRendererResourceInfoExt {
 }
 
 struct VirglLib {
-    _handle: *mut c_void,
+    _lib: Library,
     init: unsafe extern "C" fn(*mut c_void, c_int, *mut VirglRendererCallbacks) -> c_int,
     cleanup: unsafe extern "C" fn(*mut c_void),
     reset: unsafe extern "C" fn(),
@@ -274,11 +278,6 @@ struct VirglLib {
     resource_export_blob: Option<unsafe extern "C" fn(u32, *mut u32, *mut c_int) -> c_int>,
 }
 
-// SAFETY: `VirglLib` holds only immutable function pointers from a process-lifetime `dlopen`.
-unsafe impl Send for VirglLib {}
-// SAFETY: `VirglLib` function pointers are immutable after `dlopen`.
-unsafe impl Sync for VirglLib {}
-
 impl VirglLib {
     fn load() -> Option<&'static Self> {
         static LIB: OnceLock<Option<VirglLib>> = OnceLock::new();
@@ -286,31 +285,27 @@ impl VirglLib {
     }
 
     fn try_dlopen() -> Option<Self> {
-        let mut candidates: Vec<CString> = Vec::new();
-        if let Ok(custom) = std::env::var("CRUCIBLE_VIRGLRENDERER_PATH")
-            && let Ok(c) = CString::new(custom)
-        {
-            candidates.push(c);
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(custom) = std::env::var("CRUCIBLE_VIRGLRENDERER_PATH") {
+            candidates.push(PathBuf::from(custom));
         }
-        for name in [
-            "libvirglrenderer.so.1",
-            "libvirglrenderer.so",
-            "/app/lib/libvirglrenderer.so.1",
-            "/usr/lib64/libvirglrenderer.so.1",
-            "/lib64/libvirglrenderer.so.1",
-            "/usr/lib/x86_64-linux-gnu/libvirglrenderer.so.1",
-            "/usr/lib/libvirglrenderer.so.1",
-        ] {
-            if let Ok(c) = CString::new(name) {
-                candidates.push(c);
-            }
-        }
+        candidates.extend(
+            [
+                "libvirglrenderer.so.1",
+                "libvirglrenderer.so",
+                "/app/lib/libvirglrenderer.so.1",
+                "/usr/lib64/libvirglrenderer.so.1",
+                "/lib64/libvirglrenderer.so.1",
+                "/usr/lib/x86_64-linux-gnu/libvirglrenderer.so.1",
+                "/usr/lib/libvirglrenderer.so.1",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        );
         if let Ok(home) = std::env::var("HOME") {
             let p = PathBuf::from(home).join(".nix-profile/lib/libvirglrenderer.so.1");
-            if p.exists()
-                && let Ok(c) = CString::new(p.to_string_lossy().as_bytes())
-            {
-                candidates.push(c);
+            if p.exists() {
+                candidates.push(p);
             }
         }
         if let Ok(entries) = std::fs::read_dir("/nix/store") {
@@ -318,97 +313,104 @@ impl VirglLib {
                 .flatten()
                 .filter_map(|e| {
                     let s = e.file_name().to_string_lossy().into_owned();
-                    if s.contains("virglrenderer-") && !s.ends_with(".drv") {
+                    (s.contains("virglrenderer-") && !s.ends_with(".drv")).then(|| {
                         let lib = e.path().join("lib/libvirglrenderer.so.1");
-                        return lib.exists().then_some(lib);
-                    }
-                    None
+                        lib.exists().then_some(lib)
+                    })?
                 })
                 .collect();
             nix.sort();
             nix.reverse();
-            for p in nix {
-                if let Ok(c) = CString::new(p.to_string_lossy().as_bytes()) {
-                    candidates.push(c);
-                }
-            }
+            candidates.extend(nix);
         }
 
-        let handle = candidates.iter().find_map(|c| {
-            // SAFETY: `c` is a valid NUL-terminated library path/soname.
-            let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            (!h.is_null()).then_some(h)
-        })?;
+        // SAFETY: Loading the trusted system/Flatpak `libvirglrenderer.so.1` shared object.
+        let lib = candidates
+            .iter()
+            .find_map(|p| unsafe { Library::new(p) }.ok())?;
 
         macro_rules! sym {
             ($name:literal) => {{
-                let cname = CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes()).ok()?;
-                // SAFETY: `handle` is valid and `cname` is a static NUL-terminated symbol name.
-                let ptr = unsafe { libc::dlsym(handle, cname.as_ptr()) };
-                if ptr.is_null() {
-                    return None;
-                }
-                #[allow(
-                    clippy::missing_transmute_annotations,
-                    reason = "target fn pointer type is fixed by VirglLib field signature"
-                )]
-                // SAFETY: `virglrenderer.h` ABI matches the target function pointer field.
-                unsafe {
-                    std::mem::transmute(ptr)
-                }
+                // SAFETY: `virglrenderer.h` ABI matches the field signature; `_lib` stays pinned for `'static`.
+                *unsafe { lib.get(concat!($name, "\0").as_bytes()) }.ok()?
             }};
         }
         macro_rules! opt_sym {
             ($name:literal) => {{
-                CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes())
+                // SAFETY: `virglrenderer.h` ABI matches the optional field signature; `_lib` stays pinned for `'static`.
+                unsafe { lib.get(concat!($name, "\0").as_bytes()) }
                     .ok()
-                    .and_then(|cname| {
-                        // SAFETY: `handle` is valid and `cname` is a static NUL-terminated name.
-                        let ptr = unsafe { libc::dlsym(handle, cname.as_ptr()) };
-                        #[allow(
-                            clippy::missing_transmute_annotations,
-                            reason = "target fn pointer type is fixed by VirglLib field signature"
-                        )]
-                        // SAFETY: `virglrenderer.h` ABI matches the target function pointer field.
-                        (!ptr.is_null()).then(|| unsafe { std::mem::transmute(ptr) })
-                    })
+                    .map(|s| *s)
             }};
         }
 
+        let init = sym!("virgl_renderer_init");
+        let cleanup = sym!("virgl_renderer_cleanup");
+        let reset = sym!("virgl_renderer_reset");
+        let poll = sym!("virgl_renderer_poll");
+        let get_poll_fd = sym!("virgl_renderer_get_poll_fd");
+        let get_cap_set = sym!("virgl_renderer_get_cap_set");
+        let fill_caps = sym!("virgl_renderer_fill_caps");
+        let resource_create = sym!("virgl_renderer_resource_create");
+        let resource_unref = sym!("virgl_renderer_resource_unref");
+        let resource_attach_iov = sym!("virgl_renderer_resource_attach_iov");
+        let resource_detach_iov = sym!("virgl_renderer_resource_detach_iov");
+        let transfer_write_iov = sym!("virgl_renderer_transfer_write_iov");
+        let transfer_read_iov = sym!("virgl_renderer_transfer_read_iov");
+        let submit_cmd = sym!("virgl_renderer_submit_cmd");
+        let context_create = sym!("virgl_renderer_context_create");
+        let context_create_with_flags = opt_sym!("virgl_renderer_context_create_with_flags");
+        let context_destroy = sym!("virgl_renderer_context_destroy");
+        let ctx_attach_resource = sym!("virgl_renderer_ctx_attach_resource");
+        let ctx_detach_resource = sym!("virgl_renderer_ctx_detach_resource");
+        let create_fence = sym!("virgl_renderer_create_fence");
+        let context_create_fence = opt_sym!("virgl_renderer_context_create_fence");
+        let context_poll = opt_sym!("virgl_renderer_context_poll");
+        let context_get_poll_fd = opt_sym!("virgl_renderer_context_get_poll_fd");
+        let get_cursor_data = sym!("virgl_renderer_get_cursor_data");
+        let resource_get_info_ext = opt_sym!("virgl_renderer_resource_get_info_ext");
+        let get_fd_for_texture2 = opt_sym!("virgl_renderer_get_fd_for_texture2");
+        let execute = opt_sym!("virgl_renderer_execute");
+        let resource_create_blob = opt_sym!("virgl_renderer_resource_create_blob");
+        let resource_map = opt_sym!("virgl_renderer_resource_map");
+        let resource_unmap = opt_sym!("virgl_renderer_resource_unmap");
+        let resource_get_map_info = opt_sym!("virgl_renderer_resource_get_map_info");
+        let resource_export_blob = opt_sym!("virgl_renderer_resource_export_blob");
+
         Some(Self {
-            _handle: handle,
-            init: sym!("virgl_renderer_init"),
-            cleanup: sym!("virgl_renderer_cleanup"),
-            reset: sym!("virgl_renderer_reset"),
-            poll: sym!("virgl_renderer_poll"),
-            get_poll_fd: sym!("virgl_renderer_get_poll_fd"),
-            get_cap_set: sym!("virgl_renderer_get_cap_set"),
-            fill_caps: sym!("virgl_renderer_fill_caps"),
-            resource_create: sym!("virgl_renderer_resource_create"),
-            resource_unref: sym!("virgl_renderer_resource_unref"),
-            resource_attach_iov: sym!("virgl_renderer_resource_attach_iov"),
-            resource_detach_iov: sym!("virgl_renderer_resource_detach_iov"),
-            transfer_write_iov: sym!("virgl_renderer_transfer_write_iov"),
-            transfer_read_iov: sym!("virgl_renderer_transfer_read_iov"),
-            submit_cmd: sym!("virgl_renderer_submit_cmd"),
-            context_create: sym!("virgl_renderer_context_create"),
-            context_create_with_flags: opt_sym!("virgl_renderer_context_create_with_flags"),
-            context_destroy: sym!("virgl_renderer_context_destroy"),
-            ctx_attach_resource: sym!("virgl_renderer_ctx_attach_resource"),
-            ctx_detach_resource: sym!("virgl_renderer_ctx_detach_resource"),
-            create_fence: sym!("virgl_renderer_create_fence"),
-            context_create_fence: opt_sym!("virgl_renderer_context_create_fence"),
-            context_poll: opt_sym!("virgl_renderer_context_poll"),
-            context_get_poll_fd: opt_sym!("virgl_renderer_context_get_poll_fd"),
-            get_cursor_data: sym!("virgl_renderer_get_cursor_data"),
-            resource_get_info_ext: opt_sym!("virgl_renderer_resource_get_info_ext"),
-            get_fd_for_texture2: opt_sym!("virgl_renderer_get_fd_for_texture2"),
-            execute: opt_sym!("virgl_renderer_execute"),
-            resource_create_blob: opt_sym!("virgl_renderer_resource_create_blob"),
-            resource_map: opt_sym!("virgl_renderer_resource_map"),
-            resource_unmap: opt_sym!("virgl_renderer_resource_unmap"),
-            resource_get_map_info: opt_sym!("virgl_renderer_resource_get_map_info"),
-            resource_export_blob: opt_sym!("virgl_renderer_resource_export_blob"),
+            _lib: lib,
+            init,
+            cleanup,
+            reset,
+            poll,
+            get_poll_fd,
+            get_cap_set,
+            fill_caps,
+            resource_create,
+            resource_unref,
+            resource_attach_iov,
+            resource_detach_iov,
+            transfer_write_iov,
+            transfer_read_iov,
+            submit_cmd,
+            context_create,
+            context_create_with_flags,
+            context_destroy,
+            ctx_attach_resource,
+            ctx_detach_resource,
+            create_fence,
+            context_create_fence,
+            context_poll,
+            context_get_poll_fd,
+            get_cursor_data,
+            resource_get_info_ext,
+            get_fd_for_texture2,
+            execute,
+            resource_create_blob,
+            resource_map,
+            resource_unmap,
+            resource_get_map_info,
+            resource_export_blob,
         })
     }
 }
@@ -490,12 +492,8 @@ unsafe extern "C" fn cb_get_drm_fd(_cookie: *mut c_void) -> c_int {
         ]);
     }
     for path in candidates {
-        if let Ok(cpath) = CString::new(path) {
-            // SAFETY: `cpath` is a valid NUL-terminated path; `virglrenderer` owns the returned fd.
-            let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            if fd >= 0 {
-                return fd;
-            }
+        if let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) {
+            return file.into_raw_fd();
         }
     }
     -1
@@ -573,7 +571,7 @@ struct VirglInner {
     cb_state: Box<CallbackState>,
     _callbacks: Box<VirglRendererCallbacks>,
     capsets: Vec<CapsetInfo>,
-    ctx_epoll_raw: RawFd,
+    ctx_epoll: Arc<Epoll>,
     ctx_poll_fds: HashMap<u32, RawFd>,
 }
 
@@ -581,7 +579,7 @@ impl VirglInner {
     fn init(
         lib: &'static VirglLib,
         wake_fd: Arc<EventFd>,
-        ctx_epoll_raw: RawFd,
+        ctx_epoll: Arc<Epoll>,
         allow_venus: bool,
     ) -> Option<(Self, InitResult)> {
         let mut cb_state = Box::new(CallbackState {
@@ -672,7 +670,7 @@ impl VirglInner {
                 cb_state,
                 _callbacks: callbacks,
                 capsets,
-                ctx_epoll_raw,
+                ctx_epoll,
                 ctx_poll_fds: HashMap::new(),
             },
             init,
@@ -688,41 +686,25 @@ impl VirglInner {
         if fd < 0 {
             return;
         }
-        let mut ev = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
-            u64: u64::from(ctx_id),
-        };
-        // SAFETY: `ctx_epoll_raw` and `fd` are valid open fds.
-        if unsafe { libc::epoll_ctl(self.ctx_epoll_raw, libc::EPOLL_CTL_ADD, fd, &mut ev) } == 0 {
+        let ev = EpollEvent::new(EventSet::IN, u64::from(ctx_id));
+        if self.ctx_epoll.ctl(ControlOperation::Add, fd, ev).is_ok() {
             self.ctx_poll_fds.insert(ctx_id, fd);
         }
     }
 
     fn unregister_ctx_poll_fd(&mut self, ctx_id: u32) {
         if let Some(fd) = self.ctx_poll_fds.remove(&ctx_id) {
-            // SAFETY: Removing `fd` before `virglrenderer` closes it on context destruction.
-            let _ = unsafe {
-                libc::epoll_ctl(
-                    self.ctx_epoll_raw,
-                    libc::EPOLL_CTL_DEL,
-                    fd,
-                    std::ptr::null_mut(),
-                )
-            };
+            let _ = self
+                .ctx_epoll
+                .ctl(ControlOperation::Delete, fd, EpollEvent::default());
         }
     }
 
     fn unregister_all_ctx_poll_fds(&mut self) {
         for (_, fd) in self.ctx_poll_fds.drain() {
-            // SAFETY: Removing `fd` before `virglrenderer` closes it on reset/cleanup.
-            let _ = unsafe {
-                libc::epoll_ctl(
-                    self.ctx_epoll_raw,
-                    libc::EPOLL_CTL_DEL,
-                    fd,
-                    std::ptr::null_mut(),
-                )
-            };
+            let _ = self
+                .ctx_epoll
+                .ctl(ControlOperation::Delete, fd, EpollEvent::default());
         }
     }
 
@@ -767,12 +749,12 @@ impl VirglInner {
                     let owned = if seen_raw.contains(&raw) {
                         // Driver returned the same fd across multiple planes: duplicate so each plane owns its fd.
                         // SAFETY: `raw` is a valid open fd returned by `EXPORT_QUERY`.
-                        let dup = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) };
-                        if dup < 0 {
+                        let Ok(dup) =
+                            fcntl_dupfd_cloexec(unsafe { BorrowedFd::borrow_raw(raw) }, 0)
+                        else {
                             break;
-                        }
-                        // SAFETY: `dup` is a valid newly duplicated fd.
-                        unsafe { OwnedFd::from_raw_fd(dup) }
+                        };
+                        dup
                     } else {
                         seen_raw.push(raw);
                         // SAFETY: `raw` is an owned DMA-BUF fd returned by `EXPORT_QUERY`.
@@ -824,25 +806,22 @@ impl VirglInner {
                     fallback_fourcc
                 };
                 let y0_top = (info.base.flags & 1) != 0;
-                if info.base.fd >= 0 {
-                    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` duplicates a valid fd.
-                    let dup = unsafe { libc::fcntl(info.base.fd, libc::F_DUPFD_CLOEXEC, 0) };
-                    if dup >= 0 {
-                        // SAFETY: `dup` is a valid newly duplicated fd.
-                        let fd = unsafe { OwnedFd::from_raw_fd(dup) };
-                        return Some(ExportedDmaBuf {
-                            width: w,
-                            height: h,
-                            fourcc,
-                            modifier: info.modifiers,
-                            y0_top,
-                            planes: vec![DmaBufPlane {
-                                fd,
-                                offset: fallback_offset,
-                                stride: info.base.stride.max(fallback_stride),
-                            }],
-                        });
-                    }
+                if info.base.fd >= 0
+                    // SAFETY: `info.base.fd` is a valid fd returned by `resource_get_info_ext`.
+                    && let Ok(fd) = fcntl_dupfd_cloexec(unsafe { BorrowedFd::borrow_raw(info.base.fd) }, 0)
+                {
+                    return Some(ExportedDmaBuf {
+                        width: w,
+                        height: h,
+                        fourcc,
+                        modifier: info.modifiers,
+                        y0_top,
+                        planes: vec![DmaBufPlane {
+                            fd,
+                            offset: fallback_offset,
+                            stride: info.base.stride.max(fallback_stride),
+                        }],
+                    });
                 }
                 if info.base.tex_id != 0
                     && let Some(get_tex_fd) = self.lib.get_fd_for_texture2
@@ -1129,7 +1108,7 @@ pub struct VirglRenderer {
     thread: Option<JoinHandle<()>>,
     poll_thread: Option<JoinHandle<()>>,
     poll_stop: Arc<EventFd>,
-    _ctx_epoll: OwnedFd,
+    _ctx_epoll: Arc<Epoll>,
     capsets: Vec<CapsetInfo>,
     poll_fd: Option<RawFd>,
     supports_blob: bool,
@@ -1145,30 +1124,15 @@ impl VirglRenderer {
     /// Initializes `libvirglrenderer` on `crucible-virgl-3d` with multi-tier probing.
     pub fn try_init_with_options(wake_fd: Arc<EventFd>, allow_venus: bool) -> Option<Self> {
         let lib = VirglLib::load()?;
-        // SAFETY: `epoll_create1(EPOLL_CLOEXEC)` is a standard Linux syscall.
-        let raw_ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if raw_ep < 0 {
-            return None;
-        }
-        // SAFETY: `raw_ep` is a valid newly created epoll fd.
-        let ctx_epoll = unsafe { OwnedFd::from_raw_fd(raw_ep) };
+        let ctx_epoll = Arc::new(Epoll::new().ok()?);
         let poll_stop = Arc::new(EventFd::new(libc::EFD_NONBLOCK).ok()?);
-        let mut stop_ev = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
-            u64: EPOLL_TOKEN_STOP,
-        };
-        // SAFETY: `ctx_epoll` and `poll_stop` are valid open fds.
-        if unsafe {
-            libc::epoll_ctl(
-                ctx_epoll.as_raw_fd(),
-                libc::EPOLL_CTL_ADD,
+        ctx_epoll
+            .ctl(
+                ControlOperation::Add,
                 poll_stop.as_raw_fd(),
-                &mut stop_ev,
+                EpollEvent::new(EventSet::IN, EPOLL_TOKEN_STOP),
             )
-        } < 0
-        {
-            return None;
-        }
+            .ok()?;
 
         {
             let mut active = VIRGL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1180,12 +1144,13 @@ impl VirglRenderer {
 
         let (tx, rx) = mpsc::channel::<VirglMsg>();
         let (init_tx, init_rx) = mpsc::sync_channel::<Option<InitResult>>(1);
-        let ep_raw = ctx_epoll.as_raw_fd();
+        let ep_for_inner = Arc::clone(&ctx_epoll);
 
         let handle = thread::Builder::new()
             .name("crucible-virgl-3d".into())
             .spawn(move || {
-                let Some((mut inner, res)) = VirglInner::init(lib, wake_fd, ep_raw, allow_venus)
+                let Some((mut inner, res)) =
+                    VirglInner::init(lib, wake_fd, ep_for_inner, allow_venus)
                 else {
                     *VIRGL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = false;
                     let _ = init_tx.send(None);
@@ -1208,27 +1173,25 @@ impl VirglRenderer {
         };
 
         let poll_tx = tx.clone();
+        let ep_for_poll = Arc::clone(&ctx_epoll);
         let poll_thread = thread::Builder::new()
             .name("crucible-virgl-poll".into())
             .spawn(move || {
-                let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+                let mut events = [EpollEvent::default(); 16];
                 loop {
-                    // SAFETY: `ep_raw` stays open until `poll_thread` is joined in `Drop`.
-                    let n = unsafe {
-                        libc::epoll_wait(ep_raw, events.as_mut_ptr(), events.len() as i32, -1)
+                    let n = match ep_for_poll.wait(-1, &mut events) {
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                     };
-                    if n < 0 {
-                        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                            continue;
-                        }
-                        break;
-                    }
-                    for ev in &events[..n as usize] {
-                        if ev.u64 == EPOLL_TOKEN_STOP {
+                    for ev in &events[..n] {
+                        if ev.data() == EPOLL_TOKEN_STOP {
                             return;
                         }
-                        let ctx_id = ev.u64 as u32;
-                        let hangup = (ev.events & (libc::EPOLLHUP | libc::EPOLLERR) as u32) != 0;
+                        let ctx_id = ev.data() as u32;
+                        let hangup = ev
+                            .event_set()
+                            .intersects(EventSet::HANG_UP | EventSet::ERROR);
                         let (rtx, rrx) = mpsc::sync_channel(1);
                         let job: VirglJob = Box::new(move |inner| {
                             if inner.ctx_poll_fds.contains_key(&ctx_id) {
@@ -1473,14 +1436,7 @@ impl VirglRenderer {
             return Err(-libc::EINVAL);
         }
         let mut aligned = vec![0u64; cmd.len().div_ceil(8)];
-        // SAFETY: `aligned` has `>= cmd.len()` writable bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                cmd.as_ptr(),
-                aligned.as_mut_ptr().cast::<u8>(),
-                cmd.len(),
-            );
-        }
+        bytemuck::cast_slice_mut::<u64, u8>(&mut aligned)[..cmd.len()].copy_from_slice(cmd);
         let ndw = (cmd.len() / 4) as c_int;
         self.exec(move |inner| {
             // SAFETY: `aligned` is 8-byte aligned and holds `ndw` dwords.

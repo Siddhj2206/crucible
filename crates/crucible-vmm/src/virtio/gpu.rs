@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -159,33 +159,20 @@ struct ScanoutMemfd {
 
 impl ScanoutMemfd {
     fn new(width: u32, height: u32) -> Option<Self> {
+        use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
         let len = (width as usize)
             .checked_mul(height as usize)?
             .checked_mul(4)?;
         if len == 0 {
             return None;
         }
-        // SAFETY: `memfd_create` with a static C string and `MFD_CLOEXEC | MFD_ALLOW_SEALING`.
-        let raw_fd = unsafe {
-            libc::memfd_create(
-                c"crucible-scanout".as_ptr(),
-                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-            )
-        };
-        if raw_fd < 0 {
-            return None;
-        }
-        // SAFETY: `raw_fd` is a valid newly created memfd.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        // SAFETY: `fd` is a valid memfd; `len` fits in `off_t`.
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
-            return None;
-        }
-        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-        // SAFETY: `fd` is a valid memfd created with `MFD_ALLOW_SEALING`.
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
-            return None;
-        }
+        let fd = memfd_create(
+            c"crucible-scanout",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .ok()?;
+        ftruncate(&fd, len as u64).ok()?;
+        fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL).ok()?;
         Some(Self {
             file: File::from(fd),
             len,

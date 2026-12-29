@@ -21,7 +21,7 @@ clap = { version = "4.5", features = ["derive"] }
 libc = "0.2"
 notify = "8"
 png = "0.17"
-rustix = { version = "1.1", default-features = false, features = ["std", "fs", "net", "time"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "net", "time", "event", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

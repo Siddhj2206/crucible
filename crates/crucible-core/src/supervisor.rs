@@ -867,10 +867,9 @@ fn spawn_with_pdeathsig_env(
 
     #[allow(
         unsafe_code,
-        reason = "pre_exec requires unsafe to call prctl(PR_SET_PDEATHSIG) and getppid() in the forked child before exec"
+        reason = "pre_exec requires unsafe to call prctl(PR_SET_PDEATHSIG/PR_SET_NO_NEW_PRIVS), setrlimit(RLIMIT_CORE), and getppid() before exec"
     )]
-    // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` and `getppid()` are
-    // async-signal-safe and touch no pointers or heap allocations.
+    // SAFETY: `prctl`, `setrlimit`, and `getppid` are async-signal-safe and touch no heap allocations.
     unsafe {
         cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
@@ -882,6 +881,16 @@ fn spawn_with_pdeathsig_env(
                     "parent process exited before exec",
                 ));
             }
+            // Irrevocably prevent privilege escalation via setuid/file-cap binaries.
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Disable core dumps so guest RAM / TPM secrets are never written to disk on crash.
+            let zero_core = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero_core);
             Ok(())
         });
     }

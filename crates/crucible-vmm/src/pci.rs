@@ -9,20 +9,17 @@ use crate::virtio::VirtioDevice;
 use crate::virtio::pci::{VIRTIO_PCI_BAR_SIZE, VirtioPciDevice, VirtioTransportSnapshot};
 use crate::virtio::vhost::VhostBackend;
 
-/// PCIe ECAM base address (256 MiB window: `0xE000_0000..0xF000_0000`, matching Q35 / OVMF).
-pub const PCIE_ECAM_BASE: u64 = 0xe000_0000;
-pub const PCIE_ECAM_SIZE: u64 = 0x1000_0000;
+pub use crate::layout::{
+    ACPI_PM_IO_BASE, ACPI_PM_TIMER_PORT, ACPI_SMI_EN_PORT, ACPI_SMI_STS_PORT, PCIE_ECAM_BASE,
+    PCIE_ECAM_SIZE,
+};
 /// Base GPA for 32-bit PCI MMIO BARs (`0x8000_0000..0xE000_0000`).
-pub const PCI_MMIO_BAR_BASE: u64 = 0x8000_0000;
+pub const PCI_MMIO_BAR_BASE: u64 = crate::layout::PCI_MMIO_HOLE_START;
 
 pub const PCI_CONFIG_ADDRESS_PORT: u16 = 0xcf8;
 pub const PCI_CONFIG_DATA_PORT: u16 = 0xcfc;
 
-pub const ACPI_PM_IO_BASE: u16 = 0x0600;
 pub const ACPI_PM1A_CNT_PORT: u16 = ACPI_PM_IO_BASE + 0x04;
-pub const ACPI_PM_TIMER_PORT: u16 = ACPI_PM_IO_BASE + 0x08;
-pub const ACPI_SMI_EN_PORT: u16 = ACPI_PM_IO_BASE + 0x30;
-pub const ACPI_SMI_STS_PORT: u16 = ACPI_PM_IO_BASE + 0x34;
 
 // Q35 MCH (`00:00.0`) SMRAM / TSEG registers.
 const MCH_EXT_TSEG_MBYTES: usize = 0x50;
@@ -359,11 +356,31 @@ impl PciFunction {
 
     pub fn write_u32(&mut self, offset: usize, val: u32) {
         let aligned = offset & !3;
-        if aligned + 4 > self.config.len() || aligned == 0x00 || aligned == 0x08 {
+        // Enforce PCIe read-only header fields: Vendor/Device (0x00), Rev/Class (0x08),
+        // Cardbus/Subsystem/ExpROM/CapPtr/Reserved (0x28..0x38).
+        if aligned + 4 > self.config.len()
+            || matches!(aligned, 0x00 | 0x08 | 0x28 | 0x2c | 0x30 | 0x34 | 0x38)
+        {
             return;
         }
         if aligned == 0x04 {
-            self.config[0x04..0x06].copy_from_slice(&((val & 0xffff) as u16).to_le_bytes());
+            // Command register: allow standard R/W bits (I/O, Mem, BusMaster, SERR, INTx Disable);
+            // Status register (0x06..0x07) is preserved read-only.
+            let cmd = (val as u16) & 0x0547;
+            self.config[0x04..0x06].copy_from_slice(&cmd.to_le_bytes());
+            return;
+        }
+        if aligned == 0x0c {
+            // Preserve read-only Header Type (byte 0x0e); allow Cache Line / Latency / BIST.
+            let bytes = val.to_le_bytes();
+            self.config[0x0c] = bytes[0];
+            self.config[0x0d] = bytes[1];
+            self.config[0x0f] = bytes[3];
+            return;
+        }
+        if aligned == 0x3c {
+            // Only Interrupt Line (byte 0x3c) is R/W; Interrupt Pin / MinGnt / MaxLat are RO.
+            self.config[0x3c] = val as u8;
             return;
         }
         if (0x10..0x28).contains(&aligned) {
@@ -771,5 +788,42 @@ mod tests {
         let mut bar_sz = [0u8; 4];
         assert!(bus.ecam_read(ecam + 0x10, &mut bar_sz));
         assert_eq!(u32::from_le_bytes(bar_sz), 0xffff_0004);
+    }
+
+    #[test]
+    fn pci_function_protects_readonly_header_fields() {
+        let mut func = PciFunction::new(0, 1, 0, 0x1af4, 0x1044);
+        func.set_class(0x00, 0xff, 0x00, 0x01);
+        func.set_header_type(0x00);
+        func.set_subsystem(0x1af4, 0x0044);
+        func.set_interrupt(11, 1);
+        let cap_off = func.add_capability(&[0x09, 0x00, 0x04, 0x01]);
+
+        let orig_id = func.read_u32(0x00);
+        let orig_cls = func.read_u32(0x08);
+        let orig_sub = func.read_u32(0x2c);
+        let orig_cap = func.read_u32(0x34);
+
+        // Attempt to overwrite read-only fields.
+        for off in [0x00, 0x08, 0x28, 0x2c, 0x30, 0x34, 0x38] {
+            func.write_u32(off, 0xdead_beef);
+        }
+        assert_eq!(func.read_u32(0x00), orig_id);
+        assert_eq!(func.read_u32(0x08), orig_cls);
+        assert_eq!(func.read_u32(0x2c), orig_sub);
+        assert_eq!(func.read_u32(0x34), orig_cap);
+        assert_eq!(func.read_u32(0x34) & 0xff, u32::from(cap_off));
+
+        // Header type (byte 0x0e) stays 0, Interrupt Pin (byte 0x3d) stays 1.
+        func.write_u32(0x0c, 0xffff_ffff);
+        assert_eq!((func.read_u32(0x0c) >> 16) & 0xff, 0x00);
+        func.write_u32(0x3c, 0xffff_ff22);
+        assert_eq!(func.read_u32(0x3c) & 0xff, 0x22);
+        assert_eq!((func.read_u32(0x3c) >> 8) & 0xff, 0x01);
+
+        // Command register masks reserved bits while preserving Status Capabilities bit.
+        func.write_u32(0x04, 0xffff_ffff);
+        assert_eq!(func.read_u32(0x04) & 0xffff, 0x0547);
+        assert_ne!(func.read_u32(0x04) & (0x0010 << 16), 0);
     }
 }

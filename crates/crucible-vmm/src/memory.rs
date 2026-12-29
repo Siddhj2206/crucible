@@ -1,16 +1,15 @@
 #![allow(
     unsafe_code,
-    reason = "Audited memfd_create + ftruncate + madvise(MADV_HUGEPAGE) for guest RAM"
+    reason = "Single audited madvise(MADV_HUGEPAGE) hint on GuestMemoryMmap regions"
 )]
 
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::fs::File;
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rustix::fs::{MemfdFlags, SeekFrom, ftruncate, memfd_create, seek};
 use vhost::VhostUserMemoryRegionInfo;
 use vm_memory::{
     Address, Bytes, FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryMmap,
@@ -18,12 +17,7 @@ use vm_memory::{
 };
 
 use crate::error::{Result, VmmError};
-
-/// Start of the 32-bit PCI MMIO hole (2 GiB; leaves `0x8000_0000..0xE000_0000` for PCI BARs).
-pub const PCI_MMIO_HOLE_START: u64 = 0x8000_0000;
-
-/// Start of high guest RAM above the 32-bit PCI MMIO hole (4 GiB).
-pub const HIGH_RAM_START: u64 = 0x1_0000_0000;
+pub use crate::layout::{HIGH_RAM_START, PCI_MMIO_HOLE_START};
 
 /// `memfd`-backed guest physical RAM wrapped in `rust-vmm`'s `GuestMemoryMmap`.
 ///
@@ -46,27 +40,13 @@ impl GuestMemory {
             )));
         }
 
-        let name = CString::new("crucible-guest-ram")
-            .map_err(|err| VmmError::Memory(format!("invalid memfd name: {err}")))?;
-        // SAFETY: Valid NUL-terminated name and standard Linux `memfd_create` flags.
-        let raw_fd = unsafe {
-            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
-        };
-        if raw_fd < 0 {
-            return Err(VmmError::Memory(format!(
-                "memfd_create failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        // SAFETY: `raw_fd` is a valid newly created file descriptor.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        // SAFETY: `fd` is a valid memfd descriptor; `size` fits in `off_t` on 64-bit Linux.
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) } < 0 {
-            return Err(VmmError::Memory(format!(
-                "ftruncate({size}) failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
+        let fd = memfd_create(
+            c"crucible-guest-ram",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(|err| VmmError::Memory(format!("memfd_create failed: {err}")))?;
+        ftruncate(&fd, size as u64)
+            .map_err(|err| VmmError::Memory(format!("ftruncate({size}) failed: {err}")))?;
 
         let low_size = size.min(PCI_MMIO_HOLE_START as usize);
         let high_size = size.saturating_sub(PCI_MMIO_HOLE_START as usize);
@@ -207,36 +187,29 @@ impl GuestMemory {
 
     /// Returns allocated `(gpa, len)` extents in the backing `memfd` via `SEEK_DATA`/`SEEK_HOLE`.
     pub fn allocated_data_ranges(&self) -> Vec<(u64, u64)> {
-        let fd = self.fd.as_raw_fd();
         let low_size = self.low_ram_size() as u64;
         let total_size = self.size as u64;
         let mut out = Vec::new();
         let mut off = 0u64;
 
         while off < total_size {
-            // SAFETY: `fd` is a valid open `memfd`; `SEEK_DATA` queries extent metadata.
-            let data_start = unsafe { libc::lseek(fd, off as libc::off_t, libc::SEEK_DATA) };
-            if data_start < 0 {
-                if io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
-                    break;
+            let data_start = match seek(&self.fd, SeekFrom::Data(off)) {
+                Ok(pos) => pos,
+                Err(rustix::io::Errno::NXIO) => break,
+                Err(_) => {
+                    return self
+                        .kvm_regions()
+                        .into_iter()
+                        .map(|(gpa, len, _)| (gpa, len))
+                        .collect();
                 }
-                return self
-                    .kvm_regions()
-                    .into_iter()
-                    .map(|(gpa, len, _)| (gpa, len))
-                    .collect();
-            }
-            let data_start = data_start as u64;
+            };
             if data_start >= total_size {
                 break;
             }
-            // SAFETY: `fd` is a valid open `memfd`; `SEEK_HOLE` finds end of data extent.
-            let end_raw = unsafe { libc::lseek(fd, data_start as libc::off_t, libc::SEEK_HOLE) };
-            let data_end = if end_raw < 0 {
-                total_size
-            } else {
-                (end_raw as u64).min(total_size)
-            };
+            let data_end = seek(&self.fd, SeekFrom::Hole(data_start))
+                .map(|pos| pos.min(total_size))
+                .unwrap_or(total_size);
             if data_end <= data_start {
                 break;
             }

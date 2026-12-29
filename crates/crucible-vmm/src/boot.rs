@@ -19,9 +19,7 @@ pub const CMDLINE_ADDR: u64 = 0x0002_0000;
 pub const KERNEL_LOAD_ADDR: u64 = 0x0010_0000; // 1 MiB
 pub const KERNEL_64BIT_ENTRY: u64 = KERNEL_LOAD_ADDR + 0x200; // startup_64
 
-/// KVM TSS & identity map addresses in the 32-bit PCI/MMIO hole (below 4 GiB).
-pub const KVM_TSS_ADDR: u64 = 0xfffb_d000;
-pub const KVM_IDENTITY_MAP_ADDR: u64 = 0xfffb_c000;
+pub use crate::layout::{KVM_IDENTITY_MAP_ADDR, KVM_TSS_ADDR};
 
 const BZIMAGE_MAGIC: u32 = 0x5372_6448; // "HdrS"
 const E820_RAM: u32 = 1;

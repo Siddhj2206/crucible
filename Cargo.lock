@@ -358,9 +358,11 @@ dependencies = [
 name = "crucible-vmm"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
+ "libloading 0.9.1",
  "png",
  "rustix",
  "serde",

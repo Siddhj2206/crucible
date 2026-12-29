@@ -27,10 +27,9 @@ use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VmFd};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::error::{Result, VmmError};
+pub use crate::layout::KVM_SMM_ADDRESS_SPACE;
+use crate::layout::{FIRST_MSI_GSI, MachineLayout};
 use crate::memory::GuestMemory;
-
-/// First dynamic GSI reserved for MSI/MSI-X `irqfd` routes (GSIs `0..24` belong to PIC/IOAPIC).
-const FIRST_MSI_GSI: u32 = 24;
 
 /// Target guest OS family, used to select paravirtualization CPUID/MSR enlightenments.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -79,12 +78,19 @@ pub fn build_vcpu_cpuid(
                 }
             }
             0x0b | 0x1f => {
-                // Extended Topology Enumeration: EDX = x2APIC ID of this vCPU.
+                // Extended Topology Enumeration: EDX = x2APIC ID, EAX[4:0] = bit shift for next level.
+                let (smt_shift, core_shift) = MachineLayout::cpuid_topology_shifts(logical_cpus);
                 entry.edx = vcpu_id;
                 let level_type = (entry.ecx >> 8) & 0xff;
                 match level_type {
-                    1 => entry.ebx = (entry.ebx & 0xffff_0000) | 1, // SMT: 1 thread/core
-                    2 => entry.ebx = (entry.ebx & 0xffff_0000) | logical_cpus, // Core level
+                    1 => {
+                        entry.eax = (entry.eax & !0x1f) | (smt_shift & 0x1f);
+                        entry.ebx = (entry.ebx & 0xffff_0000) | 1; // SMT: 1 thread/core
+                    }
+                    2 => {
+                        entry.eax = (entry.eax & !0x1f) | (core_shift & 0x1f);
+                        entry.ebx = (entry.ebx & 0xffff_0000) | logical_cpus; // Core level
+                    }
                     _ => {}
                 }
             }
@@ -542,9 +548,6 @@ impl KvmSlotManager {
         Ok(())
     }
 }
-
-/// KVM Address Space ID for x86 System Management Mode (`KVM_CAP_MULTI_ADDRESS_SPACE`).
-pub const KVM_SMM_ADDRESS_SPACE: u32 = 1;
 
 /// Encodes a KVM `(slot, address_space_id)` pair for `kvm_userspace_memory_region.slot`.
 pub const fn kvm_slot_with_as(slot: u32, as_id: u32) -> u32 {

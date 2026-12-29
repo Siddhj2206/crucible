@@ -400,6 +400,7 @@ fn run_native_display_thread(
                         width,
                         height,
                         stride,
+                        ..
                     } => {
                         active_dmabuf = false;
                         if let Some(mapped) = MappedMemfdScanout::map(fd, width, height, stride)
@@ -416,26 +417,25 @@ fn run_native_display_thread(
                             }
                         }
                     }
-                    DisplayServerMsg::ScanoutDmaBuf {
-                        fd,
-                        width,
-                        height,
-                        stride,
-                        offset,
-                        fourcc,
-                        modifier,
-                        y0_top,
-                    } => {
+                    DisplayServerMsg::ScanoutDmaBuf(sc) => {
                         scanout = None;
                         active_dmabuf = true;
                         on_event(DisplayEvent::ScanoutDmaBuf(DisplayDmaBuf {
-                            width,
-                            height,
-                            crop: None,
-                            fourcc,
-                            modifier,
-                            y0_top,
-                            planes: vec![DisplayDmaBufPlane { fd, offset, stride }],
+                            width: sc.width,
+                            height: sc.height,
+                            crop: sc.crop,
+                            fourcc: sc.fourcc,
+                            modifier: sc.modifier,
+                            y0_top: sc.y0_top,
+                            planes: sc
+                                .planes
+                                .into_iter()
+                                .map(|p| DisplayDmaBufPlane {
+                                    fd: p.fd,
+                                    offset: p.offset,
+                                    stride: p.stride,
+                                })
+                                .collect(),
                         }));
                     }
                     DisplayServerMsg::Damage(rect) => {

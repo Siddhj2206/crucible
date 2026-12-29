@@ -31,6 +31,6 @@ pub use cua_server::{CuaRequest, CuaResponse, CuaServer, ReleaseInputSource};
 pub use error::{Result, VmmError};
 pub use kvm::GuestOsFamily;
 pub use machine::{
-    BootSource, DiskSpec, RunBudget, SharedFsSpec, StopReason, VmRunSummary, VmSpec,
-    VmmControlHandle, VmmMachine,
+    BootSource, DiskSpec, RunBudget, SharedFsSpec, StopReason, VmLifecycleState, VmRunSummary,
+    VmSpec, VmmControlHandle, VmmMachine, VmmRuntime, VmmRuntimeHandle,
 };

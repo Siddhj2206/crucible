@@ -139,6 +139,7 @@ impl Drop for QueueWorker {
 pub struct VirtioPciDevice {
     func: PciFunction,
     msix_cap_offset: u8,
+    bar0_base: Arc<AtomicU64>,
     shm_bar: Option<(usize, Arc<AtomicU64>)>,
     state: Arc<Mutex<TransportState>>,
     ioevents: Arc<Mutex<Vec<Option<RegisteredIoevent>>>>,
@@ -221,6 +222,7 @@ impl VirtioPciDevice {
         Self {
             func,
             msix_cap_offset,
+            bar0_base: Arc::new(AtomicU64::new(bar_base)),
             shm_bar: None,
             state: Arc::new(Mutex::new(TransportState {
                 backend,
@@ -258,6 +260,11 @@ impl VirtioPciDevice {
             .add_capability(&build_virtio_shm_cap(bar_idx as u8, shmid, 0, size));
         self.shm_bar = Some((bar_idx, gpa_tracker));
         self
+    }
+
+    /// Returns a lock-free atomic tracker for BAR0's current guest physical base address.
+    pub fn bar0_tracker(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.bar0_base)
     }
 
     fn ensure_worker(&mut self, mem: &Arc<GuestMemory>, irqs: &Arc<IrqRouter>) -> bool {
@@ -744,6 +751,9 @@ impl PciEndpoint for VirtioPciDevice {
         let new_bar = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
 
         if old_bar != new_bar {
+            let valid_bar = new_bar != 0 && (new_bar & 0xffff_0000_0000) != 0xffff_0000_0000;
+            self.bar0_base
+                .store(if valid_bar { new_bar } else { 0 }, Ordering::Release);
             self.unregister_all_ioevents();
             let (is_vhost, driver_ok) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -757,9 +767,7 @@ impl PciEndpoint for VirtioPciDevice {
                 self.worker = None;
             }
             // Re-bind ioeventfds / vhost if BAR0 moved to a real (non-probe) address.
-            if new_bar != 0
-                && (new_bar & 0xffff_0000_0000) != 0xffff_0000_0000
-                && let (Some(mem), Some(irqs)) = (self.last_mem.clone(), self.irqs.clone())
+            if valid_bar && let (Some(mem), Some(irqs)) = (self.last_mem.clone(), self.irqs.clone())
             {
                 if is_vhost && driver_ok {
                     self.activate_vhost_if_applicable(&mem, &irqs);

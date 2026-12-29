@@ -669,12 +669,14 @@ fn dispatch_cua_request(
             }
             Err(err) => CuaResponse::err(err.to_string()),
         },
-        CuaRequest::Pause => {
-            ctl.pause();
-            let mut resp = CuaResponse::ok();
-            resp.paused = Some(ctl.is_paused());
-            resp
-        }
+        CuaRequest::Pause => match ctl.pause() {
+            Ok(()) => {
+                let mut resp = CuaResponse::ok();
+                resp.paused = Some(ctl.is_paused());
+                resp
+            }
+            Err(err) => CuaResponse::err(err.to_string()),
+        },
         CuaRequest::Resume => {
             ctl.resume();
             let mut resp = CuaResponse::ok();

@@ -1620,37 +1620,29 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
 
     // Block SIGTERM/SIGINT so a dedicated `sigwait` thread can trigger clean VMM shutdown
     // (flushing pflash NVRAM and sending swtpm PTM_SHUTDOWN) with 0% idle CPU.
-    let active_ctl: std::sync::Arc<std::sync::Mutex<Option<crucible_vmm::VmmControlHandle>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    spawn_vmm_signal_watcher(std::sync::Arc::clone(&active_ctl));
-    let mut ctl_server_started = false;
+    let rt_handle = crucible_vmm::VmmRuntimeHandle::new();
+    spawn_vmm_signal_watcher(rt_handle.clone());
+    spawn_vmm_control_server(runtime.vmm_socket(), rt_handle.clone())?;
 
-    loop {
-        let mut machine =
-            crucible_vmm::VmmMachine::create(&spec).map_err(|e| Error::CommandFailed {
-                program: "crucible-vmm".into(),
-                message: e.to_string(),
-            })?;
-        let ctl = machine.control_handle();
-        *active_ctl.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctl.clone());
-        if !ctl_server_started {
-            spawn_vmm_control_server(runtime.vmm_socket(), std::sync::Arc::clone(&active_ctl))?;
-            ctl_server_started = true;
-        }
-
-        if env::var_os("CRUCIBLE_SERIAL_STDERR").is_some() {
-            let serial_ctl = ctl;
-            std::thread::spawn(move || {
-                use std::io::Read as _;
-                let mut stdin = std::io::stdin().lock();
-                let mut buf = [0u8; 64];
-                while let Ok(n) = stdin.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    serial_ctl.send_serial_input(&buf[..n]);
+    if env::var_os("CRUCIBLE_SERIAL_STDERR").is_some() {
+        let serial_ctl = rt_handle.clone();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 64];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 {
+                    break;
                 }
-            });
+                serial_ctl.send_serial_input(&buf[..n]);
+            }
+        });
+    }
+
+    let budget = crucible_vmm::RunBudget::unlimited();
+    crucible_vmm::VmmRuntime::run(&spec, &budget, &rt_handle, |machine, generation| {
+        if generation > 1 {
+            tracing::info!(vm = %args.vm, generation, "guest requested reset; rebooted native VMM");
         }
         // When launched directly (not via `VmSupervisor`), publish RuntimeState so Triton GUI's
         // `ViewportManager` discovers and attaches to `display.sock`.
@@ -1679,27 +1671,11 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
             };
             let _ = rt_state.save(&runtime);
         }
-        let budget = crucible_vmm::RunBudget {
-            max_exits: u64::MAX,
-            timeout: None,
-            stop_on_serial_contains: None,
-            stop_on_firmware_log_contains: None,
-            stop_on_first_frame: false,
-            trace_firmware_log: false,
-        };
-        let summary = machine.run(&budget).map_err(|e| Error::CommandFailed {
-            program: "crucible-vmm".into(),
-            message: e.to_string(),
-        })?;
-        *active_ctl.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if summary.stop_reason == crucible_vmm::StopReason::Reset {
-            // Keep `swtpm` running across guest reboots so the next iteration can reconnect.
-            machine.preserve_tpm_on_drop();
-            tracing::info!(vm = %args.vm, "guest requested reset; rebooting native VMM");
-            continue;
-        }
-        break;
-    }
+    })
+    .map_err(|e| Error::CommandFailed {
+        program: "crucible-vmm".into(),
+        message: e.to_string(),
+    })?;
 
     let _ = fs::remove_file(runtime.vmm_socket());
     if !args.supervised {
@@ -1709,11 +1685,10 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
 }
 
 /// Spawns a 0%-idle-CPU multi-client `vmm.sock` control listener (`ping`, `powerdown`,
-/// `reset`, `quit`) so CLI/GUI and cross-PID-namespace Flatpak commands can query
-/// liveness and drive graceful ACPI shutdown without disturbing `display.sock`.
+/// `reset`, `quit`, `pause`, `resume`) backed by [`crucible_vmm::VmmRuntimeHandle`].
 fn spawn_vmm_control_server(
     sock_path: PathBuf,
-    active_ctl: std::sync::Arc<std::sync::Mutex<Option<crucible_vmm::VmmControlHandle>>>,
+    rt_handle: crucible_vmm::VmmRuntimeHandle,
 ) -> crucible_core::Result<()> {
     use std::io::{BufRead, BufReader, Write as _};
     use std::os::unix::net::UnixListener;
@@ -1729,47 +1704,26 @@ fn spawn_vmm_control_server(
                 let mut reader = BufReader::new(stream);
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() {
-                    let cmd = line.trim();
-                    let resp = match cmd {
+                    let resp = match line.trim() {
                         "ping" => "ok\n",
                         "powerdown" => {
-                            if let Some(ctl) =
-                                active_ctl.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                            {
-                                ctl.request_power_button();
-                            }
+                            rt_handle.request_power_button();
                             "ok\n"
                         }
                         "reset" => {
-                            if let Some(ctl) =
-                                active_ctl.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                            {
-                                ctl.request_reset();
-                            }
+                            rt_handle.request_reset();
                             "ok\n"
                         }
                         "quit" => {
-                            if let Some(ctl) =
-                                active_ctl.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                            {
-                                ctl.request_shutdown();
-                            }
+                            rt_handle.request_shutdown();
                             "ok\n"
                         }
-                        "pause" => {
-                            if let Some(ctl) =
-                                active_ctl.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                            {
-                                ctl.pause();
-                            }
-                            "ok\n"
-                        }
+                        "pause" => match rt_handle.pause() {
+                            Ok(()) => "ok\n",
+                            Err(_) => "err pause failed\n",
+                        },
                         "resume" => {
-                            if let Some(ctl) =
-                                active_ctl.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                            {
-                                ctl.resume();
-                            }
+                            rt_handle.resume();
                             "ok\n"
                         }
                         _ => "err unknown command\n",
@@ -1787,9 +1741,7 @@ fn spawn_vmm_control_server(
     unsafe_code,
     reason = "POSIX pthread_sigmask + sigwait thread for clean SIGTERM/SIGINT VMM shutdown"
 )]
-fn spawn_vmm_signal_watcher(
-    active_ctl: std::sync::Arc<std::sync::Mutex<Option<crucible_vmm::VmmControlHandle>>>,
-) {
+fn spawn_vmm_signal_watcher(rt_handle: crucible_vmm::VmmRuntimeHandle) {
     // SAFETY: Standard POSIX sigset manipulation before spawning VMM threads.
     let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
     // SAFETY: `set` is initialized above; blocking SIGTERM/SIGINT on the main thread ensures
@@ -1805,13 +1757,8 @@ fn spawn_vmm_signal_watcher(
         .spawn(move || {
             let mut sig: libc::c_int = 0;
             // SAFETY: `set` and `sig` are valid stack variables; `sigwait` blocks with 0% CPU.
-            if unsafe { libc::sigwait(&set, &mut sig) } == 0
-                && let Some(ctl) = active_ctl
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-            {
-                ctl.request_shutdown();
+            if unsafe { libc::sigwait(&set, &mut sig) } == 0 {
+                rt_handle.request_shutdown();
             }
         });
 }

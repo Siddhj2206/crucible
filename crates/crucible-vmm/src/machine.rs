@@ -1,9 +1,8 @@
 #![allow(
     unsafe_code,
-    reason = "Audited KVM memory region registration and SIGUSR1 vCPU kick for clean shutdown"
+    reason = "Audited KVM memory region registration and KVM_SET_SIGNAL_MASK vCPU kick"
 )]
 
-use std::cell::Cell;
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -48,37 +47,30 @@ use crate::virtio::vhost::{VhostBackend, derive_vm_mac};
 
 const FOUR_GIB: u64 = 0x1_0000_0000;
 const VCPU_KICK_SIGNAL: libc::c_int = libc::SIGUSR1;
+/// `_IOW(0xAE, 0x8b, struct kvm_signal_mask)` on Linux x86_64.
+const KVM_SET_SIGNAL_MASK: libc::Ioctl = 0x4004_ae8b as libc::Ioctl;
 const MAX_FIRMWARE_LOG_BYTES: usize = 256 * 1024;
+const QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
 
 static INSTALL_KICK_HANDLER: Once = Once::new();
 
-thread_local! {
-    static ACTIVE_VCPU_PTR: Cell<*mut VcpuFd> = const { Cell::new(std::ptr::null_mut()) };
+#[repr(C)]
+struct KvmSignalMask {
+    len: u32,
+    sigset: [u8; 8],
 }
 
-extern "C" fn vcpu_kick_signal_handler(_sig: libc::c_int) {
-    // Setting `kvm_run->immediate_exit = 1` guarantees that even if this signal lands
-    // between `stop_requested.load()` and `ioctl(KVM_RUN)`, KVM returns immediately
-    // with `EINTR` instead of blocking indefinitely in `HLT`.
-    ACTIVE_VCPU_PTR.with(|cell| {
-        let ptr = cell.get();
-        if !ptr.is_null() {
-            // SAFETY: `ptr` points to the live `VcpuFd` on this thread's stack for the
-            // lifetime of `VcpuThreadGuard`; `set_kvm_immediate_exit` writes a single byte.
-            unsafe {
-                (*ptr).set_kvm_immediate_exit(1);
-            }
-        }
-    });
-}
+/// Async-signal-safe empty handler: `KVM_SET_SIGNAL_MASK` unblocks `SIGUSR1` atomically
+/// only while inside `ioctl(KVM_RUN)`, so kicks interrupt `KVM_RUN` with `EINTR` with
+/// zero raw pointers and zero Rust aliasing UB.
+extern "C" fn vcpu_kick_noop(_sig: libc::c_int) {}
 
 fn ensure_vcpu_kick_handler() {
     INSTALL_KICK_HANDLER.call_once(|| {
-        // SAFETY: Installing a no-op signal handler without `SA_RESTART` ensures
-        // `pthread_kill(tid, SIGUSR1)` interrupts `ioctl(KVM_RUN)` with `EINTR`.
+        // SAFETY: Installs an empty handler without `SA_RESTART` so `SIGUSR1` interrupts `KVM_RUN`.
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = vcpu_kick_signal_handler as *const () as libc::sighandler_t;
+            sa.sa_sigaction = vcpu_kick_noop as *const () as libc::sighandler_t;
             sa.sa_flags = 0;
             libc::sigemptyset(&mut sa.sa_mask);
             libc::sigaction(VCPU_KICK_SIGNAL, &sa, std::ptr::null_mut());
@@ -97,16 +89,15 @@ pub struct DiskSpec {
 /// How the VM boots.
 #[derive(Debug, Clone)]
 pub enum BootSource {
-    /// Direct 64-bit Linux `bzImage` boot (instant startup for agent sandboxes & tests).
     LinuxDirect {
         kernel: PathBuf,
         initrd: Option<PathBuf>,
         cmdline: String,
     },
-    /// Raw 16-bit real-mode code loaded at `load_addr` (for unit/self-tests).
-    RealModePayload { load_addr: u64, code: Vec<u8> },
-    /// UEFI firmware (`OVMF_CODE.fd` + `OVMF_VARS.fd`) mapped right below 4 GiB.
-    /// When `vars_writable` is true, CFI `pflash01` writes persist directly to `vars`.
+    RealModePayload {
+        load_addr: u64,
+        code: Vec<u8>,
+    },
     UefiFirmware {
         code: PathBuf,
         vars: PathBuf,
@@ -130,42 +121,58 @@ pub struct VmSpec {
     pub boot: BootSource,
     pub enable_rng: bool,
     pub enable_gpu: bool,
-    /// Enable 3D acceleration (Virgl2 OpenGL + Vulkan Venus + DMA-BUF) when `enable_gpu` is true.
     pub enable_3d: bool,
-    /// Allow Vulkan Venus tiers when `enable_3d` is true (`false` forces Virgl2/OpenGL-only).
     pub allow_venus: bool,
-    /// Enable `virtio-snd` audio output wired to host PipeWire.
     pub enable_audio: bool,
     pub display_size: (u32, u32),
     pub disks: Vec<DiskSpec>,
     pub cdrom_iso: Option<PathBuf>,
-    /// Optional `display.sock` path (`AF_UNIX` `SOCK_SEQPACKET`) for Triton GUI.
     pub display_socket: Option<PathBuf>,
-    /// Optional `cua.sock` path (`AF_UNIX` `SOCK_STREAM` JSON-lines) for Skydive CUA & checkpoints.
     pub cua_socket: Option<PathBuf>,
-    /// Optional directory for CoW disk checkpoint snapshots (defaults to a temp dir).
     pub checkpoint_dir: Option<PathBuf>,
-    /// Optional `serial.log` path to tee COM1 guest console output to disk.
     pub serial_log: Option<PathBuf>,
-    /// Optional `passt --vhost-user` socket path (`virtio-net`).
     pub vhost_net_socket: Option<PathBuf>,
-    /// Optional VM name used to derive a stable guest MAC address.
     pub vm_name: Option<String>,
-    /// Optional `virtiofsd` vhost-user shared folders (`virtio-fs`).
     pub shared_fs: Vec<SharedFsSpec>,
-    /// Optional guest CID (>= 3) for kernel `/dev/vhost-vsock`.
     pub vsock_cid: Option<u64>,
-    /// Enable x86 SMM + Q35 TSEG + SMM-gated `pflash01` for UEFI Secure Boot (`OVMF_CODE.secboot.fd`).
     pub enable_smm: bool,
-    /// Optional `swtpm` Unix control socket path for TPM 2.0 CRB (`0xFED4_0000`) + ACPI `TPM2`.
     pub tpm_socket: Option<PathBuf>,
+}
+
+impl VmSpec {
+    /// Minimal 1-vCPU, 16 MiB headless spec with all optional devices disabled.
+    pub fn minimal(boot: BootSource) -> Self {
+        Self {
+            vcpus: 1,
+            memory_mib: 16,
+            os_family: GuestOsFamily::LinuxKvm,
+            boot,
+            enable_rng: false,
+            enable_gpu: false,
+            enable_3d: false,
+            allow_venus: false,
+            enable_audio: false,
+            display_size: (1280, 720),
+            disks: Vec::new(),
+            cdrom_iso: None,
+            display_socket: None,
+            cua_socket: None,
+            checkpoint_dir: None,
+            serial_log: None,
+            vhost_net_socket: None,
+            vm_name: None,
+            shared_fs: Vec::new(),
+            vsock_cid: None,
+            enable_smm: false,
+            tpm_socket: None,
+        }
+    }
 }
 
 /// Stop condition for deterministic runs and automated tests.
 #[derive(Debug, Clone)]
 pub struct RunBudget {
     pub max_exits: u64,
-    /// Optional wall-clock timeout (`None` = run indefinitely until guest shutdown/signal).
     pub timeout: Option<Duration>,
     pub stop_on_serial_contains: Option<String>,
     pub stop_on_firmware_log_contains: Option<String>,
@@ -186,6 +193,37 @@ impl Default for RunBudget {
     }
 }
 
+impl RunBudget {
+    /// Unbounded production run budget (runs until guest shutdown, reset, or host signal).
+    pub fn unlimited() -> Self {
+        Self {
+            max_exits: u64::MAX,
+            timeout: None,
+            stop_on_serial_contains: None,
+            stop_on_firmware_log_contains: None,
+            stop_on_first_frame: false,
+            trace_firmware_log: false,
+        }
+    }
+}
+
+/// Explicit VM lifecycle state tracked by [`LifecycleCoordinator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmLifecycleState {
+    Created,
+    Starting,
+    Running,
+    Pausing,
+    Paused,
+    Resuming,
+    Quiescing,
+    Restoring,
+    Resetting,
+    Stopping,
+    Stopped,
+    Failed,
+}
+
 /// Summary returned when `VmmMachine::run` finishes.
 #[derive(Debug, Clone)]
 pub struct VmRunSummary {
@@ -202,6 +240,7 @@ pub enum StopReason {
     Halted,
     Shutdown,
     Reset,
+    Failed,
     SerialMatched,
     FirmwareLogMatched,
     FirstFrameRendered,
@@ -222,8 +261,9 @@ enum PauseCommand {
     },
 }
 
-#[derive(Default)]
-struct PauseState {
+struct LifecycleInner {
+    lifecycle: VmLifecycleState,
+    stop_reason: Option<StopReason>,
     active_vcpus: u32,
     paused_vcpus: u32,
     next_op_gen: u64,
@@ -233,79 +273,190 @@ struct PauseState {
     op_error: Option<String>,
 }
 
-/// Microsecond generation-acked vCPU pause/quiesce barrier for CoW checkpoints,
-/// rewinds, and GUI pause/resume.
-struct PauseBarrier {
+impl Default for LifecycleInner {
+    fn default() -> Self {
+        Self {
+            lifecycle: VmLifecycleState::Created,
+            stop_reason: None,
+            active_vcpus: 0,
+            paused_vcpus: 0,
+            next_op_gen: 0,
+            command: PauseCommand::None,
+            acked_count: 0,
+            captured: Vec::new(),
+            op_error: None,
+        }
+    }
+}
+
+/// Serializes global VM lifecycle transitions (`Created -> Running -> Paused/Quiescing -> Stopped/Failed`)
+/// and provides synchronous, observable vCPU pause/quiesce/restore coordination.
+struct LifecycleCoordinator {
     pause_requested: AtomicBool,
-    user_paused: AtomicBool,
+    stop_requested: AtomicBool,
     op_lock: Mutex<()>,
-    state: Mutex<PauseState>,
+    inner: Mutex<LifecycleInner>,
     all_paused_cv: Condvar,
     resume_cv: Condvar,
 }
 
-impl PauseBarrier {
+impl LifecycleCoordinator {
     fn new() -> Self {
         Self {
             pause_requested: AtomicBool::new(false),
-            user_paused: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
             op_lock: Mutex::new(()),
-            state: Mutex::new(PauseState::default()),
+            inner: Mutex::new(LifecycleInner::default()),
             all_paused_cv: Condvar::new(),
             resume_cv: Condvar::new(),
         }
     }
 
-    fn is_paused(&self) -> bool {
+    fn state(&self) -> VmLifecycleState {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lifecycle
+    }
+
+    fn set_state(&self, next: VmLifecycleState) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lifecycle = next;
+    }
+
+    fn is_pause_requested(&self) -> bool {
         self.pause_requested.load(Ordering::Acquire)
     }
 
-    fn is_user_paused(&self) -> bool {
-        self.user_paused.load(Ordering::Acquire)
+    fn is_stop_requested(&self) -> bool {
+        self.stop_requested.load(Ordering::Acquire)
     }
 
     fn register_vcpu(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.active_vcpus = st.active_vcpus.saturating_add(1);
     }
 
     fn unregister_vcpu(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.active_vcpus = st.active_vcpus.saturating_sub(1);
         self.all_paused_cv.notify_all();
     }
 
-    fn wake_on_stop(&self) {
-        let _st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    fn begin_stop(&self, reason: StopReason) {
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.stop_reason.is_none() {
+                st.stop_reason = Some(reason.clone());
+            }
+            st.lifecycle = match reason {
+                StopReason::Reset => VmLifecycleState::Resetting,
+                StopReason::Failed => VmLifecycleState::Failed,
+                _ => VmLifecycleState::Stopping,
+            };
+        }
+        self.stop_requested.store(true, Ordering::Release);
         self.pause_requested.store(false, Ordering::Release);
         self.resume_cv.notify_all();
         self.all_paused_cv.notify_all();
     }
 
-    fn park_vcpu(&self, vcpu_id: u32, vcpu: &VcpuFd, stop_requested: &AtomicBool) {
+    fn wait_until_quiesced<'a>(
+        &self,
+        mut st: std::sync::MutexGuard<'a, LifecycleInner>,
+        require_acks: bool,
+    ) -> std::sync::MutexGuard<'a, LifecycleInner> {
+        let deadline = Instant::now() + QUIESCE_TIMEOUT;
+        while (st.paused_vcpus < st.active_vcpus
+            || (require_acks && st.acked_count < st.active_vcpus))
+            && !self.is_stop_requested()
+        {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (next, _) = self
+                .all_paused_cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next;
+        }
+        st
+    }
+
+    fn pause_sync(&self, kick: impl Fn()) -> Result<()> {
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.lifecycle == VmLifecycleState::Paused {
+                return Ok(());
+            }
+            if self.is_stop_requested()
+                || matches!(
+                    st.lifecycle,
+                    VmLifecycleState::Stopping
+                        | VmLifecycleState::Stopped
+                        | VmLifecycleState::Failed
+                )
+            {
+                return Err(VmmError::Config("VM is stopping or stopped".into()));
+            }
+            st.lifecycle = VmLifecycleState::Pausing;
+            self.pause_requested.store(true, Ordering::Release);
+        }
+        kick();
+        let mut st =
+            self.wait_until_quiesced(self.inner.lock().unwrap_or_else(|e| e.into_inner()), false);
+        if st.paused_vcpus >= st.active_vcpus && !self.is_stop_requested() {
+            st.lifecycle = VmLifecycleState::Paused;
+            Ok(())
+        } else {
+            if !self.is_stop_requested() {
+                self.pause_requested.store(false, Ordering::Release);
+                st.lifecycle = VmLifecycleState::Running;
+                self.resume_cv.notify_all();
+            }
+            Err(VmmError::Config(
+                "timed out waiting for all vCPUs to pause".into(),
+            ))
+        }
+    }
+
+    fn resume_sync(&self) {
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            st.lifecycle,
+            VmLifecycleState::Paused | VmLifecycleState::Pausing
+        ) {
+            st.lifecycle = VmLifecycleState::Resuming;
+            self.pause_requested.store(false, Ordering::Release);
+            self.resume_cv.notify_all();
+            st.lifecycle = VmLifecycleState::Running;
+        }
+    }
+
+    fn park_vcpu(&self, vcpu_id: u32, vcpu: &VcpuFd) {
         let mut handled_gen = 0u64;
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.paused_vcpus = st.paused_vcpus.saturating_add(1);
         if st.paused_vcpus >= st.active_vcpus {
             self.all_paused_cv.notify_all();
         }
 
-        while self.pause_requested.load(Ordering::Acquire)
-            && !stop_requested.load(Ordering::Acquire)
-        {
+        while self.is_pause_requested() && !self.is_stop_requested() {
             match &st.command {
                 PauseCommand::Capture { op_gen } if *op_gen != handled_gen => {
                     let g = *op_gen;
                     drop(st);
-                    let cap_res = VcpuSnapshot::capture(vcpu, vcpu_id);
-                    st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    match cap_res {
+                    let res = VcpuSnapshot::capture(vcpu, vcpu_id);
+                    st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    match res {
                         Ok(snap) => st.captured.push(snap),
-                        Err(err) => {
-                            if st.op_error.is_none() {
-                                st.op_error = Some(err.to_string());
-                            }
-                        }
+                        Err(err) if st.op_error.is_none() => st.op_error = Some(err.to_string()),
+                        Err(_) => {}
                     }
                     handled_gen = g;
                     st.acked_count = st.acked_count.saturating_add(1);
@@ -324,7 +475,7 @@ impl PauseBarrier {
                             "missing vCPU {vcpu_id} snapshot during rewind"
                         ))),
                     };
-                    st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if let Err(err) = res
                         && st.op_error.is_none()
                     {
@@ -341,20 +492,20 @@ impl PauseBarrier {
             }
             st = self.resume_cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-
         st.paused_vcpus = st.paused_vcpus.saturating_sub(1);
     }
 }
 
 /// Shared platform state accessed by all vCPU threads via fine-grained per-device locks
-/// (zero global BQL; hot VirtIO data path bypasses vCPU exits via `ioeventfd`/`irqfd`).
+/// (zero global BQL and zero global PCI bus lock).
 struct SharedPlatform {
+    generation: u64,
     vm: Arc<VmFd>,
     memory: Arc<GuestMemory>,
     dma_memory: DmaMemory,
     irqs: Arc<IrqRouter>,
     serial: Mutex<Serial16550>,
-    pci_bus: Mutex<PciBus>,
+    pci_bus: PciBus,
     pflash: Mutex<Option<CfiPflash01>>,
     tpm: Mutex<Option<TpmCrb>>,
     smm: Option<Arc<SmmController>>,
@@ -366,9 +517,7 @@ struct SharedPlatform {
     surface: Arc<FrameSurface>,
     disks: Vec<DiskCheckpointHandle>,
     checkpoints: Mutex<CheckpointEngine>,
-    pause: PauseBarrier,
-    stop_requested: AtomicBool,
-    stop_reason: Mutex<Option<StopReason>>,
+    lifecycle: LifecycleCoordinator,
     total_exits: AtomicU64,
     vcpu_smi_pending: Vec<AtomicBool>,
     vcpu_tids: Mutex<Vec<(u32, libc::pthread_t)>>,
@@ -379,8 +528,7 @@ impl SharedPlatform {
     fn kick_all_vcpus(&self) {
         let tids = self.vcpu_tids.lock().unwrap_or_else(|e| e.into_inner());
         for &(_, tid) in tids.iter() {
-            // SAFETY: `tid` is an active vCPU thread registered by `VcpuThreadGuard`
-            // under `vcpu_tids`; `VCPU_KICK_SIGNAL` sets `immediate_exit = 1` without `SA_RESTART`.
+            // SAFETY: `tid` is an active vCPU thread registered by `VcpuThreadGuard`.
             unsafe {
                 let _ = libc::pthread_kill(tid, VCPU_KICK_SIGNAL);
             }
@@ -388,35 +536,34 @@ impl SharedPlatform {
     }
 
     fn request_stop(&self, reason: StopReason) {
-        {
-            let mut slot = self.stop_reason.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.is_none() {
-                *slot = Some(reason);
-            }
-        }
-        self.stop_requested.store(true, Ordering::Release);
-        self.pause.wake_on_stop();
+        self.lifecycle.begin_stop(reason);
         let _ = self.stop_evt.write(1);
         self.surface.wake_waiters();
         self.kick_all_vcpus();
     }
 
-    /// Quiesces all active vCPU threads, runs `f` with captured vCPU states (if requested),
-    /// waits for synchronous vCPU acknowledgment of any restored state, and resumes execution.
     fn with_vcpus_paused<R>(
         &self,
         capture_vcpus: bool,
         f: impl FnOnce(Vec<VcpuSnapshot>) -> Result<(R, Option<Vec<VcpuSnapshot>>)>,
     ) -> Result<R> {
-        let _op_guard = self.pause.op_lock.lock().unwrap_or_else(|e| e.into_inner());
-
-        if self.stop_requested.load(Ordering::Acquire) {
+        let _op = self
+            .lifecycle
+            .op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.lifecycle.is_stop_requested() {
             return Err(VmmError::Config("VM is stopping".into()));
         }
 
-        let was_user_paused = self.pause.is_user_paused();
-        {
-            let mut st = self.pause.state.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_state = {
+            let mut st = self
+                .lifecycle
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = st.lifecycle;
+            st.lifecycle = VmLifecycleState::Quiescing;
             st.command = PauseCommand::None;
             st.acked_count = 0;
             st.captured.clear();
@@ -427,56 +574,58 @@ impl SharedPlatform {
                     op_gen: st.next_op_gen,
                 };
             }
-            self.pause.pause_requested.store(true, Ordering::Release);
-            self.pause.resume_cv.notify_all();
-        }
+            self.lifecycle
+                .pause_requested
+                .store(true, Ordering::Release);
+            self.lifecycle.resume_cv.notify_all();
+            prev
+        };
+        let was_paused = prev_state == VmLifecycleState::Paused;
         self.kick_all_vcpus();
 
         let captured = {
-            let mut st = self.pause.state.lock().unwrap_or_else(|e| e.into_inner());
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while (st.paused_vcpus < st.active_vcpus
-                || (capture_vcpus && st.acked_count < st.active_vcpus))
-                && !self.stop_requested.load(Ordering::Acquire)
-            {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                let (next, _) = self
-                    .pause
-                    .all_paused_cv
-                    .wait_timeout(st, rem)
-                    .unwrap_or_else(|e| e.into_inner());
-                st = next;
-            }
-            let quiesced = st.paused_vcpus >= st.active_vcpus
+            let mut st = self.lifecycle.wait_until_quiesced(
+                self.lifecycle
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+                capture_vcpus,
+            );
+            let ok = st.paused_vcpus >= st.active_vcpus
                 && (!capture_vcpus || st.acked_count >= st.active_vcpus)
-                && !self.stop_requested.load(Ordering::Acquire);
-            let cap_err = st.op_error.take();
+                && !self.lifecycle.is_stop_requested();
+            let err = st.op_error.take();
             let snaps = std::mem::take(&mut st.captured);
             st.command = PauseCommand::None;
-            if !quiesced || cap_err.is_some() {
-                if !was_user_paused {
-                    self.pause.pause_requested.store(false, Ordering::Release);
-                    self.pause.resume_cv.notify_all();
+            if !ok || err.is_some() {
+                if !was_paused && !self.lifecycle.is_stop_requested() {
+                    self.lifecycle
+                        .pause_requested
+                        .store(false, Ordering::Release);
+                    st.lifecycle = VmLifecycleState::Running;
+                    self.lifecycle.resume_cv.notify_all();
+                } else if was_paused {
+                    st.lifecycle = VmLifecycleState::Paused;
                 }
-                return Err(VmmError::Config(cap_err.unwrap_or_else(|| {
+                return Err(VmmError::Config(err.unwrap_or_else(|| {
                     "timed out waiting for all vCPUs to quiesce".into()
                 })));
             }
             snaps
         };
 
-        let result = f(captured);
-
-        let (ret, restore_vcpus) = match result {
+        let (ret, restore_vcpus) = match f(captured) {
             Ok((r, restore)) => (Ok(r), restore),
             Err(e) => (Err(e), None),
         };
 
         if let Some(snaps) = restore_vcpus {
-            let mut st = self.pause.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self
+                .lifecycle
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.lifecycle = VmLifecycleState::Restoring;
             st.acked_count = 0;
             st.op_error = None;
             st.next_op_gen = st.next_op_gen.wrapping_add(1).max(1);
@@ -484,41 +633,40 @@ impl SharedPlatform {
                 op_gen: st.next_op_gen,
                 snaps,
             };
-            self.pause.resume_cv.notify_all();
+            self.lifecycle.resume_cv.notify_all();
 
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while st.acked_count < st.active_vcpus && !self.stop_requested.load(Ordering::Acquire) {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                let (next, _) = self
-                    .pause
-                    .all_paused_cv
-                    .wait_timeout(st, rem)
-                    .unwrap_or_else(|e| e.into_inner());
-                st = next;
-            }
-            let restore_err = st.op_error.take();
+            let mut st = self.lifecycle.wait_until_quiesced(st, true);
+            let err = st.op_error.take();
             let all_acked = st.acked_count >= st.active_vcpus;
             st.command = PauseCommand::None;
-            if !all_acked || restore_err.is_some() {
-                self.pause.user_paused.store(true, Ordering::Release);
-                return Err(VmmError::Config(restore_err.unwrap_or_else(|| {
+            if !all_acked || err.is_some() {
+                // Never silently resume partially restored state.
+                st.lifecycle = VmLifecycleState::Failed;
+                return Err(VmmError::Config(err.unwrap_or_else(|| {
                     "timed out waiting for vCPUs to restore checkpoint state".into()
                 })));
             }
         }
 
-        if !was_user_paused {
-            let _st = self.pause.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.pause.pause_requested.store(false, Ordering::Release);
-            self.pause.resume_cv.notify_all();
+        let mut st = self
+            .lifecycle
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.lifecycle.is_stop_requested() {
+            if was_paused {
+                st.lifecycle = VmLifecycleState::Paused;
+            } else {
+                self.lifecycle
+                    .pause_requested
+                    .store(false, Ordering::Release);
+                st.lifecycle = VmLifecycleState::Running;
+                self.lifecycle.resume_cv.notify_all();
+            }
         }
         ret
     }
 
-    /// Marks all other vCPUs for SMI injection and kicks them out of `KVM_RUN` immediately.
     fn broadcast_smi_to_others(&self, sender_vcpu_id: u32) {
         for (idx, flag) in self.vcpu_smi_pending.iter().enumerate() {
             if idx as u32 != sender_vcpu_id {
@@ -537,13 +685,21 @@ impl SharedPlatform {
     }
 }
 
-/// Thread-safe handle to request clean VM shutdown/reset from signal handlers or `vmm.sock`.
+/// Thread-safe handle to control a single [`VmmMachine`] instance.
 #[derive(Clone)]
 pub struct VmmControlHandle {
     platform: Arc<SharedPlatform>,
 }
 
 impl VmmControlHandle {
+    pub fn generation(&self) -> u64 {
+        self.platform.generation
+    }
+
+    pub fn state(&self) -> VmLifecycleState {
+        self.platform.lifecycle.state()
+    }
+
     pub fn request_shutdown(&self) {
         self.platform.request_stop(StopReason::Shutdown);
     }
@@ -552,7 +708,6 @@ impl VmmControlHandle {
         self.platform.request_stop(StopReason::Reset);
     }
 
-    /// Injects host-to-guest bytes into COM1's RX FIFO and asserts COM1 IRQ if enabled.
     pub fn send_serial_input(&self, bytes: &[u8]) {
         let raise = self
             .platform
@@ -565,70 +720,35 @@ impl VmmControlHandle {
         }
     }
 
-    /// Triggers a graceful guest ACPI power-button press (`PM1_STS.PWRBTN_STS` + SCI GSI 9).
     pub fn request_power_button(&self) {
-        let _enabled = self
+        let _ = self
             .platform
             .acpi_pm
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .trigger_power_button();
-        // Always pulse SCI (GSI 9) so ACPI guests that poll/handle PWRBTN_STS receive it.
         let _ = self.platform.irqs.pulse_irq(9);
     }
 
-    /// Returns a snapshot of the current 2D RGBA8888 framebuffer `(w, h, generation, pixels)`.
     pub fn snapshot_rgba(&self) -> (u32, u32, u64, Vec<u8>) {
         self.platform.surface.snapshot_rgba()
     }
 
-    /// Pauses all vCPU threads immediately via `SIGUSR1` + `PauseBarrier`.
-    pub fn pause(&self) {
-        let _op = self
-            .platform
-            .pause
-            .op_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    /// Synchronously pauses all active vCPU threads and waits until `Paused` is observed.
+    pub fn pause(&self) -> Result<()> {
         self.platform
-            .pause
-            .user_paused
-            .store(true, Ordering::Release);
-        self.platform
-            .pause
-            .pause_requested
-            .store(true, Ordering::Release);
-        self.platform.kick_all_vcpus();
+            .lifecycle
+            .pause_sync(|| self.platform.kick_all_vcpus())
     }
 
     /// Resumes all paused vCPU threads.
     pub fn resume(&self) {
-        let _op = self
-            .platform
-            .pause
-            .op_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.platform
-            .pause
-            .user_paused
-            .store(false, Ordering::Release);
-        let _st = self
-            .platform
-            .pause
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.platform
-            .pause
-            .pause_requested
-            .store(false, Ordering::Release);
-        self.platform.pause.resume_cv.notify_all();
+        self.platform.lifecycle.resume_sync();
     }
 
-    /// Returns `true` if the VM is currently paused by the user.
+    /// Returns `true` only when all vCPUs are actually observed in [`VmLifecycleState::Paused`].
     pub fn is_paused(&self) -> bool {
-        self.platform.pause.is_user_paused()
+        self.state() == VmLifecycleState::Paused
     }
 
     fn quiesced_ctx(&self) -> QuiescedVm<'_> {
@@ -640,7 +760,6 @@ impl VmmControlHandle {
         }
     }
 
-    /// Creates a named CoW memory + disk checkpoint (<50 ms after base epoch).
     pub fn checkpoint(&self, name: &str) -> Result<CheckpointInfo> {
         let ctx = self.quiesced_ctx();
         self.platform.with_vcpus_paused(true, |vcpus| {
@@ -649,12 +768,10 @@ impl VmmControlHandle {
                 .checkpoints
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let info = engine.create_checkpoint(name, vcpus, &ctx)?;
-            Ok((info, None))
+            Ok((engine.create_checkpoint(name, vcpus, &ctx)?, None))
         })
     }
 
-    /// Rewinds guest RAM, disks, and vCPU/device state back to a named checkpoint (<50 ms).
     pub fn rewind(&self, name: &str) -> Result<RewindReport> {
         let ctx = self.quiesced_ctx();
         self.platform.with_vcpus_paused(false, |_| {
@@ -668,7 +785,6 @@ impl VmmControlHandle {
         })
     }
 
-    /// Lists all active CoW checkpoints.
     pub fn list_checkpoints(&self) -> Vec<CheckpointInfo> {
         self.platform
             .checkpoints
@@ -677,7 +793,6 @@ impl VmmControlHandle {
             .list()
     }
 
-    /// Deletes a named checkpoint and releases its disk snapshots.
     pub fn delete_checkpoint(&self, name: &str) -> Result<bool> {
         let ctx = self.quiesced_ctx();
         self.platform
@@ -686,6 +801,183 @@ impl VmmControlHandle {
             .unwrap_or_else(|e| e.into_inner())
             .delete(name, &ctx)
     }
+}
+
+#[derive(Default)]
+struct RuntimeShared {
+    active: Option<VmmControlHandle>,
+    generation: u64,
+    shutdown_requested: bool,
+}
+
+/// Stable cross-reset control handle owned by [`VmmRuntime`] (used by `vmm.sock` and signal handlers).
+#[derive(Clone, Default)]
+pub struct VmmRuntimeHandle {
+    shared: Arc<Mutex<RuntimeShared>>,
+}
+
+impl VmmRuntimeHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    pub fn state(&self) -> VmLifecycleState {
+        self.active()
+            .map_or(VmLifecycleState::Stopped, |c| c.state())
+    }
+
+    pub fn request_shutdown(&self) {
+        let ctl = {
+            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown_requested = true;
+            st.active.clone()
+        };
+        if let Some(ctl) = ctl {
+            ctl.request_shutdown();
+        }
+    }
+
+    pub fn request_reset(&self) {
+        if let Some(ctl) = self.active() {
+            ctl.request_reset();
+        }
+    }
+
+    pub fn request_power_button(&self) {
+        if let Some(ctl) = self.active() {
+            ctl.request_power_button();
+        }
+    }
+
+    pub fn pause(&self) -> Result<()> {
+        match self.active() {
+            Some(ctl) => ctl.pause(),
+            None => Err(VmmError::Config("no active VM instance".into())),
+        }
+    }
+
+    pub fn resume(&self) {
+        if let Some(ctl) = self.active() {
+            ctl.resume();
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.active().is_some_and(|c| c.is_paused())
+    }
+
+    pub fn send_serial_input(&self, bytes: &[u8]) {
+        if let Some(ctl) = self.active() {
+            ctl.send_serial_input(bytes);
+        }
+    }
+
+    fn active(&self) -> Option<VmmControlHandle> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .clone()
+    }
+}
+
+/// Owns VM instance generations, startup, guest-initiated resets (`StopReason::Reset`),
+/// and TPM preservation across reboots so callers never implement reset loops.
+pub struct VmmRuntime;
+
+impl VmmRuntime {
+    /// Runs `spec` across guest resets until shutdown, halt, failure, or budget exhaustion.
+    pub fn run(
+        spec: &VmSpec,
+        budget: &RunBudget,
+        handle: &VmmRuntimeHandle,
+        mut on_instance_ready: impl FnMut(&VmmMachine, u64),
+    ) -> Result<VmRunSummary> {
+        loop {
+            let generation = {
+                let mut st = handle.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if st.shutdown_requested {
+                    return Ok(VmRunSummary {
+                        exits: 0,
+                        elapsed: Duration::ZERO,
+                        stop_reason: StopReason::Shutdown,
+                        serial_output: String::new(),
+                        firmware_log: String::new(),
+                        frame_generation: 0,
+                    });
+                }
+                st.generation = st.generation.saturating_add(1);
+                st.generation
+            };
+
+            let mut machine = VmmMachine::create_with_generation(spec, generation)?;
+            let ctl = machine.control_handle();
+            let already_stopping = {
+                let mut st = handle.shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.active = Some(ctl.clone());
+                st.shutdown_requested
+            };
+            if already_stopping {
+                ctl.request_shutdown();
+            }
+            on_instance_ready(&machine, generation);
+
+            let run_res = machine.run(budget);
+            {
+                let mut st = handle.shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.active = None;
+            }
+            let summary = run_res?;
+            if summary.stop_reason == StopReason::Reset {
+                // Keep `swtpm` running across guest reboots so the next generation reconnects.
+                machine.preserve_tpm_on_drop();
+                continue;
+            }
+            return Ok(summary);
+        }
+    }
+}
+
+fn register_mem_region(
+    vm: &VmFd,
+    slot: u32,
+    flags: u32,
+    gpa: u64,
+    size: u64,
+    host_ptr: u64,
+    enable_smm: bool,
+) -> Result<()> {
+    let region = kvm_userspace_memory_region {
+        slot,
+        flags,
+        guest_phys_addr: gpa,
+        memory_size: size,
+        userspace_addr: host_ptr,
+    };
+    // SAFETY: Caller keeps backing `GuestMemory` alive for the lifetime of `vm`.
+    unsafe {
+        vm.set_user_memory_region(region)
+            .map_err(|e| map_kvm_err("KVM_SET_USER_MEMORY_REGION", e))?;
+    }
+    if enable_smm {
+        let smm_region = kvm_userspace_memory_region {
+            slot: kvm_slot_with_as(slot, KVM_SMM_ADDRESS_SPACE),
+            ..region
+        };
+        // SAFETY: Same backing memory mirrored into KVM Address Space 1 (SMM).
+        unsafe {
+            vm.set_user_memory_region(smm_region)
+                .map_err(|e| map_kvm_err("KVM_SET_USER_MEMORY_REGION(smm)", e))?;
+        }
+    }
+    Ok(())
 }
 
 /// Crucible's multi-vCPU native Rust KVM Virtual Machine Monitor runtime.
@@ -703,8 +995,11 @@ pub struct VmmMachine {
 }
 
 impl VmmMachine {
-    /// Creates and initializes a KVM virtual machine from `spec`.
     pub fn create(spec: &VmSpec) -> Result<Self> {
+        Self::create_with_generation(spec, 1)
+    }
+
+    pub fn create_with_generation(spec: &VmSpec, generation: u64) -> Result<Self> {
         if spec.memory_mib == 0 {
             return Err(VmmError::Config("memory_mib must be > 0".into()));
         }
@@ -721,8 +1016,6 @@ impl VmmMachine {
             kvm.create_vm()
                 .map_err(|e| map_kvm_err("KVM_CREATE_VM", e))?,
         );
-
-        // Standard x86_64 KVM setup: TSS + identity map + in-kernel LAPIC/IOAPIC + PIT2.
         vm.set_tss_address(KVM_TSS_ADDR as usize)
             .map_err(|e| map_kvm_err("KVM_SET_TSS_ADDR", e))?;
         vm.set_identity_map_address(KVM_IDENTITY_MAP_ADDR)
@@ -743,47 +1036,17 @@ impl VmmMachine {
 
         let mem_size = (spec.memory_mib as usize) * 1024 * 1024;
         let memory = Arc::new(GuestMemory::new(mem_size)?);
-
-        // Register Low RAM (slot 0) and optional High RAM (slot 3, above 4 GiB) in Address Space 0,
-        // and mirror them into Address Space 1 (`KVM_SMM_ADDRESS_SPACE`) when SMM is enabled so
-        // vCPUs executing in SMM always have full access to TSEG + guest RAM.
         for (idx, (gpa, size, host_ptr)) in memory.kvm_regions().into_iter().enumerate() {
             let slot = if idx == 0 { 0 } else { 3 };
-            let region = kvm_userspace_memory_region {
-                slot,
-                flags: 0,
-                guest_phys_addr: gpa,
-                memory_size: size,
-                userspace_addr: host_ptr,
-            };
-            // SAFETY: `memory` is owned by `SharedPlatform` for the lifetime of `vm`.
-            unsafe {
-                vm.set_user_memory_region(region)
-                    .map_err(|e| map_kvm_err("KVM_SET_USER_MEMORY_REGION", e))?;
-            }
-            if spec.enable_smm {
-                let smm_region = kvm_userspace_memory_region {
-                    slot: kvm_slot_with_as(slot, KVM_SMM_ADDRESS_SPACE),
-                    flags: 0,
-                    guest_phys_addr: gpa,
-                    memory_size: size,
-                    userspace_addr: host_ptr,
-                };
-                // SAFETY: Same backing memory; Address Space 1 is KVM's SMM memory view.
-                unsafe {
-                    vm.set_user_memory_region(smm_region)
-                        .map_err(|e| map_kvm_err("KVM_SET_USER_MEMORY_REGION(smm)", e))?;
-                }
-            }
+            register_mem_region(&vm, slot, 0, gpa, size, host_ptr, spec.enable_smm)?;
         }
 
         let smm_ctrl = spec
             .enable_smm
             .then(|| Arc::new(SmmController::new(Arc::clone(&vm), Arc::clone(&memory))));
-
         let irqs = Arc::new(IrqRouter::new(Arc::clone(&vm)));
-        let (disp_w, disp_h) = spec.display_size;
-        let surface = Arc::new(FrameSurface::new(disp_w.max(64), disp_h.max(64)));
+        let (disp_w, disp_h) = (spec.display_size.0.max(64), spec.display_size.1.max(64));
+        let surface = Arc::new(FrameSurface::new(disp_w, disp_h));
 
         let mut pci_bus = PciBus::new_q35_modern_with_smm(smm_ctrl.clone());
         let mut boot_paths = Vec::new();
@@ -802,6 +1065,7 @@ impl VmmMachine {
             let (slot, _) = pci_bus.add_virtio_device(0x01, 0x00, Box::new(cdrom));
             boot_paths.push(format!("/pci@i0cf8/scsi@{slot:x}/channel@0/disk@0,0"));
         }
+
         let mut display_server = None;
         let mut input_mux = None;
         let mut gpu_3d_active = false;
@@ -816,7 +1080,7 @@ impl VmmMachine {
 
             let shm_base = high_pci_mmio_base(mem_size as u64);
             let shm_gpa_tracker = Arc::new(AtomicU64::new(shm_base));
-            let nr_memslots = u32::try_from(kvm.check_extension_int(kvm_ioctls::Cap::NrMemslots))
+            let nr_memslots = u32::try_from(kvm.check_extension_int(Cap::NrMemslots))
                 .ok()
                 .filter(|&n| n > 32)
                 .unwrap_or(509);
@@ -831,19 +1095,14 @@ impl VmmMachine {
                 }
             });
 
-            let (mut gpu, gpu_handle) = VirtioGpu::new_with_options(
-                disp_w.max(64),
-                disp_h.max(64),
-                Arc::clone(&surface),
-                None,
-                gpu_3d_cfg,
-            );
+            let (mut gpu, gpu_handle) =
+                VirtioGpu::new_with_options(disp_w, disp_h, Arc::clone(&surface), None, gpu_3d_cfg);
             gpu_3d_active = gpu.has_3d();
             gpu_venus_active = gpu.has_venus();
             if let Some(sock_path) = &spec.display_socket {
                 let (srv, sink) = DisplayServer::start(
                     sock_path.clone(),
-                    (disp_w.max(64), disp_h.max(64)),
+                    (disp_w, disp_h),
                     mux.clone(),
                     gpu_handle,
                 )?;
@@ -851,8 +1110,6 @@ impl VmmMachine {
                 display_server = Some(srv);
             }
 
-            // Class 0x03 / Subclass 0x80 = non-VGA Display Controller (`virtio-gpu-pci`),
-            // so OVMF binds `VirtioGpuDxe` directly instead of legacy `QemuVideoDxe`.
             if gpu_3d_active {
                 pci_bus.add_virtio_device_with_shm(
                     0x03,
@@ -865,7 +1122,6 @@ impl VmmMachine {
             } else {
                 pci_bus.add_virtio_device(0x03, 0x80, Box::new(gpu));
             }
-            // Class 0x09 / Subclass 0x80 = Input Device Controller (`virtio-input-pci`)
             pci_bus.add_virtio_device(0x09, 0x80, Box::new(kbd));
             pci_bus.add_virtio_device(0x09, 0x80, Box::new(tab));
             pci_bus.add_virtio_device(0x09, 0x80, Box::new(ms));
@@ -873,26 +1129,22 @@ impl VmmMachine {
         }
 
         if spec.enable_audio {
-            // Class 0x04 / Subclass 0x01 = Multimedia Audio Device (`virtio-snd-pci`)
             pci_bus.add_virtio_device(
                 0x04,
                 0x01,
                 Box::new(VirtioSnd::new(spec.vm_name.as_deref())),
             );
         }
-
         if let Some(net_sock) = &spec.vhost_net_socket {
             let mac = derive_vm_mac(spec.vm_name.as_deref().unwrap_or("crucible"));
             pci_bus.add_vhost_device(VhostBackend::connect_user_net(net_sock, mac)?);
         }
-
         for fs_spec in &spec.shared_fs {
             pci_bus.add_vhost_device(VhostBackend::connect_user_fs(
                 &fs_spec.socket_path,
                 &fs_spec.tag,
             )?);
         }
-
         if let Some(cid) = spec.vsock_cid {
             pci_bus.add_vhost_device(VhostBackend::open_kern_vsock(memory.mmap_arc(), cid)?);
         }
@@ -914,177 +1166,19 @@ impl VmmMachine {
             spec.enable_smm,
         );
         fw_cfg.set_bootorder(&boot_paths);
-        let mut pflash_code = None;
-        let mut pflash_vars: Option<CfiPflash01> = None;
 
         let mut vcpus = Vec::with_capacity(num_vcpus as usize);
         for id in 0..num_vcpus {
-            let vcpu = vm
-                .create_vcpu(u64::from(id))
-                .map_err(|e| map_kvm_err("KVM_CREATE_VCPU", e))?;
-            vcpus.push(vcpu);
+            vcpus.push(
+                vm.create_vcpu(u64::from(id))
+                    .map_err(|e| map_kvm_err("KVM_CREATE_VCPU", e))?,
+            );
         }
 
-        match &spec.boot {
-            BootSource::LinuxDirect {
-                kernel,
-                initrd,
-                cmdline,
-            } => {
-                let loaded = load_linux_bzimage(&memory, kernel, initrd.as_deref(), cmdline)?;
-                configure_vcpu_for_linux_64bit(
-                    &kvm,
-                    &vcpus[0],
-                    0,
-                    num_vcpus,
-                    loaded.entry_rip,
-                    loaded.boot_params_gpa,
-                )?;
-                for (idx, vcpu) in vcpus.iter().enumerate().skip(1) {
-                    let cpuid = build_vcpu_cpuid(&kvm, idx as u32, num_vcpus, spec.os_family)?;
-                    vcpu.set_cpuid2(&cpuid)
-                        .map_err(|e| map_kvm_err("KVM_SET_CPUID2", e))?;
-                    vcpu.set_mp_state(kvm_mp_state {
-                        mp_state: KVM_MP_STATE_UNINITIALIZED,
-                    })
-                    .map_err(|e| map_kvm_err("KVM_SET_MP_STATE", e))?;
-                }
-            }
-            BootSource::RealModePayload { load_addr, code } => {
-                memory.write_slice(*load_addr, code)?;
-                let mut sregs = vcpus[0]
-                    .get_sregs()
-                    .map_err(|e| map_kvm_err("KVM_GET_SREGS", e))?;
-                sregs.cs.base = 0;
-                sregs.cs.selector = 0;
-                vcpus[0]
-                    .set_sregs(&sregs)
-                    .map_err(|e| map_kvm_err("KVM_SET_SREGS", e))?;
-                let regs = kvm_regs {
-                    rip: *load_addr,
-                    rflags: 0x2,
-                    ..Default::default()
-                };
-                vcpus[0]
-                    .set_regs(&regs)
-                    .map_err(|e| map_kvm_err("KVM_SET_REGS", e))?;
-            }
-            BootSource::UefiFirmware {
-                code,
-                vars,
-                vars_writable,
-            } => {
-                let code_bytes = fs::read(code)?;
-                let vars_bytes = fs::read(vars)?;
-                if code_bytes.is_empty() || !code_bytes.len().is_multiple_of(4096) {
-                    return Err(VmmError::Config(
-                        "OVMF_CODE.fd must be a non-empty multiple of 4096 bytes".into(),
-                    ));
-                }
-                if vars_bytes.is_empty() || !vars_bytes.len().is_multiple_of(4096) {
-                    return Err(VmmError::Config(
-                        "OVMF_VARS.fd must be a non-empty multiple of 4096 bytes".into(),
-                    ));
-                }
+        let (pflash_code, pflash_vars) =
+            setup_boot_vcpus(&kvm, &vm, &memory, &vcpus, spec, num_vcpus)?;
 
-                let code_gpa = FOUR_GIB - (code_bytes.len() as u64);
-                let vars_gpa = code_gpa - (vars_bytes.len() as u64);
-
-                let code_mem = GuestMemory::new(code_bytes.len())?;
-                code_mem.write_slice(0, &code_bytes)?;
-                let code_region = kvm_userspace_memory_region {
-                    slot: 1,
-                    flags: KVM_MEM_READONLY,
-                    guest_phys_addr: code_gpa,
-                    memory_size: code_bytes.len() as u64,
-                    userspace_addr: code_mem.host_addr(),
-                };
-                // SAFETY: `code_mem` is stored in `VmmMachine` for the lifetime of `vm`.
-                unsafe {
-                    vm.set_user_memory_region(code_region)
-                        .map_err(|e| map_kvm_err("KVM_SET_USER_MEMORY_REGION(code)", e))?;
-                }
-                if spec.enable_smm {
-                    let smm_code_region = kvm_userspace_memory_region {
-                        slot: kvm_slot_with_as(1, KVM_SMM_ADDRESS_SPACE),
-                        flags: KVM_MEM_READONLY,
-                        guest_phys_addr: code_gpa,
-                        memory_size: code_bytes.len() as u64,
-                        userspace_addr: code_mem.host_addr(),
-                    };
-                    // SAFETY: `code_mem` lives for the lifetime of `vm`.
-                    unsafe {
-                        vm.set_user_memory_region(smm_code_region)
-                            .map_err(|e| map_kvm_err("KVM_SET_USER_MEMORY_REGION(code_smm)", e))?;
-                    }
-                }
-
-                // Expose `OVMF_VARS.fd` via CFI `pflash01` MMIO so OVMF detects real flash
-                // (`FD behaves as FLASH`) and persists UEFI NVRAM (`BootOrder`, Secure Boot).
-                // When SMM is enabled, gate flash writes so only SMM code can modify NVRAM.
-                let backing = vars_writable.then_some(vars.as_path());
-                pflash_code = Some(code_mem);
-                pflash_vars = Some(
-                    CfiPflash01::new(vars_gpa, vars_bytes, backing)?
-                        .with_smm_only_writes(spec.enable_smm),
-                );
-
-                for (idx, vcpu) in vcpus.iter().enumerate() {
-                    let cpuid = build_vcpu_cpuid(&kvm, idx as u32, num_vcpus, spec.os_family)?;
-                    vcpu.set_cpuid2(&cpuid)
-                        .map_err(|e| map_kvm_err("KVM_SET_CPUID2", e))?;
-
-                    let mut sregs = vcpu
-                        .get_sregs()
-                        .map_err(|e| map_kvm_err("KVM_GET_SREGS", e))?;
-                    sregs.cs.selector = 0xf000;
-                    sregs.cs.base = 0xffff_0000;
-                    vcpu.set_sregs(&sregs)
-                        .map_err(|e| map_kvm_err("KVM_SET_SREGS", e))?;
-
-                    let regs = kvm_regs {
-                        rip: 0xfff0,
-                        rflags: 0x2,
-                        ..Default::default()
-                    };
-                    vcpu.set_regs(&regs)
-                        .map_err(|e| map_kvm_err("KVM_SET_REGS", e))?;
-
-                    if idx > 0 {
-                        // APs wait in UNINITIALIZED until OVMF MpInitLib / OS sends INIT-SIPI-SIPI.
-                        vcpu.set_mp_state(kvm_mp_state {
-                            mp_state: KVM_MP_STATE_UNINITIALIZED,
-                        })
-                        .map_err(|e| map_kvm_err("KVM_SET_MP_STATE", e))?;
-                    }
-                }
-            }
-        }
-
-        let serial_stderr = std::env::var_os("CRUCIBLE_SERIAL_STDERR").is_some();
-        let serial_log_file = spec.serial_log.as_ref().and_then(|p| {
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-                .ok()
-                .map(Mutex::new)
-        });
-        let serial = if serial_stderr || serial_log_file.is_some() {
-            Serial16550::new().with_tx_callback(move |b| {
-                use std::io::Write as _;
-                if serial_stderr {
-                    let _ = std::io::stderr().write_all(&[b]);
-                }
-                if let Some(f) = &serial_log_file
-                    && let Ok(mut file) = f.lock()
-                {
-                    let _ = file.write_all(&[b]);
-                }
-            })
-        } else {
-            Serial16550::new()
-        };
+        let serial = build_serial(spec.serial_log.as_ref());
         let checkpoint_dir = spec.checkpoint_dir.clone().unwrap_or_else(|| {
             std::env::temp_dir().join(format!(
                 "crucible-checkpoints-{}-{}",
@@ -1093,15 +1187,15 @@ impl VmmMachine {
             ))
         });
         let stop_evt = EventFd::new(libc::EFD_NONBLOCK)?;
-        let vcpu_smi_pending = (0..num_vcpus).map(|_| AtomicBool::new(false)).collect();
         let dma_memory = memory.dma_view();
         let platform = Arc::new(SharedPlatform {
+            generation,
             vm: Arc::clone(&vm),
             memory,
             dma_memory,
             irqs,
             serial: Mutex::new(serial),
-            pci_bus: Mutex::new(pci_bus),
+            pci_bus,
             pflash: Mutex::new(pflash_vars),
             tpm: Mutex::new(tpm),
             smm: smm_ctrl,
@@ -1113,22 +1207,19 @@ impl VmmMachine {
             surface: Arc::clone(&surface),
             disks: disk_checkpoint_handles,
             checkpoints: Mutex::new(CheckpointEngine::new(checkpoint_dir)),
-            pause: PauseBarrier::new(),
-            stop_requested: AtomicBool::new(false),
-            stop_reason: Mutex::new(None),
+            lifecycle: LifecycleCoordinator::new(),
             total_exits: AtomicU64::new(0),
-            vcpu_smi_pending,
+            vcpu_smi_pending: (0..num_vcpus).map(|_| AtomicBool::new(false)).collect(),
             vcpu_tids: Mutex::new(Vec::with_capacity(num_vcpus as usize)),
             stop_evt,
         });
 
         let cua_server = if let Some(cua_path) = &spec.cua_socket {
-            let ctl = VmmControlHandle {
-                platform: Arc::clone(&platform),
-            };
             Some(CuaServer::start(
                 cua_path.clone(),
-                ctl,
+                VmmControlHandle {
+                    platform: Arc::clone(&platform),
+                },
                 surface,
                 input_mux.clone(),
             )?)
@@ -1150,6 +1241,10 @@ impl VmmMachine {
         })
     }
 
+    pub fn generation(&self) -> u64 {
+        self.platform.generation
+    }
+
     pub fn has_3d(&self) -> bool {
         self.gpu_3d_active
     }
@@ -1158,8 +1253,6 @@ impl VmmMachine {
         self.gpu_venus_active
     }
 
-    /// Prevents `Drop` from sending `PTM_SHUTDOWN` to `swtpm` (used before guest reboot
-    /// so the supervisor's `swtpm` daemon stays alive for the next boot iteration).
     pub fn preserve_tpm_on_drop(&self) {
         if let Some(tpm) = self
             .platform
@@ -1195,112 +1288,84 @@ impl VmmMachine {
     }
 
     pub fn firmware_log(&self) -> String {
-        let log = self
-            .platform
-            .firmware_log
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        String::from_utf8_lossy(&log).into_owned()
+        String::from_utf8_lossy(
+            &self
+                .platform
+                .firmware_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+        .into_owned()
     }
 
-    /// Runs all vCPU threads concurrently until halt, shutdown, serial/firmware match,
-    /// first rendered frame, or budget exhaustion.
+    /// Runs all vCPU threads concurrently until halt, shutdown, reset, error, or budget exhaustion.
     pub fn run(&mut self, budget: &RunBudget) -> Result<VmRunSummary> {
         ensure_vcpu_kick_handler();
 
         let start = Instant::now();
-        self.platform.stop_requested.store(false, Ordering::Release);
-        *self
-            .platform
-            .stop_reason
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.platform
+            .lifecycle
+            .stop_requested
+            .store(false, Ordering::Release);
+        {
+            let mut st = self
+                .platform
+                .lifecycle
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.stop_reason = None;
+            st.lifecycle = VmLifecycleState::Running;
+        }
         self.platform.total_exits.store(0, Ordering::Relaxed);
         self.platform
             .vcpu_tids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-
-        // Drain any stale stop_evt signal from a prior `run()` call.
         let _ = self.platform.stop_evt.read();
 
         let budget_arc = Arc::new(budget.clone());
         let mut first_err: Option<VmmError> = None;
 
         thread::scope(|scope| {
-            // 1. Spawn zero-CPU-idle timeout watchdog when a wall-clock timeout is set.
             if let Some(timeout) = budget.timeout {
-                let watchdog_plat = Arc::clone(&self.platform);
-                scope.spawn(move || {
-                    let deadline = Instant::now() + timeout;
-                    let mut pfd = libc::pollfd {
-                        fd: watchdog_plat.stop_evt.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    loop {
-                        if watchdog_plat.stop_requested.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            watchdog_plat.request_stop(StopReason::TimedOut);
-                            return;
-                        }
-                        let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
-                        pfd.revents = 0;
-                        // SAFETY: `pfd` points to a single valid `pollfd` struct.
-                        let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                        if ret < 0 {
-                            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                                continue;
-                            }
-                            return;
-                        }
-                        if ret > 0 {
-                            return;
-                        }
-                    }
-                });
+                let plat = Arc::clone(&self.platform);
+                scope.spawn(move || run_timeout_watchdog(&plat, timeout));
             }
-
-            // 2. If `stop_on_first_frame` is enabled, wait event-driven on `FrameSurface`
-            //    so `ioeventfd` VirtIO-GPU flushes wake and stop the VM immediately.
             if budget.stop_on_first_frame {
-                let frame_plat = Arc::clone(&self.platform);
+                let plat = Arc::clone(&self.platform);
                 let frame_timeout = budget.timeout;
                 scope.spawn(move || {
-                    if frame_plat
+                    if plat
                         .surface
-                        .wait_for_change_or_cancel(0, frame_timeout, &frame_plat.stop_requested)
+                        .wait_for_change_or_cancel(0, frame_timeout, &plat.lifecycle.stop_requested)
                         .is_some()
-                        && !frame_plat.stop_requested.load(Ordering::Acquire)
+                        && !plat.lifecycle.is_stop_requested()
                     {
-                        frame_plat.request_stop(StopReason::FirstFrameRendered);
+                        plat.request_stop(StopReason::FirstFrameRendered);
                     }
                 });
             }
 
-            // 3. Spawn one OS thread per vCPU (zero BQL).
             let mut handles = Vec::with_capacity(self.vcpus.len());
             for (vcpu_id, vcpu) in self.vcpus.iter_mut().enumerate() {
                 let plat = Arc::clone(&self.platform);
                 let b = Arc::clone(&budget_arc);
-                let handle = scope.spawn(move || run_vcpu_loop(vcpu_id as u32, vcpu, &plat, &b));
-                handles.push(handle);
+                handles.push(scope.spawn(move || run_vcpu_thread(vcpu_id as u32, vcpu, &plat, &b)));
             }
 
             for handle in handles {
                 match handle.join() {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
+                        self.platform.request_stop(StopReason::Failed);
                         if first_err.is_none() {
                             first_err = Some(err);
                         }
                     }
                     Err(_) => {
-                        self.platform.request_stop(StopReason::Shutdown);
+                        self.platform.request_stop(StopReason::Failed);
                         if first_err.is_none() {
                             first_err = Some(VmmError::Config("vCPU thread panicked".into()));
                         }
@@ -1308,22 +1373,25 @@ impl VmmMachine {
                 }
             }
 
-            // Wake watchdog & frame watcher if they haven't exited yet.
             let _ = self.platform.stop_evt.write(1);
             self.platform.surface.wake_waiters();
         });
 
         if let Some(err) = first_err {
+            self.platform.lifecycle.set_state(VmLifecycleState::Failed);
             return Err(err);
         }
 
         let stop_reason = self
             .platform
-            .stop_reason
+            .lifecycle
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .stop_reason
             .clone()
             .unwrap_or(StopReason::Shutdown);
+        self.platform.lifecycle.set_state(VmLifecycleState::Stopped);
 
         Ok(VmRunSummary {
             exits: self.platform.total_exits.load(Ordering::Relaxed),
@@ -1336,37 +1404,277 @@ impl VmmMachine {
     }
 }
 
+fn setup_boot_vcpus(
+    kvm: &Kvm,
+    vm: &VmFd,
+    memory: &GuestMemory,
+    vcpus: &[VcpuFd],
+    spec: &VmSpec,
+    num_vcpus: u32,
+) -> Result<(Option<GuestMemory>, Option<CfiPflash01>)> {
+    match &spec.boot {
+        BootSource::LinuxDirect {
+            kernel,
+            initrd,
+            cmdline,
+        } => {
+            let loaded = load_linux_bzimage(memory, kernel, initrd.as_deref(), cmdline)?;
+            configure_vcpu_for_linux_64bit(
+                kvm,
+                &vcpus[0],
+                0,
+                num_vcpus,
+                loaded.entry_rip,
+                loaded.boot_params_gpa,
+            )?;
+            for (idx, vcpu) in vcpus.iter().enumerate().skip(1) {
+                let cpuid = build_vcpu_cpuid(kvm, idx as u32, num_vcpus, spec.os_family)?;
+                vcpu.set_cpuid2(&cpuid)
+                    .map_err(|e| map_kvm_err("KVM_SET_CPUID2", e))?;
+                vcpu.set_mp_state(kvm_mp_state {
+                    mp_state: KVM_MP_STATE_UNINITIALIZED,
+                })
+                .map_err(|e| map_kvm_err("KVM_SET_MP_STATE", e))?;
+            }
+            Ok((None, None))
+        }
+        BootSource::RealModePayload { load_addr, code } => {
+            memory.write_slice(*load_addr, code)?;
+            let mut sregs = vcpus[0]
+                .get_sregs()
+                .map_err(|e| map_kvm_err("KVM_GET_SREGS", e))?;
+            sregs.cs.base = 0;
+            sregs.cs.selector = 0;
+            vcpus[0]
+                .set_sregs(&sregs)
+                .map_err(|e| map_kvm_err("KVM_SET_SREGS", e))?;
+            vcpus[0]
+                .set_regs(&kvm_regs {
+                    rip: *load_addr,
+                    rflags: 0x2,
+                    ..Default::default()
+                })
+                .map_err(|e| map_kvm_err("KVM_SET_REGS", e))?;
+            Ok((None, None))
+        }
+        BootSource::UefiFirmware {
+            code,
+            vars,
+            vars_writable,
+        } => {
+            let code_bytes = fs::read(code)?;
+            let vars_bytes = fs::read(vars)?;
+            if code_bytes.is_empty() || !code_bytes.len().is_multiple_of(4096) {
+                return Err(VmmError::Config(
+                    "OVMF_CODE.fd must be a non-empty multiple of 4096 bytes".into(),
+                ));
+            }
+            if vars_bytes.is_empty() || !vars_bytes.len().is_multiple_of(4096) {
+                return Err(VmmError::Config(
+                    "OVMF_VARS.fd must be a non-empty multiple of 4096 bytes".into(),
+                ));
+            }
+
+            let code_gpa = FOUR_GIB - (code_bytes.len() as u64);
+            let vars_gpa = code_gpa - (vars_bytes.len() as u64);
+            let code_mem = GuestMemory::new(code_bytes.len())?;
+            code_mem.write_slice(0, &code_bytes)?;
+            register_mem_region(
+                vm,
+                1,
+                KVM_MEM_READONLY,
+                code_gpa,
+                code_bytes.len() as u64,
+                code_mem.host_addr(),
+                spec.enable_smm,
+            )?;
+
+            let pflash = CfiPflash01::new(
+                vars_gpa,
+                vars_bytes,
+                vars_writable.then_some(vars.as_path()),
+            )?
+            .with_smm_only_writes(spec.enable_smm);
+
+            for (idx, vcpu) in vcpus.iter().enumerate() {
+                let cpuid = build_vcpu_cpuid(kvm, idx as u32, num_vcpus, spec.os_family)?;
+                vcpu.set_cpuid2(&cpuid)
+                    .map_err(|e| map_kvm_err("KVM_SET_CPUID2", e))?;
+                let mut sregs = vcpu
+                    .get_sregs()
+                    .map_err(|e| map_kvm_err("KVM_GET_SREGS", e))?;
+                sregs.cs.selector = 0xf000;
+                sregs.cs.base = 0xffff_0000;
+                vcpu.set_sregs(&sregs)
+                    .map_err(|e| map_kvm_err("KVM_SET_SREGS", e))?;
+                vcpu.set_regs(&kvm_regs {
+                    rip: 0xfff0,
+                    rflags: 0x2,
+                    ..Default::default()
+                })
+                .map_err(|e| map_kvm_err("KVM_SET_REGS", e))?;
+                if idx > 0 {
+                    vcpu.set_mp_state(kvm_mp_state {
+                        mp_state: KVM_MP_STATE_UNINITIALIZED,
+                    })
+                    .map_err(|e| map_kvm_err("KVM_SET_MP_STATE", e))?;
+                }
+            }
+            Ok((Some(code_mem), Some(pflash)))
+        }
+    }
+}
+
+fn build_serial(serial_log: Option<&PathBuf>) -> Serial16550 {
+    let serial_stderr = std::env::var_os("CRUCIBLE_SERIAL_STDERR").is_some();
+    let log_file = serial_log.and_then(|p| {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .ok()
+            .map(Mutex::new)
+    });
+    if serial_stderr || log_file.is_some() {
+        Serial16550::new().with_tx_callback(move |b| {
+            use std::io::Write as _;
+            if serial_stderr {
+                let _ = std::io::stderr().write_all(&[b]);
+            }
+            if let Some(f) = &log_file
+                && let Ok(mut file) = f.lock()
+            {
+                let _ = file.write_all(&[b]);
+            }
+        })
+    } else {
+        Serial16550::new()
+    }
+}
+
+fn run_timeout_watchdog(plat: &SharedPlatform, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut pfd = libc::pollfd {
+        fd: plat.stop_evt.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        if plat.lifecycle.is_stop_requested() {
+            return;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            plat.request_stop(StopReason::TimedOut);
+            return;
+        }
+        pfd.revents = 0;
+        // SAFETY: `pfd` is a valid single `pollfd`.
+        let ret = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(i32::MAX as u128) as i32) };
+        if ret < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return;
+        }
+        if ret > 0 {
+            return;
+        }
+    }
+}
+
 struct VcpuThreadGuard<'a> {
     platform: &'a SharedPlatform,
     tid: libc::pthread_t,
+    saved_sigmask: libc::sigset_t,
 }
 
 impl<'a> VcpuThreadGuard<'a> {
-    fn register(platform: &'a SharedPlatform, vcpu_id: u32, vcpu: &mut VcpuFd) -> Self {
-        // SAFETY: `pthread_self` returns the calling thread's pthread_t.
-        let tid = unsafe { libc::pthread_self() };
-        ACTIVE_VCPU_PTR.with(|cell| cell.set(vcpu as *mut VcpuFd));
+    fn register(platform: &'a SharedPlatform, vcpu_id: u32, vcpu: &VcpuFd) -> Self {
+        // SAFETY: Block `SIGUSR1` in userspace and unblock it atomically inside `KVM_RUN`
+        // via `KVM_SET_SIGNAL_MASK` so kicks never race with `KVM_RUN` entry.
+        let (tid, saved_sigmask) = unsafe {
+            let tid = libc::pthread_self();
+            let mut kick_set: libc::sigset_t = std::mem::zeroed();
+            let mut saved: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut kick_set);
+            libc::sigaddset(&mut kick_set, VCPU_KICK_SIGNAL);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &kick_set, &mut saved);
+
+            let mut kvm_set = saved;
+            libc::sigdelset(&mut kvm_set, VCPU_KICK_SIGNAL);
+            let mut mask = KvmSignalMask {
+                len: 8,
+                sigset: [0; 8],
+            };
+            std::ptr::copy_nonoverlapping(
+                (&raw const kvm_set).cast::<u8>(),
+                mask.sigset.as_mut_ptr(),
+                8,
+            );
+            let _ = libc::ioctl(vcpu.as_raw_fd(), KVM_SET_SIGNAL_MASK, &mask);
+            (tid, saved)
+        };
         platform
             .vcpu_tids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((vcpu_id, tid));
-        platform.pause.register_vcpu();
-        Self { platform, tid }
+        platform.lifecycle.register_vcpu();
+        Self {
+            platform,
+            tid,
+            saved_sigmask,
+        }
+    }
+}
+
+fn drain_pending_kick_signal() {
+    // SAFETY: Non-blocking `sigtimedwait` with zero timeout dequeues any pending blocked `SIGUSR1`
+    // so the next `KVM_RUN` does not immediately return `EINTR` again.
+    unsafe {
+        let mut kick_set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut kick_set);
+        libc::sigaddset(&mut kick_set, VCPU_KICK_SIGNAL);
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        while libc::sigtimedwait(&kick_set, std::ptr::null_mut(), &zero) > 0 {}
     }
 }
 
 impl Drop for VcpuThreadGuard<'_> {
     fn drop(&mut self) {
-        self.platform.pause.unregister_vcpu();
-        let mut tids = self
-            .platform
+        self.platform.lifecycle.unregister_vcpu();
+        self.platform
             .vcpu_tids
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        tids.retain(|&(_, t)| t != self.tid);
-        ACTIVE_VCPU_PTR.with(|cell| cell.set(std::ptr::null_mut()));
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(_, t)| t != self.tid);
+        drain_pending_kick_signal();
+        // SAFETY: Restore the thread's original signal mask.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.saved_sigmask, std::ptr::null_mut());
+        }
     }
+}
+
+fn run_vcpu_thread(
+    vcpu_id: u32,
+    vcpu: &mut VcpuFd,
+    platform: &SharedPlatform,
+    budget: &RunBudget,
+) -> Result<()> {
+    let mut local_exits = 0u64;
+    let res = run_vcpu_loop(vcpu_id, vcpu, platform, budget, &mut local_exits);
+    platform
+        .total_exits
+        .fetch_add(local_exits, Ordering::Relaxed);
+    if res.is_err() {
+        platform.request_stop(StopReason::Failed);
+    }
+    res
 }
 
 fn run_vcpu_loop(
@@ -1374,25 +1682,22 @@ fn run_vcpu_loop(
     vcpu: &mut VcpuFd,
     platform: &SharedPlatform,
     budget: &RunBudget,
+    local_exits: &mut u64,
 ) -> Result<()> {
     let _guard = VcpuThreadGuard::register(platform, vcpu_id, vcpu);
+    let bounded_exits = budget.max_exits < u64::MAX;
 
-    while !platform.stop_requested.load(Ordering::Acquire) {
-        if platform.pause.is_paused() {
-            vcpu.set_kvm_immediate_exit(0);
-            platform
-                .pause
-                .park_vcpu(vcpu_id, vcpu, &platform.stop_requested);
+    while !platform.lifecycle.is_stop_requested() {
+        if platform.lifecycle.is_pause_requested() {
+            platform.lifecycle.park_vcpu(vcpu_id, vcpu);
             continue;
         }
         if platform.smm.as_ref().is_some_and(|s| s.has_failed()) {
-            platform.request_stop(StopReason::Shutdown);
             return Err(VmmError::Memory(
                 "VM halted: SMM TSEG memory-protection transition failed".into(),
             ));
         }
         if platform.kvm_slots.as_ref().is_some_and(|s| s.has_failed()) {
-            platform.request_stop(StopReason::Shutdown);
             return Err(VmmError::Memory(
                 "VM halted: dynamic KVM memory slot unmap failed".into(),
             ));
@@ -1404,219 +1709,47 @@ fn run_vcpu_loop(
         {
             let _ = vcpu.smi();
         }
-        let exits = platform.total_exits.fetch_add(1, Ordering::Relaxed) + 1;
-        if exits > budget.max_exits {
+
+        *local_exits += 1;
+        if bounded_exits && (*local_exits & 0x3ff) == 0 {
+            let total = platform
+                .total_exits
+                .fetch_add(*local_exits, Ordering::Relaxed)
+                + *local_exits;
+            *local_exits = 0;
+            if total >= budget.max_exits {
+                platform.request_stop(StopReason::MaxExitsReached);
+                break;
+            }
+        } else if bounded_exits && *local_exits > budget.max_exits {
             platform.request_stop(StopReason::MaxExitsReached);
             break;
         }
 
         let exit = match vcpu.run() {
             Ok(exit) => exit,
-            Err(err) if err.errno() == libc::EINTR || err.errno() == libc::EAGAIN => {
-                vcpu.set_kvm_immediate_exit(0);
+            Err(err) if err.errno() == libc::EINTR => {
+                drain_pending_kick_signal();
                 continue;
             }
-            Err(err) => {
-                vcpu.set_kvm_immediate_exit(0);
-                platform.request_stop(StopReason::Shutdown);
-                return Err(map_kvm_err("KVM_RUN", err));
-            }
+            Err(err) if err.errno() == libc::EAGAIN => continue,
+            Err(err) => return Err(map_kvm_err("KVM_RUN", err)),
         };
 
         let mut inject_self_smi = false;
         match exit {
             VcpuExit::IoOut(port, data) => {
-                if (COM1_PORT_BASE..=COM1_PORT_END).contains(&port) {
-                    let mut raise_irq = false;
-                    let matched = {
-                        let mut serial = platform.serial.lock().unwrap_or_else(|e| e.into_inner());
-                        for &byte in data {
-                            if serial.write(port - COM1_PORT_BASE, byte) {
-                                raise_irq = true;
-                            }
-                        }
-                        budget
-                            .stop_on_serial_contains
-                            .as_ref()
-                            .is_some_and(|needle| serial.output_string().contains(needle))
-                    };
-                    if raise_irq {
-                        let _ = platform.irqs.pulse_irq(COM1_IRQ);
-                    }
-                    if matched {
-                        platform.request_stop(StopReason::SerialMatched);
-                        break;
-                    }
-                } else if port == OVMF_DEBUG_PORT {
-                    if budget.trace_firmware_log {
-                        eprint!("{}", String::from_utf8_lossy(data));
-                    }
-                    let matched = {
-                        let mut log = platform
-                            .firmware_log
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if log.len().saturating_add(data.len()) > MAX_FIRMWARE_LOG_BYTES {
-                            let drop_n = (log.len() / 4).max(data.len()).min(log.len());
-                            log.drain(..drop_n);
-                        }
-                        log.extend_from_slice(data);
-                        budget
-                            .stop_on_firmware_log_contains
-                            .as_ref()
-                            .is_some_and(|needle| {
-                                String::from_utf8_lossy(&log).contains(needle.as_str())
-                            })
-                    };
-                    if matched {
-                        platform.request_stop(StopReason::FirmwareLogMatched);
-                        break;
-                    }
-                } else if port == CMOS_INDEX_PORT || port == CMOS_DATA_PORT {
-                    let mut cmos = platform.cmos.lock().unwrap_or_else(|e| e.into_inner());
-                    for &byte in data {
-                        cmos.write(port, byte);
-                    }
-                } else if port == PCI_RESET_PORT && (data.first().copied().unwrap_or(0) & 0x06) != 0
-                {
-                    platform.request_stop(StopReason::Reset);
+                if handle_io_out(vcpu_id, port, data, platform, budget, &mut inject_self_smi)? {
                     break;
-                } else {
-                    let pci_handled = platform
-                        .pci_bus
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .io_write(port, data);
-                    if !pci_handled {
-                        let fw_handled = platform
-                            .fw_cfg
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .io_write(port, data, &platform.dma_memory)?;
-                        if !fw_handled {
-                            let smi_locked =
-                                platform.smm.as_ref().is_some_and(|s| s.is_smi_locked());
-                            let outcome = platform
-                                .acpi_pm
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .write(port, data, smi_locked);
-                            if outcome.trigger_smi && platform.smm.is_some() {
-                                let broadcast = platform
-                                    .fw_cfg
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .broadcast_smi_enabled();
-                                if broadcast {
-                                    platform.broadcast_smi_to_others(vcpu_id);
-                                }
-                                inject_self_smi = true;
-                            }
-                            if (outcome.handled && outcome.shutdown)
-                                || (port == 0x64 && data.first() == Some(&0xfe))
-                            {
-                                platform.request_stop(StopReason::Shutdown);
-                                break;
-                            }
-                        }
-                    }
                 }
             }
-            VcpuExit::IoIn(port, data) => {
-                if (COM1_PORT_BASE..=COM1_PORT_END).contains(&port) {
-                    let mut serial = platform.serial.lock().unwrap_or_else(|e| e.into_inner());
-                    for byte in data.iter_mut() {
-                        *byte = serial.read(port - COM1_PORT_BASE);
-                    }
-                } else if port == OVMF_DEBUG_PORT {
-                    data.fill(0xe9); // OVMF debugcon presence signature
-                } else if port == CMOS_INDEX_PORT || port == CMOS_DATA_PORT {
-                    let cmos = platform.cmos.lock().unwrap_or_else(|e| e.into_inner());
-                    for byte in data.iter_mut() {
-                        *byte = cmos.read(port);
-                    }
-                } else if platform
-                    .pci_bus
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .io_read(port, data)
-                    || platform
-                        .acpi_pm
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .read(port, data)
-                    || platform
-                        .fw_cfg
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .io_read(port, data)
-                {
-                    // Handled by PCI config, ACPI PM, or fw_cfg.
-                } else {
-                    data.fill(0xff);
-                }
-            }
-            VcpuExit::MmioRead(addr, data) => {
-                let tpm_handled = platform
-                    .tpm
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .is_some_and(|tpm| tpm.mmio_read(addr, data));
-                let pflash_handled = !tpm_handled
-                    && platform
-                        .pflash
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .is_some_and(|pf| pf.mmio_read(addr, data));
-                if !tpm_handled && !pflash_handled {
-                    let handled = {
-                        let mut pci = platform.pci_bus.lock().unwrap_or_else(|e| e.into_inner());
-                        pci.ecam_read(addr, data) || pci.mmio_read(addr, data)
-                    };
-                    if !handled {
-                        data.fill(0xff);
-                    }
-                }
-            }
+            VcpuExit::IoIn(port, data) => handle_io_in(port, data, platform),
+            VcpuExit::MmioRead(addr, data) => handle_mmio_read(addr, data, platform),
             VcpuExit::MmioWrite(addr, data) => {
-                let mut mmio_buf = [0u8; 8];
-                let mmio_len = data.len().min(mmio_buf.len());
-                mmio_buf[..mmio_len].copy_from_slice(&data[..mmio_len]);
-                let mmio_data = &mmio_buf[..mmio_len];
-
-                let tpm_handled = platform
-                    .tpm
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_mut()
-                    .is_some_and(|tpm| tpm.mmio_write(addr, mmio_data));
-                let pflash_handled = if tpm_handled {
-                    false
-                } else {
-                    let mut pf_guard = platform.pflash.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(pf) = pf_guard.as_mut()
-                        && pf.contains(addr)
-                    {
-                        let in_smm = if pf.smm_only_writes() {
-                            vcpu.get_vcpu_events()
-                                .map(|ev| ev.smi.smm != 0)
-                                .unwrap_or(false)
-                        } else {
-                            true
-                        };
-                        pf.mmio_write_with_smm(addr, mmio_data, in_smm)
-                    } else {
-                        false
-                    }
-                };
-                if !tpm_handled && !pflash_handled {
-                    let mut pci = platform.pci_bus.lock().unwrap_or_else(|e| e.into_inner());
-                    if !pci.ecam_write(addr, mmio_data) {
-                        pci.mmio_write(addr, mmio_data, &platform.memory, Some(&platform.irqs))?;
-                    }
-                }
+                let mut buf = [0u8; 8];
+                let len = data.len().min(buf.len());
+                buf[..len].copy_from_slice(&data[..len]);
+                handle_mmio_write(addr, &buf[..len], vcpu, platform)?;
             }
             VcpuExit::Hlt => {
                 if vcpu_id == 0 {
@@ -1629,20 +1762,196 @@ fn run_vcpu_loop(
                 break;
             }
             VcpuExit::FailEntry(reason, cpu) => {
-                platform.request_stop(StopReason::Shutdown);
                 return Err(VmmError::VcpuFailEntry { reason, cpu });
             }
-            VcpuExit::InternalError => {
-                platform.request_stop(StopReason::Shutdown);
-                return Err(VmmError::VcpuInternalError { suberror: 0 });
-            }
+            VcpuExit::InternalError => return Err(VmmError::VcpuInternalError { suberror: 0 }),
             _ => continue,
         }
         if inject_self_smi {
             let _ = vcpu.smi();
         }
     }
+    Ok(())
+}
 
+fn handle_io_out(
+    vcpu_id: u32,
+    port: u16,
+    data: &[u8],
+    platform: &SharedPlatform,
+    budget: &RunBudget,
+    inject_self_smi: &mut bool,
+) -> Result<bool> {
+    if (COM1_PORT_BASE..=COM1_PORT_END).contains(&port) {
+        let mut raise_irq = false;
+        let matched = {
+            let mut serial = platform.serial.lock().unwrap_or_else(|e| e.into_inner());
+            for &byte in data {
+                if serial.write(port - COM1_PORT_BASE, byte) {
+                    raise_irq = true;
+                }
+            }
+            budget
+                .stop_on_serial_contains
+                .as_ref()
+                .is_some_and(|n| serial.output_string().contains(n))
+        };
+        if raise_irq {
+            let _ = platform.irqs.pulse_irq(COM1_IRQ);
+        }
+        if matched {
+            platform.request_stop(StopReason::SerialMatched);
+            return Ok(true);
+        }
+    } else if port == OVMF_DEBUG_PORT {
+        if budget.trace_firmware_log {
+            eprint!("{}", String::from_utf8_lossy(data));
+        }
+        let matched = {
+            let mut log = platform
+                .firmware_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if log.len().saturating_add(data.len()) > MAX_FIRMWARE_LOG_BYTES {
+                let drop_n = (log.len() / 4).max(data.len()).min(log.len());
+                log.drain(..drop_n);
+            }
+            log.extend_from_slice(data);
+            budget
+                .stop_on_firmware_log_contains
+                .as_ref()
+                .is_some_and(|n| String::from_utf8_lossy(&log).contains(n.as_str()))
+        };
+        if matched {
+            platform.request_stop(StopReason::FirmwareLogMatched);
+            return Ok(true);
+        }
+    } else if port == CMOS_INDEX_PORT || port == CMOS_DATA_PORT {
+        let mut cmos = platform.cmos.lock().unwrap_or_else(|e| e.into_inner());
+        for &byte in data {
+            cmos.write(port, byte);
+        }
+    } else if port == PCI_RESET_PORT && (data.first().copied().unwrap_or(0) & 0x06) != 0 {
+        platform.request_stop(StopReason::Reset);
+        return Ok(true);
+    } else if !platform.pci_bus.io_write(port, data)
+        && !platform
+            .fw_cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .io_write(port, data, &platform.dma_memory)?
+    {
+        let smi_locked = platform.smm.as_ref().is_some_and(|s| s.is_smi_locked());
+        let outcome = platform
+            .acpi_pm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write(port, data, smi_locked);
+        if outcome.trigger_smi && platform.smm.is_some() {
+            if platform
+                .fw_cfg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .broadcast_smi_enabled()
+            {
+                platform.broadcast_smi_to_others(vcpu_id);
+            }
+            *inject_self_smi = true;
+        }
+        if (outcome.handled && outcome.shutdown) || (port == 0x64 && data.first() == Some(&0xfe)) {
+            platform.request_stop(StopReason::Shutdown);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn handle_io_in(port: u16, data: &mut [u8], platform: &SharedPlatform) {
+    if (COM1_PORT_BASE..=COM1_PORT_END).contains(&port) {
+        let mut serial = platform.serial.lock().unwrap_or_else(|e| e.into_inner());
+        for b in data.iter_mut() {
+            *b = serial.read(port - COM1_PORT_BASE);
+        }
+    } else if port == OVMF_DEBUG_PORT {
+        data.fill(0xe9);
+    } else if port == CMOS_INDEX_PORT || port == CMOS_DATA_PORT {
+        let cmos = platform.cmos.lock().unwrap_or_else(|e| e.into_inner());
+        for b in data.iter_mut() {
+            *b = cmos.read(port);
+        }
+    } else if !platform.pci_bus.io_read(port, data)
+        && !platform
+            .acpi_pm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read(port, data)
+        && !platform
+            .fw_cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .io_read(port, data)
+    {
+        data.fill(0xff);
+    }
+}
+
+fn handle_mmio_read(addr: u64, data: &mut [u8], platform: &SharedPlatform) {
+    if platform
+        .tpm
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|t| t.mmio_read(addr, data))
+        || platform
+            .pflash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|pf| pf.mmio_read(addr, data))
+        || platform.pci_bus.ecam_read(addr, data)
+        || platform.pci_bus.mmio_read(addr, data)
+    {
+        return;
+    }
+    data.fill(0xff);
+}
+
+fn handle_mmio_write(
+    addr: u64,
+    data: &[u8],
+    vcpu: &VcpuFd,
+    platform: &SharedPlatform,
+) -> Result<()> {
+    let mut buf = [0u8; 8];
+    let len = data.len().min(buf.len());
+    buf[..len].copy_from_slice(&data[..len]);
+    let mmio_data = &buf[..len];
+
+    if platform
+        .tpm
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .is_some_and(|t| t.mmio_write(addr, mmio_data))
+    {
+        return Ok(());
+    }
+    {
+        let mut pf_guard = platform.pflash.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pf) = pf_guard.as_mut()
+            && pf.contains(addr)
+        {
+            let in_smm =
+                !pf.smm_only_writes() || vcpu.get_vcpu_events().is_ok_and(|ev| ev.smi.smm != 0);
+            pf.mmio_write_with_smm(addr, mmio_data, in_smm);
+            return Ok(());
+        }
+    }
+    if !platform.pci_bus.ecam_write(addr, mmio_data) {
+        platform
+            .pci_bus
+            .mmio_write(addr, mmio_data, &platform.memory, Some(&platform.irqs))?;
+    }
     Ok(())
 }
 
@@ -1652,51 +1961,28 @@ mod tests {
 
     use super::*;
 
+    fn require_kvm(test_name: &str) -> bool {
+        if Path::new("/dev/kvm").exists() {
+            true
+        } else {
+            eprintln!("SKIPPED {test_name}: /dev/kvm unavailable");
+            false
+        }
+    }
+
     #[test]
     fn kvm_runs_real_x86_payload_and_streams_serial() {
-        if !Path::new("/dev/kvm").exists() {
+        if !require_kvm("kvm_runs_real_x86_payload_and_streams_serial") {
             return;
         }
-
         let code: Vec<u8> = vec![
-            0xba, 0xf8, 0x03, // mov dx, 0x3f8
-            0xb0, b'O', // mov al, 'O'
-            0xee, // out dx, al
-            0xb0, b'K', // mov al, 'K'
-            0xee, // out dx, al
-            0xb0, b'\n', // mov al, '\n'
-            0xee,  // out dx, al
-            0xb0, 0xfe, // mov al, 0xfe
-            0xe6, 0x64, // out 0x64, al
+            0xba, 0xf8, 0x03, 0xb0, b'O', 0xee, 0xb0, b'K', 0xee, 0xb0, b'\n', 0xee, 0xb0, 0xfe,
+            0xe6, 0x64,
         ];
-
-        let mut vm = VmmMachine::create(&VmSpec {
-            vcpus: 1,
-            memory_mib: 16,
-            os_family: GuestOsFamily::LinuxKvm,
-            boot: BootSource::RealModePayload {
-                load_addr: 0x1000,
-                code,
-            },
-            enable_rng: false,
-            enable_gpu: false,
-            enable_3d: false,
-            allow_venus: true,
-            enable_audio: false,
-            display_size: (1280, 720),
-            disks: Vec::new(),
-            cdrom_iso: None,
-            display_socket: None,
-            cua_socket: None,
-            checkpoint_dir: None,
-            serial_log: None,
-            vhost_net_socket: None,
-            vm_name: None,
-            shared_fs: Vec::new(),
-            vsock_cid: None,
-            enable_smm: false,
-            tpm_socket: None,
-        })
+        let mut vm = VmmMachine::create(&VmSpec::minimal(BootSource::RealModePayload {
+            load_addr: 0x1000,
+            code,
+        }))
         .expect("create KVM VM");
 
         let summary = vm.run(&RunBudget::default()).expect("run VM");
@@ -1705,56 +1991,54 @@ mod tests {
     }
 
     #[test]
+    fn kvm_runtime_handles_guest_reset_and_increments_generation() {
+        if !require_kvm("kvm_runtime_handles_guest_reset_and_increments_generation") {
+            return;
+        }
+        // Real-mode payload that writes 0x06 to PCI_RESET_PORT (0x0CF9).
+        let code: Vec<u8> = vec![
+            0xba, 0xf9, 0x0c, // mov dx, 0x0cf9
+            0xb0, 0x06, // mov al, 0x06
+            0xee, // out dx, al
+        ];
+        let spec = VmSpec::minimal(BootSource::RealModePayload {
+            load_addr: 0x1000,
+            code,
+        });
+        let handle = VmmRuntimeHandle::new();
+        let mut seen_gens = Vec::new();
+        let summary = VmmRuntime::run(&spec, &RunBudget::default(), &handle, |_m, gen_id| {
+            seen_gens.push(gen_id);
+            if gen_id == 2 {
+                handle.request_shutdown();
+            }
+        })
+        .expect("run VmmRuntime");
+        assert_eq!(seen_gens, vec![1, 2]);
+        assert_eq!(handle.generation(), 2);
+        assert_eq!(summary.stop_reason, StopReason::Shutdown);
+    }
+
+    #[test]
     fn kvm_cow_checkpoint_and_rewind_over_cua_sock_is_sub_50ms() {
-        if !Path::new("/dev/kvm").exists() {
+        if !require_kvm("kvm_cow_checkpoint_and_rewind_over_cua_sock_is_sub_50ms") {
             return;
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let cua_sock = dir.path().join("cua.sock");
-
-        // Real-mode x86 loop:
-        //   0x1000: mov dx, 0x3f8
-        //   0x1003: mov al, 'R'
-        //   0x1005: out dx, al        (signal ready on serial)
-        //   0x1006: inc dword ptr [0x2000]   (66 ff 06 00 20)
-        //   0x100b: jmp short 0x1006         (eb f9)
         let code: Vec<u8> = vec![
-            0xba, 0xf8, 0x03, // mov dx, 0x3f8
-            0xb0, b'R', // mov al, 'R'
-            0xee, // out dx, al
-            0x66, 0xff, 0x06, 0x00, 0x20, // inc dword ptr [0x2000]
-            0xeb, 0xf9, // jmp -7
+            0xba, 0xf8, 0x03, 0xb0, b'R', 0xee, 0x66, 0xff, 0x06, 0x00, 0x20, 0xeb, 0xf9,
         ];
+        let mut spec = VmSpec::minimal(BootSource::RealModePayload {
+            load_addr: 0x1000,
+            code,
+        });
+        spec.display_size = (640, 480);
+        spec.cua_socket = Some(cua_sock.clone());
+        spec.checkpoint_dir = Some(dir.path().join("checkpoints"));
+        spec.vm_name = Some("cp-test".into());
 
-        let mut vm = VmmMachine::create(&VmSpec {
-            vcpus: 1,
-            memory_mib: 16,
-            os_family: GuestOsFamily::LinuxKvm,
-            boot: BootSource::RealModePayload {
-                load_addr: 0x1000,
-                code,
-            },
-            enable_rng: false,
-            enable_gpu: false,
-            enable_3d: false,
-            allow_venus: false,
-            enable_audio: false,
-            display_size: (640, 480),
-            disks: Vec::new(),
-            cdrom_iso: None,
-            display_socket: None,
-            cua_socket: Some(cua_sock.clone()),
-            checkpoint_dir: Some(dir.path().join("checkpoints")),
-            serial_log: None,
-            vhost_net_socket: None,
-            vm_name: Some("cp-test".into()),
-            shared_fs: Vec::new(),
-            vsock_cid: None,
-            enable_smm: false,
-            tpm_socket: None,
-        })
-        .expect("create KVM VM");
-
+        let mut vm = VmmMachine::create(&spec).expect("create KVM VM");
         let ctl = vm.control_handle();
         let mem = Arc::clone(&vm.platform.memory);
         let cua_sock_bg = cua_sock.clone();
@@ -1762,35 +2046,28 @@ mod tests {
         let client = thread::spawn(move || {
             use crate::cua_server::{CuaRequest, send_cua_request};
 
-            // 1. Pause VM via cua.sock once it has started executing.
             let resp = send_cua_request(&cua_sock_bg, &CuaRequest::Pause).expect("pause");
-            assert!(resp.ok);
+            assert!(resp.ok, "pause error: {:?}", resp.error);
             assert_eq!(resp.paused, Some(true));
+            assert_eq!(ctl.state(), VmLifecycleState::Paused);
 
-            // Write a known sentinel into guest RAM at 0x3000 and take checkpoint "cp1".
             mem.write_u32(0x3000, 0x1122_3344).expect("write sentinel");
             let cp = send_cua_request(&cua_sock_bg, &CuaRequest::Checkpoint { name: "cp1".into() })
                 .expect("checkpoint cp1");
             assert!(cp.ok, "cp1 error: {:?}", cp.error);
             let cp_info = cp.checkpoint.expect("checkpoint info");
-            assert!(cp_info.dirty_tracked);
-            assert!(cp_info.saved_pages >= 1);
+            assert!(cp_info.dirty_tracked && cp_info.saved_pages >= 1);
 
-            // Resume briefly so the guest runs and dirties page 0x2000.
             let res = send_cua_request(&cua_sock_bg, &CuaRequest::Resume).expect("resume");
-            assert!(res.ok);
-            assert_eq!(res.paused, Some(false));
+            assert!(res.ok && res.paused == Some(false));
 
-            // Take a second incremental checkpoint "cp2" (should be tiny & fast).
             let cp2 =
                 send_cua_request(&cua_sock_bg, &CuaRequest::Checkpoint { name: "cp2".into() })
                     .expect("checkpoint cp2");
             assert!(cp2.ok, "cp2 error: {:?}", cp2.error);
 
-            // Mutate page 0x3000 directly after pausing and rewind to "cp1".
             let _ = send_cua_request(&cua_sock_bg, &CuaRequest::Pause).expect("pause2");
             mem.write_u32(0x3000, 0xdead_beef).expect("mutate sentinel");
-            assert_eq!(mem.read_u32(0x3000).expect("read mutated"), 0xdead_beef);
             let rewind_start = Instant::now();
             let rw = send_cua_request(&cua_sock_bg, &CuaRequest::Rewind { name: "cp1".into() })
                 .expect("rewind cp1");
@@ -1799,18 +2076,13 @@ mod tests {
             let report = rw.rewind.expect("rewind report");
             assert!(
                 report.elapsed_us < 50_000 && wall_ms < 50,
-                "expected sub-50ms end-to-end rewind, engine={} us, wall={} ms",
+                "expected sub-50ms rewind, engine={} us, wall={} ms",
                 report.elapsed_us,
                 wall_ms
             );
-            assert_eq!(
-                mem.read_u32(0x3000).expect("read restored sentinel"),
-                0x1122_3344,
-                "expected userspace-mutated sentinel to be restored by rewind"
-            );
+            assert_eq!(mem.read_u32(0x3000).unwrap(), 0x1122_3344);
             let _ = send_cua_request(&cua_sock_bg, &CuaRequest::Resume).expect("resume2");
 
-            // List and delete checkpoints.
             let list = send_cua_request(&cua_sock_bg, &CuaRequest::ListCheckpoints).expect("list");
             assert_eq!(list.checkpoints.as_ref().map(Vec::len), Some(2));
             let del = send_cua_request(
@@ -1818,20 +2090,14 @@ mod tests {
                 &CuaRequest::DeleteCheckpoint { name: "cp2".into() },
             )
             .expect("delete");
-            assert!(del.ok);
-            assert_eq!(del.checkpoints.as_ref().map(Vec::len), Some(1));
-
+            assert!(del.ok && del.checkpoints.as_ref().map(Vec::len) == Some(1));
             ctl.request_shutdown();
         });
 
         let summary = vm
             .run(&RunBudget {
                 max_exits: 5_000_000,
-                timeout: Some(Duration::from_secs(10)),
-                stop_on_serial_contains: None,
-                stop_on_firmware_log_contains: None,
-                stop_on_first_frame: false,
-                trace_firmware_log: false,
+                ..RunBudget::default()
             })
             .expect("run VM");
         client.join().expect("client thread joins");
@@ -1840,149 +2106,83 @@ mod tests {
 
     #[test]
     fn kvm_boots_real_host_linux_kernel_to_serial_console() {
-        if !Path::new("/dev/kvm").exists() {
+        if !require_kvm("kvm_boots_real_host_linux_kernel_to_serial_console") {
             return;
         }
-        let Some(kernel_path) = find_host_vmlinuz() else {
+        let Some(kernel) = find_host_vmlinuz() else {
+            eprintln!(
+                "SKIPPED kvm_boots_real_host_linux_kernel_to_serial_console: no host vmlinuz"
+            );
             return;
         };
+        let mut spec = VmSpec::minimal(BootSource::LinuxDirect {
+            kernel,
+            initrd: None,
+            cmdline: "console=ttyS0 earlyprintk=ttyS0,keep nokaslr noapic reboot=k panic=1".into(),
+        });
+        spec.vcpus = 2;
+        spec.memory_mib = 512;
+        spec.enable_rng = true;
 
-        let mut vm = VmmMachine::create(&VmSpec {
-            vcpus: 2,
-            memory_mib: 512,
-            os_family: GuestOsFamily::LinuxKvm,
-            boot: BootSource::LinuxDirect {
-                kernel: kernel_path,
-                initrd: None,
-                cmdline: "console=ttyS0 earlyprintk=ttyS0,keep nokaslr noapic reboot=k panic=1"
-                    .into(),
-            },
-            enable_rng: true,
-            enable_gpu: false,
-            enable_3d: false,
-            allow_venus: true,
-            enable_audio: false,
-            display_size: (1280, 720),
-            disks: Vec::new(),
-            cdrom_iso: None,
-            display_socket: None,
-            cua_socket: None,
-            checkpoint_dir: None,
-            serial_log: None,
-            vhost_net_socket: None,
-            vm_name: None,
-            shared_fs: Vec::new(),
-            vsock_cid: None,
-            enable_smm: false,
-            tpm_socket: None,
-        })
-        .expect("create Linux KVM VM");
-
+        let mut vm = VmmMachine::create(&spec).expect("create Linux KVM VM");
         let summary = vm
             .run(&RunBudget {
                 max_exits: 500_000,
                 timeout: Some(Duration::from_secs(5)),
                 stop_on_serial_contains: Some("Linux version".into()),
-                stop_on_firmware_log_contains: None,
-                stop_on_first_frame: false,
-                trace_firmware_log: false,
+                ..RunBudget::default()
             })
-            .expect("boot real Linux kernel on KVM");
-
-        assert_eq!(
-            summary.stop_reason,
-            StopReason::SerialMatched,
-            "expected Linux banner on COM1, got: {:?}",
-            summary.serial_output
-        );
+            .expect("boot Linux kernel");
+        assert_eq!(summary.stop_reason, StopReason::SerialMatched);
         assert!(summary.serial_output.contains("Linux version"));
     }
 
     #[test]
     fn kvm_boots_real_ovmf_uefi_smp_with_pflash_virtio_scsi_cdrom_and_gpu() {
-        if !Path::new("/dev/kvm").exists() {
+        if !require_kvm("kvm_boots_real_ovmf_uefi_smp_with_pflash_virtio_scsi_cdrom_and_gpu") {
             return;
         }
-        let Some((code_path, vars_template)) = find_host_ovmf() else {
+        let Some((code, vars_tpl)) = find_host_ovmf(false) else {
+            eprintln!("SKIPPED kvm_boots_real_ovmf_uefi: OVMF firmware not found");
             return;
         };
-
-        // Copy OVMF_VARS.fd to a writable temp file so CFI pflash01 persists real UEFI NVRAM.
         let dir = tempfile::tempdir().expect("tempdir");
-        let vars_path = dir.path().join("OVMF_VARS.fd");
-        fs::copy(&vars_template, &vars_path).expect("copy OVMF_VARS.fd");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&vars_path, fs::Permissions::from_mode(0o644))
-                .expect("make OVMF_VARS.fd writable");
-        }
+        let vars = copy_writable_vars(&vars_tpl, dir.path(), "OVMF_VARS.fd");
 
-        let mut vm = VmmMachine::create(&VmSpec {
-            vcpus: 4,
-            memory_mib: 1024,
-            os_family: GuestOsFamily::LinuxKvm,
-            boot: BootSource::UefiFirmware {
-                code: code_path,
-                vars: vars_path,
-                vars_writable: true,
-            },
-            enable_rng: true,
-            enable_gpu: true,
-            enable_3d: true,
-            allow_venus: true,
-            enable_audio: true,
-            display_size: (1280, 720),
-            disks: Vec::new(),
-            cdrom_iso: find_host_iso(),
-            display_socket: Some(dir.path().join("display.sock")),
-            cua_socket: Some(dir.path().join("cua.sock")),
-            checkpoint_dir: Some(dir.path().join("checkpoints")),
-            serial_log: None,
-            vhost_net_socket: None,
-            vm_name: Some("ovmf-test".into()),
-            shared_fs: Vec::new(),
-            vsock_cid: None,
-            enable_smm: false,
-            tpm_socket: None,
-        })
-        .expect("create 4-vCPU UEFI KVM VM with pflash, VirtIO-SCSI CD-ROM & VirtIO-GPU");
+        let mut spec = VmSpec::minimal(BootSource::UefiFirmware {
+            code,
+            vars,
+            vars_writable: true,
+        });
+        spec.vcpus = 4;
+        spec.memory_mib = 1024;
+        spec.enable_rng = true;
+        spec.enable_gpu = true;
+        spec.enable_3d = true;
+        spec.allow_venus = true;
+        spec.enable_audio = true;
+        spec.cdrom_iso = find_host_iso();
+        spec.display_socket = Some(dir.path().join("display.sock"));
+        spec.cua_socket = Some(dir.path().join("cua.sock"));
+        spec.checkpoint_dir = Some(dir.path().join("checkpoints"));
+        spec.vm_name = Some("ovmf-test".into());
 
+        let mut vm = VmmMachine::create(&spec).expect("create UEFI KVM VM");
         let summary = vm
             .run(&RunBudget {
                 max_exits: 5_000_000,
                 timeout: Some(Duration::from_secs(15)),
-                stop_on_serial_contains: None,
-                stop_on_firmware_log_contains: None,
                 stop_on_first_frame: true,
-                trace_firmware_log: false,
+                ..RunBudget::default()
             })
-            .expect("boot 4-vCPU OVMF UEFI firmware on KVM");
+            .expect("boot OVMF UEFI");
 
-        assert_eq!(
-            summary.stop_reason,
-            StopReason::FirstFrameRendered,
-            "expected OVMF VirtIO-GPU GOP to flush a live frame, got {:?}\nframe_gen={}\nfirmware_log (tail):\n{}",
-            summary.stop_reason,
-            summary.frame_generation,
-            &summary.firmware_log[summary.firmware_log.len().saturating_sub(2500)..]
-        );
+        assert_eq!(summary.stop_reason, StopReason::FirstFrameRendered);
         assert!(summary.frame_generation >= 1);
-        let flash_lines: Vec<&str> = summary
-            .firmware_log
-            .lines()
-            .filter(|l| {
-                l.contains("Flash")
-                    || l.contains("Scsi")
-                    || l.contains("Smbios")
-                    || l.contains("SMBIOS")
-            })
-            .collect();
         assert!(
             summary
                 .firmware_log
-                .contains("QemuFlashDetected => FD behaves as FLASH, writable"),
-            "expected OVMF to detect real CFI pflash01 NVRAM; relevant lines:\n{}",
-            flash_lines.join("\n")
+                .contains("QemuFlashDetected => FD behaves as FLASH, writable")
         );
         assert!(
             summary
@@ -1994,153 +2194,105 @@ mod tests {
                 .firmware_log
                 .contains("InstallQemuFwCfgTables: installed 5 tables")
         );
-        let gpu_lines: Vec<&str> = summary
-            .firmware_log
-            .lines()
-            .filter(|l| {
-                l.contains("Virtio")
-                    || l.contains("BAR[")
-                    || l.contains("PMem64")
-                    || l.contains("Mem64")
-                    || l.contains("00/02/00")
-                    || l.contains("00|02|00")
-            })
-            .collect();
         assert!(
             summary
                 .firmware_log
-                .contains("VirtioGpuDriverBindingStart: produced GOP"),
-            "expected VirtioGpuDxe GOP; relevant lines:\n{}",
-            gpu_lines.join("\n")
+                .contains("VirtioGpuDriverBindingStart: produced GOP")
         );
     }
 
     #[test]
     fn kvm_boots_ovmf_secure_boot_with_smm_and_tseg() {
-        if !Path::new("/dev/kvm").exists() {
+        if !require_kvm("kvm_boots_ovmf_secure_boot_with_smm_and_tseg") {
             return;
         }
-        let Some((code_path, vars_template)) = find_host_ovmf_secboot() else {
+        let Some((code, vars_tpl)) = find_host_ovmf(true) else {
+            eprintln!("SKIPPED kvm_boots_ovmf_secure_boot: OVMF secboot firmware not found");
             return;
         };
-
         let dir = tempfile::tempdir().expect("tempdir");
-        let vars_path = dir.path().join("OVMF_VARS.secboot.fd");
-        fs::copy(&vars_template, &vars_path).expect("copy OVMF_VARS");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&vars_path, fs::Permissions::from_mode(0o644))
-                .expect("make OVMF_VARS writable");
-        }
+        let vars = copy_writable_vars(&vars_tpl, dir.path(), "OVMF_VARS.secboot.fd");
 
-        let mut vm = VmmMachine::create(&VmSpec {
-            vcpus: 4,
-            memory_mib: 1024,
-            os_family: GuestOsFamily::LinuxKvm,
-            boot: BootSource::UefiFirmware {
-                code: code_path,
-                vars: vars_path,
-                vars_writable: true,
-            },
-            enable_rng: true,
-            enable_gpu: true,
-            enable_3d: false,
-            allow_venus: false,
-            enable_audio: false,
-            display_size: (1280, 720),
-            disks: Vec::new(),
-            cdrom_iso: None,
-            display_socket: None,
-            cua_socket: None,
-            checkpoint_dir: None,
-            serial_log: None,
-            vhost_net_socket: None,
-            vm_name: Some("ovmf-secboot-test".into()),
-            shared_fs: Vec::new(),
-            vsock_cid: None,
-            enable_smm: true,
-            tpm_socket: None,
-        })
-        .expect("create 4-vCPU UEFI Secure Boot (SMM) KVM VM");
+        let mut spec = VmSpec::minimal(BootSource::UefiFirmware {
+            code,
+            vars,
+            vars_writable: true,
+        });
+        spec.vcpus = 4;
+        spec.memory_mib = 1024;
+        spec.enable_rng = true;
+        spec.enable_gpu = true;
+        spec.enable_smm = true;
+        spec.vm_name = Some("ovmf-secboot-test".into());
 
+        let mut vm = VmmMachine::create(&spec).expect("create Secure Boot UEFI VM");
         let summary = vm
             .run(&RunBudget {
                 max_exits: 8_000_000,
                 timeout: Some(Duration::from_secs(20)),
-                stop_on_serial_contains: None,
                 stop_on_firmware_log_contains: Some("ASSERT".into()),
                 stop_on_first_frame: true,
-                trace_firmware_log: false,
+                ..RunBudget::default()
             })
-            .expect("boot 4-vCPU OVMF Secure Boot + SMM on KVM");
+            .expect("boot OVMF Secure Boot");
 
-        let smm_lines: Vec<&str> = summary
-            .firmware_log
-            .lines()
-            .filter(|l| {
-                l.contains("Smm")
-                    || l.contains("SMM")
-                    || l.contains("Flash")
-                    || l.contains("Error")
-                    || l.contains("Fail")
-                    || l.contains("ASSERT")
-                    || l.contains("Negotiate")
-                    || l.contains("Variable")
-            })
-            .collect();
-        let ipl_context: Vec<&str> = summary
-            .firmware_log
-            .lines()
-            .skip_while(|l| !l.contains("PiSmmIpl.efi"))
-            .take(50)
-            .collect();
-        assert_eq!(
-            summary.stop_reason,
-            StopReason::FirstFrameRendered,
-            "expected OVMF secboot VirtIO-GPU GOP to flush a live frame, got {:?}\nipl_context:\n{}\nsmm_lines:\n{}",
-            summary.stop_reason,
-            ipl_context.join("\n"),
-            smm_lines.join("\n")
-        );
+        assert_eq!(summary.stop_reason, StopReason::FirstFrameRendered);
         assert!(
             summary
                 .firmware_log
-                .contains("QemuFlashDetected => FD behaves as FLASH, writable"),
-            "expected SMM-gated CFI pflash01 NVRAM detection"
+                .contains("QemuFlashDetected => FD behaves as FLASH, writable")
         );
         assert!(
             summary.firmware_log.contains("SmmControl2Dxe")
                 || summary.firmware_log.contains("SmmAccess")
-                || summary.firmware_log.contains("SMM"),
-            "expected SMM initialization in OVMF firmware log"
+                || summary.firmware_log.contains("SMM")
         );
     }
 
-    fn find_host_ovmf_secboot() -> Option<(PathBuf, PathBuf)> {
-        let home = std::env::var("HOME").ok();
-        let mut candidates = vec![
-            (
-                PathBuf::from("/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd"),
-                PathBuf::from("/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd"),
-            ),
-            (
-                PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"),
-                PathBuf::from("/usr/share/OVMF/OVMF_VARS_4M.ms.fd"),
-            ),
-            (
-                PathBuf::from("/app/share/qemu/edk2-x86_64-secure-code.fd"),
-                PathBuf::from("/app/share/qemu/edk2-i386-vars.fd"),
-            ),
-        ];
-        if let Some(h) = home {
-            let nix_dir = PathBuf::from(h).join(".nix-profile/share/qemu");
-            candidates.insert(
-                0,
+    fn copy_writable_vars(src: &Path, dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dst = dir.join(name);
+        fs::copy(src, &dst).expect("copy OVMF_VARS");
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o644)).expect("chmod OVMF_VARS");
+        dst
+    }
+
+    fn find_host_ovmf(secboot: bool) -> Option<(PathBuf, PathBuf)> {
+        let mut candidates = if secboot {
+            vec![
                 (
-                    nix_dir.join("edk2-x86_64-secure-code.fd"),
-                    nix_dir.join("edk2-i386-vars.fd"),
+                    PathBuf::from("/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd"),
+                    PathBuf::from("/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd"),
                 ),
-            );
+                (
+                    PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"),
+                    PathBuf::from("/usr/share/OVMF/OVMF_VARS_4M.ms.fd"),
+                ),
+                (
+                    PathBuf::from("/app/share/qemu/edk2-x86_64-secure-code.fd"),
+                    PathBuf::from("/app/share/qemu/edk2-i386-vars.fd"),
+                ),
+            ]
+        } else {
+            vec![
+                (
+                    PathBuf::from("/usr/share/edk2/ovmf/OVMF_CODE.fd"),
+                    PathBuf::from("/usr/share/edk2/ovmf/OVMF_VARS.fd"),
+                ),
+                (
+                    PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
+                    PathBuf::from("/usr/share/OVMF/OVMF_VARS.fd"),
+                ),
+            ]
+        };
+        if let Ok(h) = std::env::var("HOME") {
+            let nix = PathBuf::from(h).join(".nix-profile/share/qemu");
+            let code = if secboot {
+                "edk2-x86_64-secure-code.fd"
+            } else {
+                "edk2-x86_64-code.fd"
+            };
+            candidates.insert(0, (nix.join(code), nix.join("edk2-i386-vars.fd")));
         }
         candidates
             .into_iter()
@@ -2148,46 +2300,18 @@ mod tests {
     }
 
     fn find_host_vmlinuz() -> Option<PathBuf> {
-        let entries = fs::read_dir("/usr/lib/modules").ok()?;
-        for entry in entries.flatten() {
-            let candidate = entry.path().join("vmlinuz");
-            if candidate.is_file() && fs::File::open(&candidate).is_ok() {
-                return Some(candidate);
+        for entry in fs::read_dir("/usr/lib/modules").ok()?.flatten() {
+            let p = entry.path().join("vmlinuz");
+            if p.is_file() && fs::File::open(&p).is_ok() {
+                return Some(p);
             }
         }
         None
     }
 
     fn find_host_iso() -> Option<PathBuf> {
-        let home = std::env::var("HOME").ok()?;
-        let candidate = PathBuf::from(home).join("Downloads/mercury-live-x86_64.iso");
-        candidate.is_file().then_some(candidate)
-    }
-
-    fn find_host_ovmf() -> Option<(PathBuf, PathBuf)> {
-        let home = std::env::var("HOME").ok();
-        let mut candidates = vec![
-            (
-                PathBuf::from("/usr/share/edk2/ovmf/OVMF_CODE.fd"),
-                PathBuf::from("/usr/share/edk2/ovmf/OVMF_VARS.fd"),
-            ),
-            (
-                PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
-                PathBuf::from("/usr/share/OVMF/OVMF_VARS.fd"),
-            ),
-        ];
-        if let Some(h) = home {
-            let nix_dir = PathBuf::from(h).join(".nix-profile/share/qemu");
-            candidates.insert(
-                0,
-                (
-                    nix_dir.join("edk2-x86_64-code.fd"),
-                    nix_dir.join("edk2-i386-vars.fd"),
-                ),
-            );
-        }
-        candidates
-            .into_iter()
-            .find(|(code, vars)| code.is_file() && vars.is_file())
+        let p =
+            PathBuf::from(std::env::var("HOME").ok()?).join("Downloads/mercury-live-x86_64.iso");
+        p.is_file().then_some(p)
     }
 }

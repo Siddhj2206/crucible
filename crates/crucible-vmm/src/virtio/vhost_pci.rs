@@ -14,8 +14,8 @@ use vhost::vhost_kern::vsock::Vsock as KernVsock;
 use vhost::vhost_user::message::{VhostUserConfigFlags, VhostUserProtocolFeatures};
 use vhost::vhost_user::{Frontend as VhostUserClient, VhostUserFrontend};
 use vhost::vsock::VhostVsock;
-use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
-use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+use vhost::{VhostBackend, VringConfigData};
+use vm_memory::GuestMemoryMmap;
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::error::{Result, VmmError};
@@ -326,12 +326,8 @@ impl VhostPciDevice {
             return;
         }
 
-        let mut regions = Vec::new();
-        for region in mem.mmap().iter() {
-            if let Ok(info) = VhostUserMemoryRegionInfo::from_guest_region(region) {
-                regions.push(info);
-            }
-        }
+        let dma = mem.dma_view();
+        let regions = dma.vhost_memory_regions();
         if regions.is_empty() {
             return;
         }
@@ -383,10 +379,13 @@ impl VhostPciDevice {
             if !q.ready || q.size == 0 {
                 continue;
             }
+            let desc_bytes = usize::from(q.size) * 16;
+            let avail_bytes = 6 + usize::from(q.size) * 2;
+            let used_bytes = 6 + usize::from(q.size) * 8;
             let (Ok(desc_hva), Ok(avail_hva), Ok(used_hva)) = (
-                mem.mmap().get_host_address(GuestAddress(q.desc_addr)),
-                mem.mmap().get_host_address(GuestAddress(q.avail_addr)),
-                mem.mmap().get_host_address(GuestAddress(q.used_addr)),
+                dma.get_host_address(q.desc_addr, desc_bytes),
+                dma.get_host_address(q.avail_addr, avail_bytes),
+                dma.get_host_address(q.used_addr, used_bytes),
             ) else {
                 all_ok = false;
                 break;
@@ -417,9 +416,9 @@ impl VhostPciDevice {
                 queue_max_size: q.max_size,
                 queue_size: q.size,
                 flags: 0,
-                desc_table_addr: desc_hva as u64,
-                used_ring_addr: used_hva as u64,
-                avail_ring_addr: avail_hva as u64,
+                desc_table_addr: desc_hva,
+                used_ring_addr: used_hva,
+                avail_ring_addr: avail_hva,
                 log_addr: None,
             };
             let vring_cfg_gpa = VringConfigData {
@@ -713,10 +712,7 @@ impl PciEndpoint for VhostPciDevice {
                     if self.device_status == 0 {
                         self.deactivate();
                         for q in &mut self.queues {
-                            q.ready = false;
-                            q.size = q.max_size;
-                            q.next_avail = 0;
-                            q.next_used = 0;
+                            q.reset();
                         }
                     } else if (self.device_status & VIRTIO_STATUS_DRIVER_OK) != 0
                         && let Some(irqs) = irqs

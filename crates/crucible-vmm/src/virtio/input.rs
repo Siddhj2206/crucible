@@ -16,10 +16,9 @@ use vmm_sys_util::eventfd::EventFd;
 
 use crate::cua::{InputActuator, MouseButton, VIRTIO_ABS_MAX};
 use crate::error::Result;
-use crate::memory::GuestMemory;
+use crate::memory::DmaMemory;
 use crate::virtio::{
-    HostEventWake, VIRTIO_DEVICE_INPUT, VIRTIO_F_VERSION_1, VIRTQ_DESC_F_WRITE, VirtQueue,
-    VirtioDevice,
+    HostEventWake, QueueLimits, VIRTIO_DEVICE_INPUT, VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice,
 };
 
 // VirtIO input config select values (VirtIO 1.2 §5.8.2)
@@ -267,7 +266,7 @@ impl VirtioInput {
         }
     }
 
-    fn drain_to_eventq(&mut self, queue: &mut VirtQueue, mem: &GuestMemory) -> Result<bool> {
+    fn drain_to_eventq(&mut self, queue: &mut VirtQueue, mem: &DmaMemory) -> Result<bool> {
         if !queue.ready {
             return Ok(false);
         }
@@ -280,7 +279,7 @@ impl VirtioInput {
             let Some(ev) = next_ev else {
                 break;
             };
-            let Some((head, chain)) = queue.pop_avail(mem)? else {
+            let Some(chain) = queue.pop_validated(mem, QueueLimits::CONTROL)? else {
                 // Guest has not replenished eventq yet; keep event queued.
                 break;
             };
@@ -290,15 +289,16 @@ impl VirtioInput {
             }
             let bytes = ev.to_le_bytes();
             let mut written = 0u32;
-            for desc in chain {
-                if (desc.flags & VIRTQ_DESC_F_WRITE) != 0 && desc.len >= 8 {
+            for desc in &chain.writable {
+                if desc.len >= 8 {
                     mem.write_slice(desc.addr, &bytes)?;
                     written = 8;
                     break;
                 }
             }
-            queue.push_used(mem, head, written)?;
-            delivered = true;
+            if queue.push_used(mem, chain.head, written)? {
+                delivered = true;
+            }
         }
         Ok(delivered)
     }
@@ -359,7 +359,7 @@ impl VirtioDevice for VirtioInput {
     fn poll_host_events(
         &mut self,
         queues: &mut [VirtQueue],
-        mem: &GuestMemory,
+        mem: &DmaMemory,
     ) -> Result<HostEventWake> {
         let mut wake = HostEventWake::default();
         if let Some(eventq) = queues.first_mut()
@@ -374,16 +374,17 @@ impl VirtioDevice for VirtioInput {
         &mut self,
         queue_idx: usize,
         queue: &mut VirtQueue,
-        mem: &GuestMemory,
+        mem: &DmaMemory,
     ) -> Result<bool> {
         if queue_idx == 0 {
             return self.drain_to_eventq(queue, mem);
         }
         // Queue 1 (statusq): acknowledge LED status updates immediately.
         let mut acked = false;
-        while let Some((head, _chain)) = queue.pop_avail(mem)? {
-            queue.push_used(mem, head, 0)?;
-            acked = true;
+        while let Some(chain) = queue.pop_validated(mem, QueueLimits::CONTROL)? {
+            if queue.push_used(mem, chain.head, 0)? {
+                acked = true;
+            }
         }
         Ok(acked)
     }

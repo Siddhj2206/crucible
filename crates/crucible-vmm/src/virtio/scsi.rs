@@ -9,10 +9,8 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::error::Result;
-use crate::memory::GuestMemory;
-use crate::virtio::{
-    VIRTIO_DEVICE_SCSI, VIRTIO_F_VERSION_1, VIRTQ_DESC_F_WRITE, VirtQueue, VirtioDevice,
-};
+use crate::memory::DmaMemory;
+use crate::virtio::{QueueLimits, VIRTIO_DEVICE_SCSI, VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice};
 
 const CDROM_SECTOR_SIZE: u32 = 2048;
 const SCSI_SENSE_SIZE: usize = 96;
@@ -347,7 +345,7 @@ impl VirtioDevice for VirtioScsiCdrom {
         &mut self,
         queue_idx: usize,
         queue: &mut VirtQueue,
-        mem: &GuestMemory,
+        mem: &DmaMemory,
     ) -> Result<bool> {
         // Queue 1 (`eventq`): per VirtIO-SCSI spec, the guest pre-posts empty event
         // buffers for asynchronous hotplug/media-change notifications. Completing them
@@ -358,32 +356,20 @@ impl VirtioDevice for VirtioScsiCdrom {
         }
 
         let mut notified = false;
-        while let Some((head, chain)) = queue.pop_avail(mem)? {
+        while let Some(chain) = queue.pop_validated(mem, QueueLimits::DATA_16M)? {
             // Queue 0 (`controlq`): TMF / AN commands complete cleanly without blocking.
             if queue_idx == 0 {
-                queue.push_used(mem, head, 0)?;
-                notified = true;
+                if queue.push_used(mem, chain.head, 0)? {
+                    notified = true;
+                }
                 continue;
             }
 
-            // Collect device-readable (out) header bytes and device-writable (in) descriptors.
-            let mut req_bytes = Vec::with_capacity(SCSI_REQ_HDR_LEN);
-            let mut in_descs = Vec::new();
-            for desc in chain {
-                if (desc.flags & VIRTQ_DESC_F_WRITE) != 0 {
-                    in_descs.push(desc);
-                } else if req_bytes.len() < SCSI_REQ_HDR_LEN {
-                    let take = (desc.len as usize).min(SCSI_REQ_HDR_LEN - req_bytes.len());
-                    let mut tmp = vec![0u8; take];
-                    if mem.read_slice(desc.addr, &mut tmp).is_ok() {
-                        req_bytes.extend_from_slice(&tmp);
-                    }
+            let req_bytes = chain.read_prefix(mem, SCSI_REQ_HDR_LEN)?;
+            if req_bytes.len() < SCSI_REQ_HDR_LEN || chain.writable.is_empty() {
+                if queue.push_used(mem, chain.head, 0)? {
+                    notified = true;
                 }
-            }
-
-            if req_bytes.len() < SCSI_REQ_HDR_LEN || in_descs.is_empty() {
-                queue.push_used(mem, head, 0)?;
-                notified = true;
                 continue;
             }
 
@@ -412,7 +398,7 @@ impl VirtioDevice for VirtioScsiCdrom {
             let mut total_written = 0u32;
             let mut hdr_off = 0usize;
             let mut data_off = 0usize;
-            for desc in in_descs {
+            for desc in &chain.writable {
                 let mut dst_addr = desc.addr;
                 let mut rem = desc.len as usize;
 
@@ -432,8 +418,9 @@ impl VirtioDevice for VirtioScsiCdrom {
                 }
             }
 
-            queue.push_used(mem, head, total_written)?;
-            notified = true;
+            if queue.push_used(mem, chain.head, total_written)? {
+                notified = true;
+            }
         }
         Ok(notified)
     }

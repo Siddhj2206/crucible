@@ -33,7 +33,7 @@ use crate::kvm::{
     GuestOsFamily, IrqRouter, KVM_SMM_ADDRESS_SPACE, KvmSlotManager, SmmController,
     build_vcpu_cpuid, kvm_slot_with_as, map_kvm_err,
 };
-use crate::memory::GuestMemory;
+use crate::memory::{DmaMemory, GuestMemory};
 use crate::pci::PciBus;
 use crate::pflash::CfiPflash01;
 use crate::serial::{COM1_IRQ, COM1_PORT_BASE, COM1_PORT_END, Serial16550};
@@ -351,12 +351,14 @@ impl PauseBarrier {
 struct SharedPlatform {
     vm: Arc<VmFd>,
     memory: Arc<GuestMemory>,
+    dma_memory: DmaMemory,
     irqs: Arc<IrqRouter>,
     serial: Mutex<Serial16550>,
     pci_bus: Mutex<PciBus>,
     pflash: Mutex<Option<CfiPflash01>>,
     tpm: Mutex<Option<TpmCrb>>,
     smm: Option<Arc<SmmController>>,
+    kvm_slots: Option<Arc<KvmSlotManager>>,
     cmos: Mutex<CmosRtc>,
     acpi_pm: Mutex<AcpiPm>,
     fw_cfg: Mutex<FwCfg>,
@@ -776,13 +778,9 @@ impl VmmMachine {
             }
         }
 
-        let smm_ctrl = spec.enable_smm.then(|| {
-            Arc::new(SmmController::new(
-                Arc::clone(&vm),
-                memory.host_addr(),
-                memory.low_ram_size() as u64,
-            ))
-        });
+        let smm_ctrl = spec
+            .enable_smm
+            .then(|| Arc::new(SmmController::new(Arc::clone(&vm), Arc::clone(&memory))));
 
         let irqs = Arc::new(IrqRouter::new(Arc::clone(&vm)));
         let (disp_w, disp_h) = spec.display_size;
@@ -810,6 +808,7 @@ impl VmmMachine {
         let mut input_mux = None;
         let mut gpu_3d_active = false;
         let mut gpu_venus_active = false;
+        let mut kvm_slots_mgr: Option<Arc<KvmSlotManager>> = None;
 
         if spec.enable_gpu {
             let (kbd, kbd_h) = VirtioInput::new(VirtioInputKind::Keyboard)?;
@@ -819,11 +818,19 @@ impl VmmMachine {
 
             let shm_base = high_pci_mmio_base(mem_size as u64);
             let shm_gpa_tracker = Arc::new(AtomicU64::new(shm_base));
-            let gpu_3d_cfg = spec.enable_3d.then(|| Gpu3dConfig {
-                kvm_slots: Arc::new(KvmSlotManager::new(Arc::clone(&vm))),
-                shm_base_gpa: Arc::clone(&shm_gpa_tracker),
-                shm_size: GPU_SHM_BAR_SIZE,
-                allow_venus: spec.allow_venus,
+            let nr_memslots = u32::try_from(kvm.check_extension_int(kvm_ioctls::Cap::NrMemslots))
+                .ok()
+                .filter(|&n| n > 32)
+                .unwrap_or(509);
+            let gpu_3d_cfg = spec.enable_3d.then(|| {
+                let mgr = Arc::new(KvmSlotManager::with_max_slots(Arc::clone(&vm), nr_memslots));
+                kvm_slots_mgr = Some(Arc::clone(&mgr));
+                Gpu3dConfig {
+                    kvm_slots: mgr,
+                    shm_base_gpa: Arc::clone(&shm_gpa_tracker),
+                    shm_size: GPU_SHM_BAR_SIZE,
+                    allow_venus: spec.allow_venus,
+                }
             });
 
             let (mut gpu, gpu_handle) = VirtioGpu::new_with_options(
@@ -1109,15 +1116,18 @@ impl VmmMachine {
         });
         let stop_evt = EventFd::new(libc::EFD_NONBLOCK)?;
         let vcpu_smi_pending = (0..num_vcpus).map(|_| AtomicBool::new(false)).collect();
+        let dma_memory = memory.dma_view();
         let platform = Arc::new(SharedPlatform {
             vm: Arc::clone(&vm),
             memory,
+            dma_memory,
             irqs,
             serial: Mutex::new(serial),
             pci_bus: Mutex::new(pci_bus),
             pflash: Mutex::new(pflash_vars),
             tpm: Mutex::new(tpm),
             smm: smm_ctrl,
+            kvm_slots: kvm_slots_mgr,
             cmos: Mutex::new(cmos),
             acpi_pm: Mutex::new(acpi_pm),
             fw_cfg: Mutex::new(fw_cfg),
@@ -1398,6 +1408,18 @@ fn run_vcpu_loop(
                 .park_vcpu(vcpu_id, vcpu, &platform.stop_requested);
             continue;
         }
+        if platform.smm.as_ref().is_some_and(|s| s.has_failed()) {
+            platform.request_stop(StopReason::Shutdown);
+            return Err(VmmError::Memory(
+                "VM halted: SMM TSEG memory-protection transition failed".into(),
+            ));
+        }
+        if platform.kvm_slots.as_ref().is_some_and(|s| s.has_failed()) {
+            platform.request_stop(StopReason::Shutdown);
+            return Err(VmmError::Memory(
+                "VM halted: dynamic KVM memory slot unmap failed".into(),
+            ));
+        }
         if platform
             .vcpu_smi_pending
             .get(vcpu_id as usize)
@@ -1493,7 +1515,7 @@ fn run_vcpu_loop(
                             .fw_cfg
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .io_write(port, data, &platform.memory)?;
+                            .io_write(port, data, &platform.dma_memory)?;
                         if !fw_handled {
                             let smi_locked =
                                 platform.smm.as_ref().is_some_and(|s| s.is_smi_locked());
@@ -1633,7 +1655,7 @@ fn run_vcpu_loop(
                             .virtio_bus
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .write(addr, mmio_data, &platform.memory)?;
+                            .write(addr, mmio_data, &platform.dma_memory)?;
                         if let Some(irq) = irq {
                             let _ = platform.irqs.pulse_irq(irq);
                         }

@@ -441,7 +441,8 @@ impl VirtioPciDevice {
         let ep_raw = epoll_fd.as_raw_fd();
         let state = Arc::clone(&self.state);
         let ioevents_ref = Arc::clone(&self.ioevents);
-        let mem_clone = Arc::clone(mem);
+        let dma = mem.dma_view();
+        let mem_clone = dma;
         let irqs_clone = Arc::clone(irqs);
         let msix_enabled = Arc::clone(&self.msix_enabled);
         let msix_func_masked = Arc::clone(&self.msix_func_masked);
@@ -706,10 +707,7 @@ impl VirtioPciDevice {
                         st.isr_status = 0;
                         st.msix_config_vector = VIRTIO_MSI_NO_VECTOR;
                         for q in &mut st.queues {
-                            q.ready = false;
-                            q.size = q.max_size;
-                            q.next_avail = 0;
-                            q.next_used = 0;
+                            q.reset();
                         }
                         st.queue_msix_vectors.fill(VIRTIO_MSI_NO_VECTOR);
                         st.device.reset();
@@ -719,7 +717,7 @@ impl VirtioPciDevice {
                 0x16 => st.queue_select = val as u16,
                 0x18 => {
                     if let Some(q) = st.queues.get_mut(qidx) {
-                        q.size = (val as u16).min(q.max_size);
+                        q.set_size(val as u16);
                     }
                 }
                 0x1a => {
@@ -728,9 +726,11 @@ impl VirtioPciDevice {
                     }
                 }
                 0x1c => {
+                    let negotiated = st.driver_features & st.device.features();
                     if let Some(q) = st.queues.get_mut(qidx) {
                         let ready = (val as u16) != 0;
-                        q.ready = ready;
+                        q.apply_features(negotiated);
+                        q.set_ready(ready);
                         if ready {
                             activated_queue = Some(qidx);
                         }
@@ -738,50 +738,53 @@ impl VirtioPciDevice {
                 }
                 0x20 => {
                     if let Some(q) = st.queues.get_mut(qidx) {
-                        if data.len() == 8 {
-                            q.desc_addr = val;
+                        let addr = if data.len() == 8 {
+                            val
                         } else {
-                            q.desc_addr =
-                                (q.desc_addr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
-                        }
+                            (q.desc_addr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff)
+                        };
+                        q.set_desc_addr(addr);
                     }
                 }
                 0x24 => {
                     if let Some(q) = st.queues.get_mut(qidx) {
-                        q.desc_addr =
+                        let addr =
                             (q.desc_addr & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32);
+                        q.set_desc_addr(addr);
                     }
                 }
                 0x28 => {
                     if let Some(q) = st.queues.get_mut(qidx) {
-                        if data.len() == 8 {
-                            q.avail_addr = val;
+                        let addr = if data.len() == 8 {
+                            val
                         } else {
-                            q.avail_addr =
-                                (q.avail_addr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
-                        }
+                            (q.avail_addr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff)
+                        };
+                        q.set_avail_addr(addr);
                     }
                 }
                 0x2c => {
                     if let Some(q) = st.queues.get_mut(qidx) {
-                        q.avail_addr =
+                        let addr =
                             (q.avail_addr & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32);
+                        q.set_avail_addr(addr);
                     }
                 }
                 0x30 => {
                     if let Some(q) = st.queues.get_mut(qidx) {
-                        if data.len() == 8 {
-                            q.used_addr = val;
+                        let addr = if data.len() == 8 {
+                            val
                         } else {
-                            q.used_addr =
-                                (q.used_addr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
-                        }
+                            (q.used_addr & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff)
+                        };
+                        q.set_used_addr(addr);
                     }
                 }
                 0x34 => {
                     if let Some(q) = st.queues.get_mut(qidx) {
-                        q.used_addr =
+                        let addr =
                             (q.used_addr & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32);
+                        q.set_used_addr(addr);
                     }
                 }
                 _ => {}
@@ -955,10 +958,11 @@ impl PciEndpoint for VirtioPciDevice {
                 (rel / u64::from(NOTIFY_OFF_MULTIPLIER)) as usize
             };
 
+            let dma = mem.dma_view();
             let raised = {
                 let VirtioDeviceState { device, queues, .. } = &mut *st;
                 if let Some(q) = queues.get_mut(qidx) {
-                    device.process_queue(qidx, q, mem)?
+                    device.process_queue(qidx, q, &dma)?
                 } else {
                     false
                 }

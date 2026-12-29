@@ -158,7 +158,9 @@ impl PciEndpoint for Q35HostBridge {
                 // and SmmAccess.Close() sets ESMRAMC.T_EN to hide it again.
                 let tseg_closed =
                     (self.esmramc & ESMRAMC_T_EN) != 0 && (self.smramc & SMRAMC_G_SMRAME) != 0;
-                smm.update_tseg(self.tseg_size_bytes(), !tseg_closed);
+                if let Err(err) = smm.update_tseg(self.tseg_size_bytes(), !tseg_closed) {
+                    eprintln!("[crucible-vmm] fatal: SMM TSEG protection update failed: {err}");
+                }
             }
             return;
         }

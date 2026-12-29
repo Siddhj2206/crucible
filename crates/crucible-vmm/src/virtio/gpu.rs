@@ -20,19 +20,18 @@ use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use vm_memory::{GuestAddress, GuestMemoryBackend as _};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::cua::{DamageRect, FrameSurface};
 use crate::error::Result;
-use crate::kvm::KvmSlotManager;
-use crate::memory::GuestMemory;
+use crate::kvm::{KvmSlotLease, KvmSlotManager};
+use crate::memory::DmaMemory;
 use crate::virtio::virgl::{
     VirglBox, VirglRenderer, VirglResourceCreateArgs, VirglResourceCreateBlobArgs,
 };
 use crate::virtio::{
-    HostEventWake, VIRTIO_DEVICE_GPU, VIRTIO_F_VERSION_1, VIRTQ_DESC_F_WRITE, VirtQueue,
-    VirtioDevice, VirtqDesc,
+    HostEventWake, QueueLimits, VIRTIO_DEVICE_GPU, VIRTIO_F_VERSION_1, ValidatedDesc, VirtQueue,
+    VirtioDevice, write_to_descs,
 };
 
 // VirtIO GPU feature flags
@@ -229,8 +228,7 @@ struct GpuResource2D {
 }
 
 struct MappedBlob {
-    kvm_slot: u32,
-    gpa: u64,
+    lease: KvmSlotLease,
 }
 
 /// Heap-pinned `libc::iovec` slice pointing into `GuestMemoryMmap` (valid for VM lifetime).
@@ -253,7 +251,7 @@ struct GpuResource3D {
 
 struct PendingFence {
     head: u16,
-    resp_descs: Vec<VirtqDesc>,
+    resp_descs: Vec<ValidatedDesc>,
     resp_bytes: Vec<u8>,
     ctx_id: u32,
     ring_idx: u32,
@@ -311,9 +309,10 @@ pub struct VirtioGpu {
 
 impl Drop for VirtioGpu {
     fn drop(&mut self) {
-        self.unmap_all_blobs();
-        // Explicitly tear down `virglrenderer` before `resources_3d` drops its `SendIovecs`.
-        self.virgl = None;
+        if self.unmap_all_blobs().is_ok() {
+            // Explicitly tear down `virglrenderer` before `resources_3d` drops its `SendIovecs`.
+            self.virgl = None;
+        }
     }
 }
 
@@ -413,23 +412,41 @@ impl VirtioGpu {
         }
     }
 
-    fn unmap_blob_resource(&mut self, res_id: u32) {
+    /// Unmaps a host-visible GPU blob from KVM first, and ONLY releases the virglrenderer
+    /// mapping if KVM slot removal succeeds. If KVM unmap fails, the backing mapping is
+    /// retained (and `KvmSlotManager::has_failed()` is latched) so KVM never holds a dangling pointer.
+    fn unmap_blob_resource(&mut self, res_id: u32) -> Result<()> {
         if let Some(res) = self.resources_3d.get_mut(&res_id)
             && let Some(mapped) = res.mapped_blob.take()
         {
-            if let Some(cfg) = &self.gpu_3d {
-                let _ = cfg.kvm_slots.unmap_region(mapped.kvm_slot, mapped.gpa);
+            if let Some(cfg) = &self.gpu_3d
+                && let Err(err) = cfg.kvm_slots.unmap_lease(mapped.lease)
+            {
+                eprintln!(
+                    "[virtio-gpu] fatal: KVM unmap failed for resource {res_id}; retaining host mapping: {err}"
+                );
+                return Err(err);
             }
             if let Some(virgl) = &self.virgl {
                 let _ = virgl.resource_unmap(res_id);
             }
         }
+        Ok(())
     }
 
-    fn unmap_all_blobs(&mut self) {
+    fn unmap_all_blobs(&mut self) -> Result<()> {
         let ids: Vec<u32> = self.resources_3d.keys().copied().collect();
+        let mut first_err = None;
         for id in ids {
-            self.unmap_blob_resource(id);
+            if let Err(err) = self.unmap_blob_resource(id)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
@@ -570,20 +587,21 @@ impl VirtioGpu {
     fn translate_guest_iovecs(
         entries_slice: &[u8],
         nr_entries: usize,
-        mem: &GuestMemory,
+        mem: &DmaMemory,
     ) -> Option<SendIovecs> {
+        const MAX_IOVEC_ENTRIES: usize = 65_536;
+        if nr_entries > MAX_IOVEC_ENTRIES || nr_entries > entries_slice.len() / 16 {
+            return None;
+        }
         let mut iovs = Vec::with_capacity(nr_entries);
         for i in 0..nr_entries {
             let off = i * 16;
-            if off + 16 > entries_slice.len() {
-                return None;
-            }
             let gpa = read_u64_le(entries_slice, off);
             let len = read_u32_le(entries_slice, off + 8) as usize;
             if len == 0 {
                 continue;
             }
-            let slice = mem.mmap().get_slice(GuestAddress(gpa), len).ok()?;
+            let slice = mem.get_host_slice(gpa, len).ok()?;
             iovs.push(libc::iovec {
                 iov_base: slice.ptr_guard_mut().as_ptr().cast::<libc::c_void>(),
                 iov_len: len,
@@ -592,7 +610,7 @@ impl VirtioGpu {
         Some(SendIovecs(iovs.into_boxed_slice()))
     }
 
-    fn handle_ctrl(&mut self, req: &[u8], mem: &GuestMemory) -> (Vec<u8>, bool) {
+    fn handle_ctrl(&mut self, req: &[u8], mem: &DmaMemory) -> (Vec<u8>, bool) {
         if req.len() < CTRL_HDR_SIZE {
             return (make_hdr(RESP_ERR_INVALID_PARAMETER, 0), false);
         }
@@ -808,7 +826,9 @@ impl VirtioGpu {
                 }
                 if self.resources_3d.contains_key(&res_id) {
                     is_3d_cmd = true;
-                    self.unmap_blob_resource(res_id);
+                    if self.unmap_blob_resource(res_id).is_err() {
+                        return (make_hdr(RESP_ERR_UNSPEC, 0), false);
+                    }
                     if let Some(virgl) = &self.virgl {
                         virgl.resource_detach_iov(res_id);
                         virgl.resource_unref(res_id);
@@ -1115,8 +1135,11 @@ impl VirtioGpu {
                 is_3d_cmd = true;
                 let res_id = read_u32_le(req, CTRL_HDR_SIZE);
                 if self.resources_3d.contains_key(&res_id) {
-                    self.unmap_blob_resource(res_id);
-                    make_hdr(RESP_OK_NODATA, 0)
+                    if self.unmap_blob_resource(res_id).is_ok() {
+                        make_hdr(RESP_OK_NODATA, 0)
+                    } else {
+                        make_hdr(RESP_ERR_UNSPEC, 0)
+                    }
                 } else {
                     make_hdr(RESP_ERR_INVALID_RESOURCE_ID, 0)
                 }
@@ -1307,8 +1330,9 @@ impl VirtioGpu {
             .resources_3d
             .get(&res_id)
             .is_some_and(|r| r.mapped_blob.is_some())
+            && self.unmap_blob_resource(res_id).is_err()
         {
-            self.unmap_blob_resource(res_id);
+            return make_hdr(RESP_ERR_UNSPEC, 0);
         }
         let (Some(virgl), Some(cfg)) = (&self.virgl, &self.gpu_3d) else {
             return make_hdr(RESP_ERR_UNSPEC, 0);
@@ -1320,15 +1344,25 @@ impl VirtioGpu {
         let Ok((host_ptr, size, map_info)) = virgl.resource_map(res_id) else {
             return make_hdr(RESP_ERR_UNSPEC, 0);
         };
-        let aligned_size = (size + 0xfff) & !0xfff;
-        if aligned_size == 0 || offset.saturating_add(aligned_size) > cfg.shm_size {
+        let Some(aligned_size) = size.checked_add(0xfff).map(|s| s & !0xfff) else {
+            let _ = virgl.resource_unmap(res_id);
+            return make_hdr(RESP_ERR_INVALID_PARAMETER, 0);
+        };
+        if aligned_size == 0
+            || offset
+                .checked_add(aligned_size)
+                .is_none_or(|end| end > cfg.shm_size)
+        {
             let _ = virgl.resource_unmap(res_id);
             return make_hdr(RESP_ERR_INVALID_PARAMETER, 0);
         }
-        let gpa = shm_base + offset;
+        let Some(gpa) = shm_base.checked_add(offset) else {
+            let _ = virgl.resource_unmap(res_id);
+            return make_hdr(RESP_ERR_INVALID_PARAMETER, 0);
+        };
         // SAFETY: `host_ptr` remains mapped by `virglrenderer` until `unmap_blob_resource`
-        // removes the KVM slot first and then calls `virgl.resource_unmap(res_id)`.
-        let Ok(kvm_slot) = (unsafe {
+        // successfully unmaps `lease` from KVM first and then calls `virgl.resource_unmap`.
+        let Ok(lease) = (unsafe {
             cfg.kvm_slots
                 .map_region(gpa, host_ptr as u64, aligned_size, false)
         }) else {
@@ -1336,7 +1370,7 @@ impl VirtioGpu {
             return make_hdr(RESP_ERR_UNSPEC, 0);
         };
         if let Some(res) = self.resources_3d.get_mut(&res_id) {
-            res.mapped_blob = Some(MappedBlob { kvm_slot, gpa });
+            res.mapped_blob = Some(MappedBlob { lease });
         }
         let mut out = vec![0u8; CTRL_HDR_SIZE + 8];
         out[0..4].copy_from_slice(&RESP_OK_MAP_INFO.to_le_bytes());
@@ -1344,7 +1378,7 @@ impl VirtioGpu {
         out
     }
 
-    fn drain_retired_fences(&mut self, ctrlq: &mut VirtQueue, mem: &GuestMemory) -> bool {
+    fn drain_retired_fences(&mut self, ctrlq: &mut VirtQueue, mem: &DmaMemory) -> bool {
         let Some(virgl) = &self.virgl else {
             return false;
         };
@@ -1361,8 +1395,8 @@ impl VirtioGpu {
             });
             if is_done {
                 let done = self.pending_fences.remove(i);
-                let written = write_resp_to_descs(&done.resp_descs, &done.resp_bytes, mem);
-                if ctrlq.push_used(mem, done.head, written).is_ok() {
+                let written = write_to_descs(&done.resp_descs, &done.resp_bytes, mem).unwrap_or(0);
+                if ctrlq.push_used(mem, done.head, written).unwrap_or(false) {
                     completed_any = true;
                 }
             } else {
@@ -1419,8 +1453,9 @@ impl VirtioDevice for VirtioGpu {
     }
 
     fn reset(&mut self) {
-        self.unmap_all_blobs();
-        if let Some(virgl) = &self.virgl {
+        if self.unmap_all_blobs().is_ok()
+            && let Some(virgl) = &self.virgl
+        {
             virgl.reset();
         }
         self.resources_2d.clear();
@@ -1454,7 +1489,7 @@ impl VirtioDevice for VirtioGpu {
     fn poll_host_events(
         &mut self,
         queues: &mut [VirtQueue],
-        mem: &GuestMemory,
+        mem: &DmaMemory,
     ) -> Result<HostEventWake> {
         let mut wake = HostEventWake::default();
 
@@ -1484,25 +1519,15 @@ impl VirtioDevice for VirtioGpu {
         &mut self,
         queue_idx: usize,
         queue: &mut VirtQueue,
-        mem: &GuestMemory,
+        mem: &DmaMemory,
     ) -> Result<bool> {
         let mut notified = false;
-        while let Some((head, chain)) = queue.pop_avail(mem)? {
-            let mut req_buf = Vec::new();
-            let mut resp_descs = Vec::new();
+        while let Some(chain) = queue.pop_validated(mem, QueueLimits::DATA_16M)? {
+            let req_buf = chain.read_all(mem)?;
+            let head = chain.head;
+            let resp_descs = chain.writable;
 
-            for desc in chain {
-                if (desc.flags & VIRTQ_DESC_F_WRITE) != 0 {
-                    resp_descs.push(desc);
-                } else if desc.len > 0 {
-                    let mut chunk = vec![0u8; desc.len as usize];
-                    if mem.read_slice(desc.addr, &mut chunk).is_ok() {
-                        req_buf.extend_from_slice(&chunk);
-                    }
-                }
-            }
-
-            let (resp, defer_fence) = self.handle_ctrl(&req_buf, mem);
+            let (mut resp, defer_fence) = self.handle_ctrl(&req_buf, mem);
             if defer_fence
                 && queue_idx == 0
                 && req_buf.len() >= CTRL_HDR_SIZE
@@ -1527,11 +1552,14 @@ impl VirtioDevice for VirtioGpu {
                     });
                     continue;
                 }
+                // Do not silently turn a failed fence creation into an immediate success.
+                resp = make_hdr(RESP_ERR_UNSPEC, 0);
             }
 
-            let written = write_resp_to_descs(&resp_descs, &resp, mem);
-            queue.push_used(mem, head, written)?;
-            notified = true;
+            let written = write_to_descs(&resp_descs, &resp, mem).unwrap_or(0);
+            if queue.push_used(mem, head, written)? {
+                notified = true;
+            }
         }
 
         if queue_idx == 0 && self.drain_retired_fences(queue, mem) {
@@ -1539,23 +1567,6 @@ impl VirtioDevice for VirtioGpu {
         }
         Ok(notified)
     }
-}
-
-fn write_resp_to_descs(resp_descs: &[VirtqDesc], resp: &[u8], mem: &GuestMemory) -> u32 {
-    let mut written = 0usize;
-    for desc in resp_descs {
-        if written >= resp.len() {
-            break;
-        }
-        let n = (desc.len as usize).min(resp.len() - written);
-        if mem
-            .write_slice(desc.addr, &resp[written..written + n])
-            .is_ok()
-        {
-            written += n;
-        }
-    }
-    written as u32
 }
 
 fn virtio_format_to_fourcc(format: u32) -> u32 {
@@ -1652,7 +1663,7 @@ fn transfer_to_host_2d(
     rw: u32,
     rh: u32,
     offset: u64,
-    mem: &GuestMemory,
+    mem: &DmaMemory,
 ) {
     if res.backing.is_empty() || rw == 0 || rh == 0 {
         return;
@@ -1683,7 +1694,7 @@ fn read_scatter_gather(
     backing: &[BackingEntry],
     mut src_off: usize,
     dst: &mut [u8],
-    mem: &GuestMemory,
+    mem: &DmaMemory,
 ) {
     let mut dst_pos = 0;
     for entry in backing {
@@ -1776,5 +1787,31 @@ mod tests {
         let h_active = u32::from(edid[56]) | ((u32::from(edid[58] >> 4)) << 8);
         let v_active = u32::from(edid[59]) | ((u32::from(edid[61] >> 4)) << 8);
         assert_eq!((h_active, v_active), (1920, 1080));
+    }
+
+    #[test]
+    fn translate_guest_iovecs_rejects_oversized_counts_and_tseg() {
+        use crate::memory::GuestMemory;
+
+        let mem = Arc::new(GuestMemory::new(4 * 1024 * 1024).unwrap());
+        mem.set_protected_tseg_size(1024 * 1024); // [0x30_0000, 0x40_0000)
+        let dma = mem.dma_view();
+
+        // Huge nr_entries with tiny slice must be rejected without allocating.
+        assert!(VirtioGpu::translate_guest_iovecs(&[0u8; 16], 1_000_000, &dma).is_none());
+
+        // Entry pointing into protected TSEG must be rejected.
+        let mut tseg_entry = [0u8; 16];
+        tseg_entry[0..8].copy_from_slice(&0x30_0000u64.to_le_bytes());
+        tseg_entry[8..12].copy_from_slice(&4096u32.to_le_bytes());
+        assert!(VirtioGpu::translate_guest_iovecs(&tseg_entry, 1, &dma).is_none());
+
+        // Valid entry in normal RAM succeeds.
+        let mut ok_entry = [0u8; 16];
+        ok_entry[0..8].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        ok_entry[8..12].copy_from_slice(&4096u32.to_le_bytes());
+        let iovs = VirtioGpu::translate_guest_iovecs(&ok_entry, 1, &dma).unwrap();
+        assert_eq!(iovs.0.len(), 1);
+        assert_eq!(iovs.0[0].iov_len, 4096);
     }
 }

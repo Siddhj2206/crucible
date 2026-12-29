@@ -18,10 +18,10 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::error::Result;
-use crate::memory::GuestMemory;
+use crate::memory::DmaMemory;
 use crate::virtio::{
-    HostEventWake, VIRTIO_DEVICE_SND, VIRTIO_F_VERSION_1, VIRTQ_DESC_F_WRITE, VirtQueue,
-    VirtioDevice, VirtqDesc,
+    HostEventWake, QueueLimits, VIRTIO_DEVICE_SND, VIRTIO_F_VERSION_1, ValidatedDesc, VirtQueue,
+    VirtioDevice, write_to_descs,
 };
 
 // VirtIO-SND control request codes (VirtIO 1.2 §5.14.6)
@@ -123,7 +123,7 @@ impl PcmParams {
 struct PendingTx {
     due: Instant,
     head: u16,
-    resp_descs: Vec<VirtqDesc>,
+    resp_descs: Vec<ValidatedDesc>,
     resp_bytes: [u8; 8],
 }
 
@@ -313,7 +313,7 @@ impl VirtioSnd {
         }
     }
 
-    fn flush_due_tx(&mut self, txq: &mut VirtQueue, mem: &GuestMemory, force_all: bool) -> bool {
+    fn flush_due_tx(&mut self, txq: &mut VirtQueue, mem: &DmaMemory, force_all: bool) -> bool {
         let now = Instant::now();
         let mut completed = false;
         while let Some(front) = self.pending_tx.front() {
@@ -321,20 +321,8 @@ impl VirtioSnd {
                 break;
             }
             if let Some(done) = self.pending_tx.pop_front() {
-                let mut written = 0usize;
-                for desc in &done.resp_descs {
-                    if written >= done.resp_bytes.len() {
-                        break;
-                    }
-                    let n = (desc.len as usize).min(done.resp_bytes.len() - written);
-                    if mem
-                        .write_slice(desc.addr, &done.resp_bytes[written..written + n])
-                        .is_ok()
-                    {
-                        written += n;
-                    }
-                }
-                if txq.push_used(mem, done.head, written as u32).is_ok() {
+                let written = write_to_descs(&done.resp_descs, &done.resp_bytes, mem).unwrap_or(0);
+                if txq.push_used(mem, done.head, written).unwrap_or(false) {
                     completed = true;
                 }
             }
@@ -357,7 +345,7 @@ impl VirtioSnd {
                 let start_id = read_u32_le(req, 4);
                 let count = read_u32_le(req, 8);
                 let size = read_u32_le(req, 12) as usize;
-                if start_id != 0 || count != 1 || size < 32 {
+                if start_id != 0 || count != 1 || !(32..=4096).contains(&size) {
                     return VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec();
                 }
                 let mut resp = vec![0u8; 4 + size];
@@ -447,7 +435,7 @@ impl VirtioSnd {
                 let start_id = read_u32_le(req, 4);
                 let count = read_u32_le(req, 8);
                 let size = read_u32_le(req, 12) as usize;
-                if start_id != 0 || count != 1 || size < 24 {
+                if start_id != 0 || count != 1 || !(24..=4096).contains(&size) {
                     return VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec();
                 }
                 let mut resp = vec![0u8; 4 + size];
@@ -516,7 +504,7 @@ impl VirtioDevice for VirtioSnd {
     fn poll_host_events(
         &mut self,
         queues: &mut [VirtQueue],
-        mem: &GuestMemory,
+        mem: &DmaMemory,
     ) -> Result<HostEventWake> {
         if let Some(tfd) = &self.timer_fd {
             drain_timerfd(tfd);
@@ -534,27 +522,29 @@ impl VirtioDevice for VirtioSnd {
         &mut self,
         queue_idx: usize,
         queue: &mut VirtQueue,
-        mem: &GuestMemory,
+        mem: &DmaMemory,
     ) -> Result<bool> {
         // eventq (1) and rxq (3) hold guest-supplied buffers until an event/capture occurs.
         if queue_idx == 1 || queue_idx == 3 {
             return Ok(false);
         }
 
+        const SND_TX_LIMITS: QueueLimits = QueueLimits {
+            max_descs: 128,
+            max_readable_bytes: 1024 * 1024,
+            max_writable_bytes: 4096,
+        };
+        let limits = if queue_idx == 2 {
+            SND_TX_LIMITS
+        } else {
+            QueueLimits::CONTROL
+        };
+
         let mut notified = false;
-        while let Some((head, chain)) = queue.pop_avail(mem)? {
-            let mut req_buf = Vec::new();
-            let mut resp_descs = Vec::new();
-            for desc in chain {
-                if (desc.flags & VIRTQ_DESC_F_WRITE) != 0 {
-                    resp_descs.push(desc);
-                } else if desc.len > 0 {
-                    let mut chunk = vec![0u8; desc.len as usize];
-                    if mem.read_slice(desc.addr, &mut chunk).is_ok() {
-                        req_buf.extend_from_slice(&chunk);
-                    }
-                }
-            }
+        while let Some(chain) = queue.pop_validated(mem, limits)? {
+            let req_buf = chain.read_all(mem)?;
+            let head = chain.head;
+            let resp_descs = chain.writable;
 
             if queue_idx == 2 {
                 // txq: virtio_snd_pcm_xfer (4 bytes stream_id) + PCM payload
@@ -597,21 +587,10 @@ impl VirtioDevice for VirtioSnd {
                     continue;
                 }
 
-                let mut written = 0usize;
-                for desc in resp_descs {
-                    if written >= st.len() {
-                        break;
-                    }
-                    let n = (desc.len as usize).min(st.len() - written);
-                    if mem
-                        .write_slice(desc.addr, &st[written..written + n])
-                        .is_ok()
-                    {
-                        written += n;
-                    }
+                let written = write_to_descs(&resp_descs, &st, mem).unwrap_or(0);
+                if queue.push_used(mem, head, written)? {
+                    notified = true;
                 }
-                queue.push_used(mem, head, written as u32)?;
-                notified = true;
                 continue;
             }
 
@@ -620,21 +599,10 @@ impl VirtioDevice for VirtioSnd {
                 _ => VIRTIO_SND_S_NOT_SUPP.to_le_bytes().to_vec(),
             };
 
-            let mut written = 0usize;
-            for desc in resp_descs {
-                if written >= resp.len() {
-                    break;
-                }
-                let n = (desc.len as usize).min(resp.len() - written);
-                if mem
-                    .write_slice(desc.addr, &resp[written..written + n])
-                    .is_ok()
-                {
-                    written += n;
-                }
+            let written = write_to_descs(&resp_descs, &resp, mem).unwrap_or(0);
+            if queue.push_used(mem, head, written)? {
+                notified = true;
             }
-            queue.push_used(mem, head, written as u32)?;
-            notified = true;
         }
         Ok(notified)
     }
@@ -700,5 +668,19 @@ mod tests {
         assert_eq!(ch_resp[4 + 5], 2);
         assert_eq!(ch_resp[4 + 6], VIRTIO_SND_CHMAP_FL);
         assert_eq!(ch_resp[4 + 7], VIRTIO_SND_CHMAP_FR);
+    }
+
+    #[test]
+    fn virtio_snd_rejects_oversized_control_response_sizes() {
+        let mut snd = VirtioSnd::new_null();
+
+        for cmd in [VIRTIO_SND_R_PCM_INFO, VIRTIO_SND_R_CHMAP_INFO] {
+            let mut req = [0u8; 16];
+            req[0..4].copy_from_slice(&cmd.to_le_bytes());
+            req[8..12].copy_from_slice(&1u32.to_le_bytes());
+            req[12..16].copy_from_slice(&(u32::MAX - 8).to_le_bytes());
+            let resp = snd.handle_control(&req);
+            assert_eq!(read_u32_le(&resp, 0), VIRTIO_SND_S_BAD_MSG);
+        }
     }
 }

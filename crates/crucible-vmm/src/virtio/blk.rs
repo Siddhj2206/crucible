@@ -18,10 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::error::Result;
-use crate::memory::GuestMemory;
-use crate::virtio::{
-    VIRTIO_DEVICE_BLK, VIRTIO_F_VERSION_1, VIRTQ_DESC_F_WRITE, VirtQueue, VirtioDevice,
-};
+use crate::memory::DmaMemory;
+use crate::virtio::{QueueLimits, VIRTIO_DEVICE_BLK, VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice};
 
 const VIRTIO_BLK_F_SIZE_MAX: u64 = 1 << 1;
 const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
@@ -234,26 +232,43 @@ impl VirtioDevice for VirtioBlk {
         &mut self,
         _queue_idx: usize,
         queue: &mut VirtQueue,
-        mem: &GuestMemory,
+        mem: &DmaMemory,
     ) -> Result<bool> {
         let mut notified = false;
+        const BLK_LIMITS: QueueLimits = QueueLimits {
+            max_descs: 130, // header + seg_max (128) + status
+            max_readable_bytes: 16 * 1024 * 1024,
+            max_writable_bytes: 16 * 1024 * 1024,
+        };
 
-        while let Some((head, chain)) = queue.pop_avail(mem)? {
-            if chain.len() < 2 {
-                queue.push_used(mem, head, 0)?;
-                notified = true;
+        while let Some(chain) = queue.pop_validated(mem, BLK_LIMITS)? {
+            // VirtIO block requests require at least one readable header (>= 16 bytes)
+            // and one writable status byte at the end of the writable descriptors.
+            let Some(hdr_desc) = chain.readable.first() else {
+                if queue.push_used(mem, chain.head, 0)? {
+                    notified = true;
+                }
+                continue;
+            };
+            let Some(status_desc) = chain.writable.last() else {
+                if queue.push_used(mem, chain.head, 0)? {
+                    notified = true;
+                }
+                continue;
+            };
+            if status_desc.len < 1 {
+                if queue.push_used(mem, chain.head, 0)? {
+                    notified = true;
+                }
                 continue;
             }
-
-            let hdr_desc = chain[0];
-            let status_desc = chain[chain.len() - 1];
-            let data_descs = &chain[1..chain.len() - 1];
 
             let mut hdr = [0u8; 16];
             if hdr_desc.len < 16 || mem.read_slice(hdr_desc.addr, &mut hdr).is_err() {
                 let _ = mem.write_slice(status_desc.addr, &[VIRTIO_BLK_S_IOERR]);
-                queue.push_used(mem, head, 1)?;
-                notified = true;
+                if queue.push_used(mem, chain.head, 1)? {
+                    notified = true;
+                }
                 continue;
             }
 
@@ -261,6 +276,9 @@ impl VirtioDevice for VirtioBlk {
             let sector = u64::from_le_bytes([
                 hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
             ]);
+
+            let data_in_descs = &chain.writable[..chain.writable.len() - 1];
+            let data_out_descs = &chain.readable[1..];
 
             let mut status = VIRTIO_BLK_S_OK;
             let mut total_written = 0u32;
@@ -273,13 +291,14 @@ impl VirtioDevice for VirtioBlk {
                     let Some(mut file_offset) = sector.checked_mul(SECTOR_SIZE) else {
                         status = VIRTIO_BLK_S_IOERR;
                         let _ = mem.write_slice(status_desc.addr, &[status]);
-                        queue.push_used(mem, head, 1)?;
-                        notified = true;
+                        if queue.push_used(mem, chain.head, 1)? {
+                            notified = true;
+                        }
                         continue;
                     };
                     let mut buf = Vec::new();
-                    for desc in data_descs {
-                        if (desc.flags & VIRTQ_DESC_F_WRITE) == 0 || desc.len == 0 {
+                    for desc in data_in_descs {
+                        if desc.len == 0 {
                             continue;
                         }
                         let Some(end_off) = file_offset.checked_add(u64::from(desc.len)) else {
@@ -296,16 +315,12 @@ impl VirtioDevice for VirtioBlk {
                             let chunk_len = rem.min(MAX_CHUNK_BYTES);
                             buf.resize(chunk_len, 0);
                             let file_guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-                            if file_guard.read_exact_at(&mut buf, file_offset).is_err() {
-                                match file_guard.read_at(&mut buf, file_offset) {
-                                    Ok(n) => buf[n..].fill(0),
-                                    Err(_) => {
-                                        status = VIRTIO_BLK_S_IOERR;
-                                        break;
-                                    }
-                                }
-                            }
+                            let read_res = file_guard.read_exact_at(&mut buf, file_offset);
                             drop(file_guard);
+                            if read_res.is_err() {
+                                status = VIRTIO_BLK_S_IOERR;
+                                break;
+                            }
                             if mem.write_slice(gpa, &buf).is_err() {
                                 status = VIRTIO_BLK_S_IOERR;
                                 break;
@@ -325,7 +340,7 @@ impl VirtioDevice for VirtioBlk {
                         status = VIRTIO_BLK_S_IOERR;
                     } else if let Some(mut file_offset) = sector.checked_mul(SECTOR_SIZE) {
                         let mut buf = Vec::new();
-                        for desc in data_descs {
+                        for desc in data_out_descs {
                             if desc.len == 0 {
                                 continue;
                             }
@@ -382,7 +397,7 @@ impl VirtioDevice for VirtioBlk {
                     let raw = self.serial_id.as_bytes();
                     let n = raw.len().min(20);
                     id_bytes[..n].copy_from_slice(&raw[..n]);
-                    if let Some(desc) = data_descs.first() {
+                    if let Some(desc) = data_in_descs.first() {
                         let write_len = (desc.len as usize).min(20);
                         if mem.write_slice(desc.addr, &id_bytes[..write_len]).is_ok() {
                             total_written = total_written.saturating_add(write_len as u32);
@@ -395,7 +410,7 @@ impl VirtioDevice for VirtioBlk {
                     if self.read_only {
                         status = VIRTIO_BLK_S_IOERR;
                     } else {
-                        for desc in data_descs {
+                        for desc in data_out_descs {
                             if desc.len < 16 {
                                 continue;
                             }
@@ -452,8 +467,9 @@ impl VirtioDevice for VirtioBlk {
             }
 
             let _ = mem.write_slice(status_desc.addr, &[status]);
-            queue.push_used(mem, head, total_written.saturating_add(1))?;
-            notified = true;
+            if queue.push_used(mem, chain.head, total_written.saturating_add(1))? {
+                notified = true;
+            }
         }
 
         Ok(notified)

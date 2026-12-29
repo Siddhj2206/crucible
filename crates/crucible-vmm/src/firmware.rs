@@ -2,7 +2,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::acpi::build_fw_cfg_bundle_with_options;
 use crate::error::Result;
-use crate::memory::{GuestMemory, HIGH_RAM_START, PCI_MMIO_HOLE_START};
+use crate::memory::{DmaMemory, HIGH_RAM_START, PCI_MMIO_HOLE_START};
 use crate::pci::{
     ACPI_PM_IO_BASE, ACPI_PM_TIMER_PORT, ACPI_PM1A_CNT_PORT, ACPI_SMI_EN_PORT, ACPI_SMI_STS_PORT,
 };
@@ -530,7 +530,7 @@ impl FwCfg {
         false
     }
 
-    pub fn io_write(&mut self, port: u16, data: &[u8], mem: &GuestMemory) -> Result<bool> {
+    pub fn io_write(&mut self, port: u16, data: &[u8], mem: &DmaMemory) -> Result<bool> {
         if port == FW_CFG_SELECTOR_PORT {
             if data.len() >= 2 {
                 self.selector = u16::from_le_bytes([data[0], data[1]]);
@@ -556,7 +556,7 @@ impl FwCfg {
         Ok(false)
     }
 
-    fn execute_dma(&mut self, desc_gpa: u64, mem: &GuestMemory) -> Result<()> {
+    fn execute_dma(&mut self, desc_gpa: u64, mem: &DmaMemory) -> Result<()> {
         let mut raw = [0u8; 16];
         mem.read_slice(desc_gpa, &mut raw)?;
         let control = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);

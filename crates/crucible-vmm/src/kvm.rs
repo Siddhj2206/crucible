@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kvm_bindings::{
@@ -26,6 +27,7 @@ use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VmFd};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::error::{Result, VmmError};
+use crate::memory::GuestMemory;
 
 /// First dynamic GSI reserved for MSI/MSI-X `irqfd` routes (GSIs `0..24` belong to PIC/IOAPIC).
 const FIRST_MSI_GSI: u32 = 24;
@@ -298,9 +300,54 @@ impl IrqRouter {
 /// (slots `0..15` belong to Low RAM, OVMF code, High RAM, and platform ROMs).
 const FIRST_DYNAMIC_KVM_SLOT: u32 = 16;
 
+/// Default host KVM memslot ceiling if `KVM_CAP_NR_MEMSLOTS` is unavailable.
+const DEFAULT_MAX_KVM_SLOTS: u32 = 509;
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveSlot {
+    gpa: u64,
+    size: u64,
+    generation: u64,
+}
+
+/// Owned lease for a dynamic KVM userspace memory slot.
+///
+/// Must be explicitly released via [`KvmSlotManager::unmap_lease`]. If unmapping fails,
+/// the caller MUST retain the host backing memory until VM teardown and transition the VM
+/// into a failed state so KVM never holds a dangling host pointer.
+#[derive(Debug)]
+pub struct KvmSlotLease {
+    slot: u32,
+    gpa: u64,
+    size: u64,
+    generation: u64,
+}
+
+impl KvmSlotLease {
+    pub fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    pub fn gpa(&self) -> u64 {
+        self.gpa
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 struct DynamicSlotState {
     next_slot: u32,
+    max_slots: u32,
+    next_generation: u64,
     free_slots: Vec<u32>,
+    active: BTreeMap<u32, ActiveSlot>,
+    leaked_slots: Vec<u32>,
 }
 
 /// Thread-safe manager for dynamic `KVM_SET_USER_MEMORY_REGION` slots (used by
@@ -308,47 +355,98 @@ struct DynamicSlotState {
 /// host-visible Vulkan Venus / Virgl blobs directly into the guest's 64-bit BAR2).
 pub struct KvmSlotManager {
     vm: Arc<VmFd>,
+    failed: AtomicBool,
     state: Mutex<DynamicSlotState>,
 }
 
 impl KvmSlotManager {
     pub fn new(vm: Arc<VmFd>) -> Self {
+        Self::with_max_slots(vm, DEFAULT_MAX_KVM_SLOTS)
+    }
+
+    pub fn with_max_slots(vm: Arc<VmFd>, max_slots: u32) -> Self {
         Self {
             vm,
+            failed: AtomicBool::new(false),
             state: Mutex::new(DynamicSlotState {
                 next_slot: FIRST_DYNAMIC_KVM_SLOT,
+                max_slots: max_slots.max(FIRST_DYNAMIC_KVM_SLOT + 1),
+                next_generation: 1,
                 free_slots: Vec::new(),
+                active: BTreeMap::new(),
+                leaked_slots: Vec::new(),
             }),
         }
     }
 
+    /// Returns `true` if a previous KVM unmap failed and the slot manager is poisoned.
+    pub fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     /// Maps a host virtual address range `[host_addr, host_addr + size)` into guest
-    /// physical memory at `gpa`. Returns the allocated KVM memory slot ID.
+    /// physical memory at `gpa`, returning an owned [`KvmSlotLease`].
     ///
     /// # Safety
     /// Caller must ensure `[host_addr, host_addr + size)` remains a valid, mapped
-    /// host memory region until [`Self::unmap_region`] is called with the returned slot.
+    /// host memory region until [`Self::unmap_lease`] succeeds for the returned lease.
     pub unsafe fn map_region(
         &self,
         gpa: u64,
         host_addr: u64,
         size: u64,
         readonly: bool,
-    ) -> Result<u32> {
+    ) -> Result<KvmSlotLease> {
+        if self.has_failed() {
+            return Err(VmmError::Memory(
+                "KvmSlotManager is poisoned after a previous unmap failure".into(),
+            ));
+        }
         if size == 0 || (gpa & 0xfff) != 0 || (host_addr & 0xfff) != 0 || (size & 0xfff) != 0 {
             return Err(VmmError::Memory(format!(
                 "dynamic KVM slot requires non-zero page-aligned gpa={gpa:#x} host={host_addr:#x} size={size:#x}"
             )));
         }
-        let (slot, from_free) = {
+        let end = gpa.checked_add(size).ok_or_else(|| {
+            VmmError::Memory(format!(
+                "dynamic KVM slot GPA overflow: gpa={gpa:#x} size={size:#x}"
+            ))
+        })?;
+        let (slot, from_free, generation) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(reused) = st.free_slots.pop() {
+            for active in st.active.values() {
+                let a_end = active.gpa.saturating_add(active.size);
+                if gpa < a_end && end > active.gpa {
+                    return Err(VmmError::Memory(format!(
+                        "dynamic KVM slot GPA [{gpa:#x}, {end:#x}) overlaps active slot [{:#x}, {a_end:#x})",
+                        active.gpa
+                    )));
+                }
+            }
+            let (slot, from_free) = if let Some(reused) = st.free_slots.pop() {
                 (reused, true)
             } else {
+                if st.next_slot >= st.max_slots {
+                    return Err(VmmError::Memory(format!(
+                        "exhausted host KVM memory slots (max={})",
+                        st.max_slots
+                    )));
+                }
                 let s = st.next_slot;
                 st.next_slot = s.saturating_add(1);
                 (s, false)
-            }
+            };
+            let generation = st.next_generation;
+            st.next_generation = generation.saturating_add(1);
+            st.active.insert(
+                slot,
+                ActiveSlot {
+                    gpa,
+                    size,
+                    generation,
+                },
+            );
+            (slot, from_free, generation)
         };
         let region = kvm_userspace_memory_region {
             slot,
@@ -357,36 +455,55 @@ impl KvmSlotManager {
             memory_size: size,
             userspace_addr: host_addr,
         };
-        // SAFETY: Caller guarantees `[host_addr, host_addr + size)` stays mapped until unmapped.
+        // SAFETY: Caller guarantees `[host_addr, host_addr + size)` stays mapped until
+        // `unmap_lease` succeeds.
         if let Err(err) = unsafe { self.vm.set_user_memory_region(region) } {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active.remove(&slot);
             if from_free {
                 st.free_slots.push(slot);
+            } else if st.next_slot == slot.saturating_add(1) {
+                st.next_slot = slot;
             } else {
-                st.next_slot = st.next_slot.saturating_sub(1);
+                st.free_slots.push(slot);
             }
             return Err(map_kvm_err("KVM_SET_USER_MEMORY_REGION(blob_map)", err));
         }
-        Ok(slot)
+        Ok(KvmSlotLease {
+            slot,
+            gpa,
+            size,
+            generation,
+        })
     }
 
-    /// Unmaps a previously mapped dynamic KVM slot and returns the slot ID to the freelist.
-    pub fn unmap_region(&self, slot: u32, gpa: u64) -> Result<()> {
+    /// Unmaps a previously leased dynamic KVM slot and returns the slot ID to the freelist.
+    ///
+    /// On failure, marks the slot manager as failed and permanently leaks the slot ID
+    /// (so it is never reused while KVM still references it). The caller MUST NOT release
+    /// the backing host memory when this returns `Err`.
+    pub fn unmap_lease(&self, lease: KvmSlotLease) -> Result<()> {
         let region = kvm_userspace_memory_region {
-            slot,
+            slot: lease.slot,
             flags: 0,
-            guest_phys_addr: gpa,
+            guest_phys_addr: lease.gpa,
             memory_size: 0,
             userspace_addr: 0,
         };
         // SAFETY: Setting `memory_size = 0` removes an existing KVM user memory slot.
-        unsafe {
-            self.vm
-                .set_user_memory_region(region)
-                .map_err(|e| map_kvm_err("KVM_SET_USER_MEMORY_REGION(blob_unmap)", e))?;
+        if let Err(err) = unsafe { self.vm.set_user_memory_region(region) } {
+            self.failed.store(true, Ordering::Release);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.leaked_slots.push(lease.slot);
+            return Err(map_kvm_err("KVM_SET_USER_MEMORY_REGION(blob_unmap)", err));
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.free_slots.push(slot);
+        if let Some(active) = st.active.get(&lease.slot)
+            && active.generation == lease.generation
+        {
+            st.active.remove(&lease.slot);
+        }
+        st.free_slots.push(lease.slot);
         Ok(())
     }
 }
@@ -408,27 +525,41 @@ struct SmmMemState {
     smi_locked: bool,
 }
 
-/// Coordinates x86 SMM / TSEG memory visibility between KVM Address Space 0 (non-SMM)
-/// and KVM Address Space 1 (SMM), driven by Q35 MCH `SMRAMC`/`ESMRAMC` writes.
+/// Coordinates x86 SMM / TSEG memory visibility between KVM Address Space 0 (non-SMM),
+/// KVM Address Space 1 (SMM), and [`GuestMemory`]'s device-DMA protection view, driven by
+/// Q35 MCH `SMRAMC`/`ESMRAMC` writes.
 pub struct SmmController {
     vm: Arc<VmFd>,
+    memory: Arc<GuestMemory>,
     low_ram_host_ptr: u64,
     low_ram_size: u64,
+    failed: AtomicBool,
     state: Mutex<SmmMemState>,
 }
 
 impl SmmController {
-    pub fn new(vm: Arc<VmFd>, low_ram_host_ptr: u64, low_ram_size: u64) -> Self {
+    pub fn new(vm: Arc<VmFd>, memory: Arc<GuestMemory>) -> Self {
+        let low_ram_host_ptr = memory.host_addr();
+        let low_ram_size = memory.low_ram_size() as u64;
         Self {
             vm,
+            memory,
             low_ram_host_ptr,
             low_ram_size,
+            failed: AtomicBool::new(false),
             state: Mutex::new(SmmMemState {
                 split_tseg_size: None,
                 tseg_mapped_in_as0: false,
                 smi_locked: false,
             }),
         }
+    }
+
+    /// Returns `true` if a TSEG memory-protection transition failed.
+    ///
+    /// Callers must halt VM execution rather than continuing with broken SMM isolation.
+    pub fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 
     pub fn set_smi_locked(&self) {
@@ -454,18 +585,28 @@ impl SmmController {
         }
     }
 
-    /// Updates KVM Address Space 0 (non-SMM) TSEG visibility when Q35 MCH `SMRAMC` / `ESMRAMC`
-    /// changes. Address Space 1 (SMM) always maps the full Low RAM including TSEG.
-    pub fn update_tseg(&self, tseg_size: u64, tseg_open_in_as0: bool) {
+    /// Updates KVM Address Space 0 (non-SMM) and device-DMA TSEG visibility when Q35 MCH
+    /// `SMRAMC` / `ESMRAMC` changes. Address Space 1 (SMM) always maps the full Low RAM
+    /// including TSEG.
+    ///
+    /// Any KVM memory-region failure latches [`Self::has_failed`] and keeps TSEG blocked
+    /// from device DMA (fail-closed).
+    pub fn update_tseg(&self, tseg_size: u64, tseg_open_in_as0: bool) -> Result<()> {
         if tseg_size == 0 || tseg_size >= self.low_ram_size {
-            return;
+            return Ok(());
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let want_open_in_as0 = tseg_open_in_as0;
 
         // If TSEG has never been closed yet and caller wants it open, Slot 0 already maps all Low RAM.
         if st.split_tseg_size.is_none() && want_open_in_as0 {
-            return;
+            self.memory.set_protected_tseg_size(0);
+            return Ok(());
+        }
+
+        // Fail-closed for device DMA before modifying KVM slots when closing TSEG.
+        if !want_open_in_as0 {
+            self.memory.set_protected_tseg_size(tseg_size);
         }
 
         // First time TSEG is enabled (during single-threaded OVMF PEI), split Low RAM Slot 0
@@ -475,24 +616,23 @@ impl SmmController {
             let main_size = self.low_ram_size - tseg_size;
             if st.tseg_mapped_in_as0 {
                 if let Err(err) = self.set_as0_region(2, 0, 0, 0) {
-                    eprintln!("[crucible-vmm] warning: failed to unmap TSEG slot 2: {err}");
-                    return;
+                    self.failed.store(true, Ordering::Release);
+                    self.memory.set_protected_tseg_size(tseg_size);
+                    return Err(err);
                 }
                 st.tseg_mapped_in_as0 = false;
             }
             // Delete and re-create Slot 0 with reduced size.
             if let Err(err) = self.set_as0_region(0, 0, 0, 0) {
-                eprintln!(
-                    "[crucible-vmm] warning: failed to delete AS0 slot 0 for TSEG split: {err}"
-                );
-                return;
+                self.failed.store(true, Ordering::Release);
+                self.memory.set_protected_tseg_size(tseg_size);
+                return Err(err);
             }
             if let Err(err) = self.set_as0_region(0, 0, main_size, self.low_ram_host_ptr) {
-                eprintln!(
-                    "[crucible-vmm] warning: failed to recreate AS0 slot 0 for TSEG split: {err}"
-                );
+                self.failed.store(true, Ordering::Release);
+                self.memory.set_protected_tseg_size(tseg_size);
                 let _ = self.set_as0_region(0, 0, self.low_ram_size, self.low_ram_host_ptr);
-                return;
+                return Err(err);
             }
             st.split_tseg_size = Some(tseg_size);
         }
@@ -500,18 +640,26 @@ impl SmmController {
         let split_sz = st.split_tseg_size.unwrap_or(tseg_size);
         let tseg_base = self.low_ram_size - split_sz;
         if want_open_in_as0 && !st.tseg_mapped_in_as0 {
-            if self
-                .set_as0_region(2, tseg_base, split_sz, self.low_ram_host_ptr + tseg_base)
-                .is_ok()
+            if let Err(err) =
+                self.set_as0_region(2, tseg_base, split_sz, self.low_ram_host_ptr + tseg_base)
             {
-                st.tseg_mapped_in_as0 = true;
+                self.failed.store(true, Ordering::Release);
+                return Err(err);
             }
-        } else if !want_open_in_as0
-            && st.tseg_mapped_in_as0
-            && self.set_as0_region(2, tseg_base, 0, 0).is_ok()
-        {
+            st.tseg_mapped_in_as0 = true;
+            self.memory.set_protected_tseg_size(0);
+        } else if !want_open_in_as0 && st.tseg_mapped_in_as0 {
+            if let Err(err) = self.set_as0_region(2, tseg_base, 0, 0) {
+                self.failed.store(true, Ordering::Release);
+                self.memory.set_protected_tseg_size(split_sz);
+                return Err(err);
+            }
             st.tseg_mapped_in_as0 = false;
+            self.memory.set_protected_tseg_size(split_sz);
+        } else if !want_open_in_as0 {
+            self.memory.set_protected_tseg_size(split_sz);
         }
+        Ok(())
     }
 
     fn set_as0_region(&self, slot: u32, gpa: u64, size: u64, host_addr: u64) -> Result<()> {

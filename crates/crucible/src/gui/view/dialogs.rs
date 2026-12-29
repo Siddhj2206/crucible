@@ -835,7 +835,7 @@ fn build_prefs_devices(vm: &VmSnapshot, theme: &Theme, ctx: &mut ViewContext<'_>
             )),
     );
 
-    let qga_ready = vm.status.guest_agent;
+    let guest_agent_ready = vm.status.guest_agent;
     let mut folder_rows = Vec::new();
 
     for folder in &vm.config.shared_folders {
@@ -850,7 +850,7 @@ fn build_prefs_devices(vm: &VmSnapshot, theme: &Theme, ctx: &mut ViewContext<'_>
         let tag_rm = folder.tag.clone();
 
         let sub = folder.host_path.display().to_string();
-        let share_active = qga_ready && vm.active_shares.contains(&folder.tag);
+        let share_active = guest_agent_ready && vm.active_shares.contains(&folder.tag);
         let row_key = NodeKey::named("prefs-share-row").child(folder.tag.as_str());
 
         let trailing = row()
@@ -877,7 +877,7 @@ fn build_prefs_devices(vm: &VmSnapshot, theme: &Theme, ctx: &mut ViewContext<'_>
                     Button::new(row_key.child("mount"), "Mount")
                         .tone(ButtonTone::Tonal)
                         .size(ButtonSize::S)
-                        .on_click(move || Msg::MountSharedFolderQga {
+                        .on_click(move || Msg::MountSharedFolderGuestd {
                             vm: vm_mount.clone(),
                             tag: tag_mount.clone(),
                             readonly: ro_mount,
@@ -1418,7 +1418,7 @@ pub(super) fn build_drop_overlay(theme: &Theme) -> Element<Msg> {
             key: NodeKey::named("drop-target-card"),
             icon: Some(Icon::Download),
             title: "Drop image to create VM".into(),
-            subtitle: Some("ISO, IMG, or QCOW2".into()),
+            subtitle: Some("ISO, IMG, or RAW".into()),
             body: None,
             width: Some(420.0),
             content: Vec::new(),

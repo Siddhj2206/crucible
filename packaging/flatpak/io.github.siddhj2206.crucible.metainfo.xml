@@ -8,13 +8,15 @@
   <description>
     <p>
       Crucible is a fast, lightweight Linux virtual machine manager and agent-first CLI
-      built directly on QEMU, KVM, and Wayland with an embedded zero-copy DMA-BUF 3D viewport.
+      powered by its own Rust-native KVM VMM (crucible-vmm) and Wayland GLES3 viewport
+      with zero-copy DMA-BUF 3D acceleration.
     </p>
     <ul>
-      <li>Embedded zero-copy EGL DMA-BUF viewport with Virgl and Vulkan Venus 3D acceleration</li>
+      <li>Embedded zero-copy EGL DMA-BUF viewport with Virgl OpenGL and Vulkan Venus 3D acceleration</li>
+      <li>UEFI Secure Boot (SMM + enrolled OVMF) and TPM 2.0 CRB via swtpm out of the box</li>
       <li>Three instant VM creation flows: Install ISO, Live ISO, and Boot Disk Image</li>
-      <li>Rootless user-mode networking via passt and shared folders via virtiofsd</li>
-      <li>Agent-first CLI with JSON output, serial console streaming, screenshots, and guest exec</li>
+      <li>Rootless user-mode networking via passt, shared folders via virtiofsd, and PipeWire audio</li>
+      <li>Agent-first CLI and Computer-Use socket with sub-50ms CoW checkpoints, action batches, and vsock guest RPC</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.siddhj2206.crucible.desktop</launchable>
@@ -29,9 +31,9 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
-    <release version="0.1.0" date="2026-12-15">
+    <release version="0.1.0" date="2026-12-25">
       <description>
-        <p>Initial Flatpak release with bundled QEMU, OVMF, virglrenderer, passt, and virtiofsd.</p>
+        <p>Native crucible-vmm Flatpak release with enrolled Secure Boot OVMF, swtpm TPM 2.0, virglrenderer Venus/VirGL 3D, passt, virtiofsd, and crucible-guestd.</p>
       </description>
     </release>
   </releases>

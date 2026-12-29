@@ -17,7 +17,7 @@ pub fn run_gui() -> crucible_core::Result<()> {
     let layout = StorageLayout::from_env()?;
     let (tx, rx) = event_channel();
 
-    // Background coalesced scanner keeps QMP/QGA I/O off the GUI thread.
+    // Background coalesced scanner keeps VM socket I/O off the GUI thread.
     let scanner = ScanWorker::start(layout.clone(), tx.clone());
     // Keep the event-driven inotify watcher alive for the lifetime of the GUI.
     let _live_watcher = LiveWatcher::start(layout.clone(), scanner.clone(), tx.clone());
@@ -459,7 +459,7 @@ mod tests {
         let mut fedora = VmConfig::new("fedora-42", CreationMode::InstallFromIso);
         fedora.vcpus = 4;
         fedora.memory_mib = 4096;
-        fedora.disk = Some(PathBuf::from("disk.qcow2"));
+        fedora.disk = Some(PathBuf::from("disk.img"));
         fedora.iso = Some(PathBuf::from("/tmp/Fedora-Workstation-42.iso"));
 
         let mut arch_live = VmConfig::new("arch-live", CreationMode::LiveIso);
@@ -682,7 +682,7 @@ mod tests {
         let mut fedora = VmConfig::new("fedora-42", CreationMode::InstallFromIso);
         fedora.vcpus = 4;
         fedora.memory_mib = 4096;
-        fedora.disk = Some(PathBuf::from("disk.qcow2"));
+        fedora.disk = Some(PathBuf::from("disk.img"));
         fedora.iso = Some(PathBuf::from(
             "/home/user/Downloads/Fedora-Workstation-42.iso",
         ));

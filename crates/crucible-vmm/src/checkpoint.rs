@@ -561,16 +561,25 @@ impl CheckpointEngine {
 
     fn capture_sparse_base_ram(&mut self, mem: &GuestMemory) -> Result<()> {
         self.base_pages.clear();
+        let ranges = mem.allocated_data_ranges();
+        let total_pages: usize = ranges
+            .iter()
+            .map(|(_, len)| (*len as usize).div_ceil(PAGE_SIZE))
+            .sum();
+        self.base_pages.reserve(total_pages);
+
         let mut page_buf = [0u8; PAGE_SIZE];
-        for (region_gpa, region_size, _) in mem.kvm_regions() {
-            let mut offset = 0u64;
-            while offset < region_size {
-                let gpa = region_gpa + offset;
+        for (range_gpa, range_len) in ranges {
+            // Align to page boundaries so every page overlapping the extent is captured.
+            let start_gpa = range_gpa & !(PAGE_SIZE as u64 - 1);
+            let end_gpa = (range_gpa + range_len).div_ceil(PAGE_SIZE as u64) * (PAGE_SIZE as u64);
+            let mut gpa = start_gpa;
+            while gpa < end_gpa {
                 mem.read_slice(gpa, &mut page_buf)?;
                 if !is_zero_page(&page_buf) {
                     self.base_pages.insert(gpa, Box::new(page_buf));
                 }
-                offset += PAGE_SIZE as u64;
+                gpa += PAGE_SIZE as u64;
             }
         }
         Ok(())

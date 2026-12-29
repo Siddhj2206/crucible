@@ -281,6 +281,8 @@ impl VirtioGpuHandle {
     }
 }
 
+type Active3dScanout = Arc<Mutex<Option<(u32, u32, u32, u32)>>>;
+
 /// VirtIO 1.2 GPU 2D + 3D (Virgl2 + Vulkan Venus) device.
 pub struct VirtioGpu {
     width: u32,
@@ -293,7 +295,9 @@ pub struct VirtioGpu {
     resources_3d: HashMap<u32, GpuResource3D>,
     total_resource_bytes: usize,
     scanout_resource_id: u32,
+    scanout_rect: Option<DamageRect>,
     scanout_dmabuf_exported_id: Option<u32>,
+    active_3d_scanout: Active3dScanout,
     scanout_memfd: Option<ScanoutMemfd>,
     cursor_visible: bool,
     surface: Arc<FrameSurface>,
@@ -352,6 +356,16 @@ impl VirtioGpu {
         } else {
             None
         };
+        let active_3d_scanout: Active3dScanout = Arc::new(Mutex::new(None));
+        if let Some(v) = &virgl {
+            let rb_handle = v.readback_handle();
+            let active_ref = Arc::clone(&active_3d_scanout);
+            surface.set_readback(Some(Arc::new(move || {
+                let (res_id, w, h, fourcc) =
+                    (*active_ref.lock().unwrap_or_else(|e| e.into_inner()))?;
+                rb_handle.read_scanout_rgba(res_id, w, h, fourcc)
+            })));
+        }
         let gpu = Self {
             width,
             height,
@@ -360,7 +374,9 @@ impl VirtioGpu {
             resources_3d: HashMap::new(),
             total_resource_bytes: 0,
             scanout_resource_id: 0,
+            scanout_rect: None,
             scanout_dmabuf_exported_id: None,
+            active_3d_scanout,
             scanout_memfd: None,
             cursor_visible: false,
             surface,
@@ -450,12 +466,22 @@ impl VirtioGpu {
             fallback_stride,
             fallback_offset,
         ) {
+            let (out_w, out_h) = match self.scanout_rect {
+                Some(sr) if sr.width > 0 && sr.height > 0 => {
+                    (dma.width.min(sr.width), dma.height.min(sr.height))
+                }
+                _ => (dma.width, dma.height),
+            };
             self.scanout_memfd = None;
             self.scanout_dmabuf_exported_id = Some(res_id);
+            *self
+                .active_3d_scanout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((res_id, out_w, out_h, dma.fourcc));
             self.emit(GpuDisplayEvent::ScanoutDmaBuf {
                 fd: dma.fd,
-                width: dma.width,
-                height: dma.height,
+                width: out_w,
+                height: out_h,
                 stride: dma.stride,
                 offset: dma.offset,
                 fourcc: dma.fourcc,
@@ -467,48 +493,77 @@ impl VirtioGpu {
         false
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "scanout crop + dirty-rect memfd sync parameters"
+    )]
     fn sync_scanout_memfd(
-        &mut self,
-        res_width: u32,
-        res_height: u32,
-        pixels: &[u8],
+        scanout_dmabuf_exported_id: &mut Option<u32>,
+        scanout_memfd: &mut Option<ScanoutMemfd>,
+        event_sink: Option<&GpuEventSink>,
+        scanout_w: u32,
+        scanout_h: u32,
+        src_pixels: &[u8],
+        src_stride_px: u32,
+        src_origin_x: u32,
+        src_origin_y: u32,
         rect: DamageRect,
     ) {
-        self.scanout_dmabuf_exported_id = None;
-        let needs_new = self
-            .scanout_memfd
+        *scanout_dmabuf_exported_id = None;
+        let needs_new = scanout_memfd
             .as_ref()
-            .is_none_or(|m| m.width != res_width || m.height != res_height);
+            .is_none_or(|m| m.width != scanout_w || m.height != scanout_h);
         if needs_new {
-            if let Some(memfd) = ScanoutMemfd::new(res_width, res_height) {
-                let copy_len = memfd.len.min(pixels.len());
-                memfd.write_at(0, &pixels[..copy_len]);
+            if let Some(memfd) = ScanoutMemfd::new(scanout_w, scanout_h) {
+                let dst_stride = (scanout_w as usize) * 4;
+                let src_stride = (src_stride_px as usize) * 4;
+                if src_origin_x == 0 && src_origin_y == 0 && src_stride == dst_stride {
+                    let copy_len = memfd.len.min(src_pixels.len());
+                    memfd.write_at(0, &src_pixels[..copy_len]);
+                } else {
+                    for row in 0..(scanout_h as usize) {
+                        let src_off = ((src_origin_y as usize) + row) * src_stride
+                            + (src_origin_x as usize) * 4;
+                        let dst_off = row * dst_stride;
+                        if src_off + dst_stride <= src_pixels.len() {
+                            memfd.write_at(dst_off, &src_pixels[src_off..src_off + dst_stride]);
+                        }
+                    }
+                }
                 let dup = memfd.duplicate_fd();
-                self.scanout_memfd = Some(memfd);
-                if let Some(fd) = dup {
-                    self.emit(GpuDisplayEvent::ScanoutMemfd {
+                *scanout_memfd = Some(memfd);
+                if let Some(fd) = dup
+                    && let Some(sink) = event_sink
+                {
+                    sink(GpuDisplayEvent::ScanoutMemfd {
                         fd,
-                        width: res_width,
-                        height: res_height,
-                        stride: res_width.saturating_mul(4),
+                        width: scanout_w,
+                        height: scanout_h,
+                        stride: scanout_w.saturating_mul(4),
                     });
                 }
             }
             return;
         }
 
-        if let Some(memfd) = &self.scanout_memfd {
-            let stride = (res_width as usize) * 4;
-            let copy_h = rect.height.min(res_height.saturating_sub(rect.y)) as usize;
-            let copy_w = rect.width.min(res_width.saturating_sub(rect.x)) as usize;
+        if let Some(memfd) = scanout_memfd.as_ref() {
+            let dst_stride = (scanout_w as usize) * 4;
+            let src_stride = (src_stride_px as usize) * 4;
+            let copy_h = rect.height.min(scanout_h.saturating_sub(rect.y)) as usize;
+            let copy_w = rect.width.min(scanout_w.saturating_sub(rect.x)) as usize;
             let row_bytes = copy_w * 4;
             for row in 0..copy_h {
-                let off = ((rect.y as usize) + row) * stride + (rect.x as usize) * 4;
-                if off + row_bytes <= memfd.len && off + row_bytes <= pixels.len() {
-                    memfd.write_at(off, &pixels[off..off + row_bytes]);
+                let dst_y = (rect.y as usize) + row;
+                let src_off = ((src_origin_y as usize) + dst_y) * src_stride
+                    + ((src_origin_x + rect.x) as usize) * 4;
+                let dst_off = dst_y * dst_stride + (rect.x as usize) * 4;
+                if dst_off + row_bytes <= memfd.len && src_off + row_bytes <= src_pixels.len() {
+                    memfd.write_at(dst_off, &src_pixels[src_off..src_off + row_bytes]);
                 }
             }
-            self.emit(GpuDisplayEvent::Damage(rect));
+            if let Some(sink) = event_sink {
+                sink(GpuDisplayEvent::Damage(rect));
+            }
         }
     }
 
@@ -762,22 +817,44 @@ impl VirtioGpu {
                 }
                 if self.scanout_resource_id == res_id {
                     self.scanout_resource_id = 0;
+                    self.scanout_rect = None;
                     self.scanout_dmabuf_exported_id = None;
+                    *self
+                        .active_3d_scanout
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
                     self.emit(GpuDisplayEvent::Disabled);
                 }
                 make_hdr(RESP_OK_NODATA, 0)
             }
             CMD_SET_SCANOUT if req.len() >= CTRL_HDR_SIZE + 24 => {
+                let rx = read_u32_le(req, CTRL_HDR_SIZE);
+                let ry = read_u32_le(req, CTRL_HDR_SIZE + 4);
+                let rw = read_u32_le(req, CTRL_HDR_SIZE + 8);
+                let rh = read_u32_le(req, CTRL_HDR_SIZE + 12);
                 let scanout_id = read_u32_le(req, CTRL_HDR_SIZE + 16);
                 let res_id = read_u32_le(req, CTRL_HDR_SIZE + 20);
                 if scanout_id == 0 {
                     self.scanout_resource_id = res_id;
                     if res_id == 0 {
+                        self.scanout_rect = None;
                         self.scanout_dmabuf_exported_id = None;
+                        *self
+                            .active_3d_scanout
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                         self.emit(GpuDisplayEvent::Disabled);
-                    } else if self.resources_3d.contains_key(&res_id) {
-                        is_3d_cmd = true;
-                        let _ = self.export_and_emit_dmabuf(res_id);
+                    } else {
+                        self.scanout_rect = (rw > 0 && rh > 0).then_some(DamageRect {
+                            x: rx,
+                            y: ry,
+                            width: rw,
+                            height: rh,
+                        });
+                        if self.resources_3d.contains_key(&res_id) {
+                            is_3d_cmd = true;
+                            let _ = self.export_and_emit_dmabuf(res_id);
+                        }
                     }
                 }
                 make_hdr(RESP_OK_NODATA, 0)
@@ -1050,21 +1127,62 @@ impl VirtioGpu {
                 let rw = read_u32_le(req, CTRL_HDR_SIZE + 8);
                 let rh = read_u32_le(req, CTRL_HDR_SIZE + 12);
                 let res_id = read_u32_le(req, CTRL_HDR_SIZE + 16);
-                let flush_2d = self
-                    .resources_2d
-                    .get(&res_id)
-                    .map(|res| (res.width, res.height, res.pixels.clone()));
-                if let Some((rw_full, rh_full, pixels)) = flush_2d {
+                if let Some(res) = self.resources_2d.get(&res_id) {
                     if res_id == self.scanout_resource_id {
-                        let rect = DamageRect {
-                            x: rx,
-                            y: ry,
-                            width: rw,
-                            height: rh,
+                        *self
+                            .active_3d_scanout
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        // Crop to the guest's `SET_SCANOUT` rectangle so padded backing
+                        // buffers (e.g. GNOME's 1280×832 tile-aligned dumb buffer for a
+                        // 1280×800 scanout) never leak uninitialized bottom padding rows.
+                        let (sx, sy, sw, sh) = match self.scanout_rect {
+                            Some(sr) => {
+                                let x = sr.x.min(res.width);
+                                let y = sr.y.min(res.height);
+                                let w = sr.width.min(res.width.saturating_sub(x));
+                                let h = sr.height.min(res.height.saturating_sub(y));
+                                if w > 0 && h > 0 {
+                                    (x, y, w, h)
+                                } else {
+                                    (0, 0, res.width, res.height)
+                                }
+                            }
+                            None => (0, 0, res.width, res.height),
                         };
-                        self.surface
-                            .publish_frame(rw_full, rh_full, &pixels, vec![rect]);
-                        self.sync_scanout_memfd(rw_full, rh_full, &pixels, rect);
+                        let x0 = rx.max(sx);
+                        let y0 = ry.max(sy);
+                        let x1 = rx.saturating_add(rw).min(sx.saturating_add(sw));
+                        let y1 = ry.saturating_add(rh).min(sy.saturating_add(sh));
+                        if x1 > x0 && y1 > y0 {
+                            let rect = DamageRect {
+                                x: x0 - sx,
+                                y: y0 - sy,
+                                width: x1 - x0,
+                                height: y1 - y0,
+                            };
+                            self.surface.publish_scanout_damage(
+                                sw,
+                                sh,
+                                &res.pixels,
+                                res.width,
+                                sx,
+                                sy,
+                                rect,
+                            );
+                            Self::sync_scanout_memfd(
+                                &mut self.scanout_dmabuf_exported_id,
+                                &mut self.scanout_memfd,
+                                self.event_sink.as_ref(),
+                                sw,
+                                sh,
+                                &res.pixels,
+                                res.width,
+                                sx,
+                                sy,
+                                rect,
+                            );
+                        }
                     }
                     make_hdr(RESP_OK_NODATA, 0)
                 } else if let Some(res) = self.resources_3d.get(&res_id) {
@@ -1310,7 +1428,12 @@ impl VirtioDevice for VirtioGpu {
         self.pending_fences.clear();
         self.total_resource_bytes = 0;
         self.scanout_resource_id = 0;
+        self.scanout_rect = None;
         self.scanout_dmabuf_exported_id = None;
+        *self
+            .active_3d_scanout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.scanout_memfd = None;
         self.events_read = 0;
         self.cursor_visible = false;

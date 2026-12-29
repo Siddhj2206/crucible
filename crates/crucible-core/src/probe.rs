@@ -1,7 +1,7 @@
 //! Host virtualization capability probing.
 //!
 //! Produces a structured [`HostCapabilities`] report used by both the CLI
-//! (`crucible doctor --json`, QEMU command assembly) and the GUI.
+//! (`crucible doctor --json`, native VMM launch) and the GUI.
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -170,78 +170,43 @@ pub enum GraphicsBackend {
     Safe2d,
 }
 
-/// Probed host graphics and QEMU display capabilities.
+/// Probed host graphics and display capabilities for `crucible-vmm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphicsCapabilities {
-    /// QEMU supports `virtio-vga-gl` with `venus=true` and `blob=true`.
+    /// Vulkan Venus 3D acceleration is available (`libvirglrenderer` + Vulkan ICD + render node).
     pub venus: bool,
-    /// QEMU supports `virtio-vga-gl` with `drm_native_context=true` and `blob=true`
-    /// (allows native AMDGPU/Intel/Freedreno Mesa drivers in guest without Virgl BQL stalls).
+    /// DRM native context acceleration is available.
     #[serde(default)]
     pub drm_native_context: bool,
-    /// QEMU supports `virtio-vga-gl` (Virgl 3D).
+    /// OpenGL Virgl2 3D acceleration is available (`libvirglrenderer` + render node).
     pub virgl: bool,
     /// Whether an accessible DRM render node (`/dev/dri/renderD*`) was found.
     #[serde(default)]
     pub render_node_accessible: bool,
-    /// Available QEMU `-display` backends (e.g. `gtk`, `sdl`, `egl-headless`, `none`).
+    /// Available display backends (always `["crucible-native"]`).
     pub display_backends: Vec<String>,
     /// Best graphics backend supported by this host (`venus` -> `virgl` -> `2d`).
     pub recommended: GraphicsBackend,
 }
 
 impl GraphicsCapabilities {
-    /// Compute capabilities from raw QEMU `-device virtio-vga-gl,help` and
-    /// `-display help` outputs.
-    pub fn from_qemu_probe(virtio_vga_gl_help: Option<&str>, display_help: Option<&str>) -> Self {
-        Self::from_qemu_probe_with_render_node(virtio_vga_gl_help, display_help, true)
-    }
-
-    /// Compute capabilities with explicit DRM render-node availability.
-    pub fn from_qemu_probe_with_render_node(
-        virtio_vga_gl_help: Option<&str>,
-        display_help: Option<&str>,
-        render_node_accessible: bool,
-    ) -> Self {
-        let virgl = virtio_vga_gl_help.is_some();
-        let venus =
-            virtio_vga_gl_help.is_some_and(|out| out.contains("venus=") && out.contains("blob="));
-        let drm_native_context = virtio_vga_gl_help
-            .is_some_and(|out| out.contains("drm_native_context=") && out.contains("blob="));
-        let display_backends = display_help.map(parse_display_backends).unwrap_or_default();
-
-        let has_gl_display = display_backends
-            .iter()
-            .any(|b| matches!(b.as_str(), "gtk" | "sdl" | "egl-headless" | "dbus"));
-
-        let recommended = if render_node_accessible && venus && virgl && has_gl_display {
+    /// Construct native graphics capabilities from probed flags.
+    pub fn from_native_probe(render_node_accessible: bool, virgl: bool, venus: bool) -> Self {
+        let recommended = if render_node_accessible && venus && virgl {
             GraphicsBackend::Venus
-        } else if render_node_accessible && virgl && has_gl_display {
+        } else if render_node_accessible && virgl {
             GraphicsBackend::Virgl
         } else {
             GraphicsBackend::Safe2d
         };
-
         Self {
-            venus,
-            drm_native_context,
-            virgl,
+            venus: render_node_accessible && virgl && venus,
+            drm_native_context: false,
+            virgl: render_node_accessible && virgl,
             render_node_accessible,
-            display_backends,
+            display_backends: vec!["crucible-native".into()],
             recommended,
         }
-    }
-
-    /// Pick the preferred external window display backend (`gtk`, then `sdl`).
-    pub fn preferred_window_display(&self) -> Option<&str> {
-        ["gtk", "sdl"]
-            .into_iter()
-            .find(|&candidate| self.display_backends.iter().any(|b| b == candidate))
-    }
-
-    /// Whether QEMU supports `-display dbus` for embedded zero-copy viewports.
-    pub fn supports_dbus_display(&self) -> bool {
-        self.display_backends.iter().any(|b| b == "dbus")
     }
 }
 
@@ -250,19 +215,13 @@ impl GraphicsCapabilities {
 pub struct HostCapabilities {
     /// `/dev/kvm` availability and access.
     pub kvm: KvmStatus,
-    /// `qemu-system-x86_64` binary.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qemu: Option<BinaryInfo>,
-    /// `qemu-img` binary.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qemu_img: Option<BinaryInfo>,
     /// `virtiofsd` binary (for shared folders).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtiofsd: Option<BinaryInfo>,
     /// `passt` binary (for rootless user-mode networking).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passt: Option<BinaryInfo>,
-    /// Whether `passt` supports `--vhost-user` (bypasses QEMU's main loop / BQL).
+    /// Whether `passt` supports `--vhost-user` (required for native `crucible-vmm` networking).
     #[serde(default)]
     pub passt_vhost_user: bool,
     /// `swtpm` binary (for TPM 2.0 emulation via `tpm-crb`).
@@ -288,23 +247,18 @@ impl HostCapabilities {
     /// Probe the current host environment.
     pub fn probe() -> Self {
         let kvm = probe_kvm(Path::new(KVM_DEVICE_PATH));
-        let qemu = find_binary("qemu-system-x86_64", &[]).map(probe_binary_version);
-        let qemu_img = find_binary("qemu-img", &[]).map(probe_binary_version);
         let virtiofsd = find_binary("virtiofsd", EXTRA_VIRTIOFSD_PATHS).map(probe_binary_version);
         let passt = find_binary("passt", &[]).map(probe_binary_version);
         let passt_vhost_user = probe_passt_vhost_user(passt.as_ref().map(|b| b.path.as_path()));
         let swtpm = find_binary("swtpm", EXTRA_SWTPM_PATHS).map(probe_binary_version);
 
-        let qemu_path = qemu.as_ref().map(|b| b.path.as_path());
-        let (ovmf, ovmf_secure_boot) = discover_ovmf_variants(qemu_path);
+        let (ovmf, ovmf_secure_boot) = discover_ovmf_variants();
         let pipewire_available = probe_pipewire();
         let resources = HostResources::probe();
-        let graphics = probe_graphics(qemu_path);
+        let graphics = probe_graphics();
 
         Self {
             kvm,
-            qemu,
-            qemu_img,
             virtiofsd,
             passt,
             passt_vhost_user,
@@ -394,15 +348,6 @@ impl HostCapabilities {
             out.push(
                 "/dev/kvm is not read/write accessible: add your user to the 'kvm' group".into(),
             );
-        }
-        let use_qemu = env::var("CRUCIBLE_ENGINE")
-            .ok()
-            .is_some_and(|v| v.eq_ignore_ascii_case("qemu"));
-        if use_qemu && self.qemu.is_none() {
-            out.push("qemu-system-x86_64 not found in PATH".into());
-        }
-        if use_qemu && self.qemu_img.is_none() {
-            out.push("qemu-img not found in PATH: qcow2 disk creation will fail".into());
         }
         if self.ovmf.is_none() && self.ovmf_secure_boot.is_none() {
             out.push("OVMF/EDK2 UEFI firmware for x86_64 not found".into());
@@ -498,68 +443,19 @@ fn probe_passt_vhost_user(passt_path: Option<&Path>) -> bool {
         })
 }
 
-fn probe_graphics(qemu_path: Option<&Path>) -> GraphicsCapabilities {
+fn probe_graphics() -> GraphicsCapabilities {
     let render_node_accessible = has_accessible_render_node();
-    let use_qemu = env::var("CRUCIBLE_ENGINE")
-        .ok()
-        .is_some_and(|v| v.eq_ignore_ascii_case("qemu"));
-
-    if !use_qemu {
-        // Native `crucible-vmm` probes `libvirglrenderer.so.1`, `/dev/dri/renderD*`,
-        // and host Vulkan ICDs directly — zero QEMU subprocesses required.
-        let virgl = render_node_accessible && has_virglrenderer_lib();
-        let venus = virgl && has_vulkan_icd();
-        let recommended = if venus {
-            GraphicsBackend::Venus
-        } else if virgl {
-            GraphicsBackend::Virgl
-        } else {
-            GraphicsBackend::Safe2d
-        };
-        return GraphicsCapabilities {
-            venus,
-            drm_native_context: false,
-            virgl,
-            render_node_accessible,
-            display_backends: vec!["crucible-native".into()],
-            recommended,
-        };
-    }
-
-    let Some(qemu) = qemu_path else {
-        return GraphicsCapabilities::from_qemu_probe_with_render_node(
-            None,
-            None,
-            render_node_accessible,
-        );
-    };
-
-    let gl_help = Command::new(qemu)
-        .args(["-device", "virtio-vga-gl,help"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| {
-            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-            combined.push_str(&String::from_utf8_lossy(&out.stderr));
-            combined
-        });
-
-    let display_help = Command::new(qemu)
-        .args(["-display", "help"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
-
-    GraphicsCapabilities::from_qemu_probe_with_render_node(
-        gl_help.as_deref(),
-        display_help.as_deref(),
-        render_node_accessible,
-    )
+    let virgl = has_virglrenderer_lib();
+    let venus = virgl && has_vulkan_icd();
+    GraphicsCapabilities::from_native_probe(render_node_accessible, virgl, venus)
 }
 
 fn has_virglrenderer_lib() -> bool {
+    if let Some(custom) = env::var_os("CRUCIBLE_VIRGLRENDERER_PATH")
+        && Path::new(&custom).is_file()
+    {
+        return true;
+    }
     if let Some(ld) = env::var_os("LD_LIBRARY_PATH") {
         for dir in env::split_paths(&ld) {
             if dir.join("libvirglrenderer.so.1").is_file() {
@@ -578,8 +474,25 @@ fn has_virglrenderer_lib() -> bool {
     if let Some(home) = env::var_os("HOME") {
         dirs.push(PathBuf::from(home).join(".nix-profile/lib"));
     }
-    dirs.into_iter()
+    if dirs
+        .into_iter()
         .any(|d| d.join("libvirglrenderer.so.1").is_file())
+    {
+        return true;
+    }
+    if let Ok(entries) = fs::read_dir("/nix/store") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.contains("virglrenderer-")
+                && !s.ends_with(".drv")
+                && entry.path().join("lib/libvirglrenderer.so.1").is_file()
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn has_vulkan_icd() -> bool {
@@ -620,53 +533,18 @@ fn has_accessible_render_node() -> bool {
     })
 }
 
-fn parse_display_backends(output: &str) -> Vec<String> {
-    let mut backends = Vec::new();
-    let mut in_list = false;
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("Available display backend types:") {
-            in_list = true;
-            continue;
-        }
-        if !in_list {
-            continue;
-        }
-        if trimmed.is_empty() {
-            break;
-        }
-        if trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            backends.push(trimmed.to_owned());
-        }
-    }
-    backends
-}
-
-/// Discover both standard and Secure Boot x86_64 OVMF firmware from standard
-/// QEMU firmware JSON descriptors and well-known distro paths.
-fn discover_ovmf_variants(
-    qemu_path: Option<&Path>,
-) -> (Option<OvmfFirmware>, Option<OvmfFirmware>) {
+/// Discover both standard and Secure Boot x86_64 OVMF/EDK2 firmware from
+/// standard firmware JSON descriptors and well-known distro/Flatpak paths.
+fn discover_ovmf_variants() -> (Option<OvmfFirmware>, Option<OvmfFirmware>) {
     let mut descriptor_dirs = Vec::new();
 
     if is_flatpak() {
         descriptor_dirs.push(PathBuf::from("/app/share/qemu/firmware"));
     }
 
-    let qemu_share = qemu_path
-        .and_then(|p| fs::canonicalize(p).ok())
-        .and_then(|p| p.parent()?.parent().map(|root| root.join("share/qemu")));
-
-    if let Some(ref share) = qemu_share {
-        descriptor_dirs.push(share.join("firmware"));
-    }
-
     if let Some(home) = env::var_os("HOME") {
-        let nix_qemu = PathBuf::from(home).join(".nix-profile/share/qemu");
-        descriptor_dirs.push(nix_qemu.join("firmware"));
+        let nix_fw = PathBuf::from(home).join(".nix-profile/share/qemu/firmware");
+        descriptor_dirs.push(nix_fw);
     }
 
     descriptor_dirs.push(PathBuf::from("/etc/qemu/firmware"));
@@ -729,33 +607,6 @@ fn discover_ovmf_variants(
                     enrolled_keys: enrolled,
                 });
                 break;
-            }
-        }
-    }
-
-    if let Some(ref share) = qemu_share {
-        if standard.is_none() {
-            let code_path = share.join("edk2-x86_64-code.fd");
-            let vars_path = share.join("edk2-i386-vars.fd");
-            if code_path.is_file() && vars_path.is_file() {
-                standard = Some(OvmfFirmware {
-                    code: code_path,
-                    vars_template: vars_path,
-                    secure_boot: false,
-                    enrolled_keys: false,
-                });
-            }
-        }
-        if secure_boot.is_none() {
-            let code_path = share.join("edk2-x86_64-secure-code.fd");
-            let vars_path = share.join("edk2-i386-vars.fd");
-            if code_path.is_file() && vars_path.is_file() {
-                secure_boot = Some(OvmfFirmware {
-                    code: code_path,
-                    vars_template: vars_path,
-                    secure_boot: true,
-                    enrolled_keys: false,
-                });
             }
         }
     }
@@ -930,30 +781,25 @@ mod tests {
 
     #[test]
     fn graphics_probe_selects_venus_then_virgl_then_2d() {
-        let display_out = "Available display backend types:\nnone\ngtk\nsdl\negl-headless\n\nSome display backends...";
-
-        let venus_help = "virtio-vga-gl options:\n  blob=<bool>\n  venus=<bool>\n";
-        let caps = GraphicsCapabilities::from_qemu_probe(Some(venus_help), Some(display_out));
+        let caps = GraphicsCapabilities::from_native_probe(true, true, true);
         assert!(caps.venus);
         assert!(caps.virgl);
         assert_eq!(caps.recommended, GraphicsBackend::Venus);
-        assert_eq!(caps.preferred_window_display(), Some("gtk"));
 
-        let virgl_only = "virtio-vga-gl options:\n  blob=<bool>\n";
-        let caps = GraphicsCapabilities::from_qemu_probe(Some(virgl_only), Some(display_out));
+        let caps = GraphicsCapabilities::from_native_probe(true, true, false);
         assert!(!caps.venus);
         assert!(caps.virgl);
         assert_eq!(caps.recommended, GraphicsBackend::Virgl);
 
-        let caps = GraphicsCapabilities::from_qemu_probe(None, Some(display_out));
+        let caps = GraphicsCapabilities::from_native_probe(true, false, false);
         assert!(!caps.venus);
         assert!(!caps.virgl);
         assert_eq!(caps.recommended, GraphicsBackend::Safe2d);
 
-        let headless_only = "Available display backend types:\nnone\n";
-        let caps = GraphicsCapabilities::from_qemu_probe(Some(venus_help), Some(headless_only));
+        let caps = GraphicsCapabilities::from_native_probe(false, true, true);
+        assert!(!caps.venus);
+        assert!(!caps.virgl);
         assert_eq!(caps.recommended, GraphicsBackend::Safe2d);
-        assert_eq!(caps.preferred_window_display(), None);
     }
 
     #[test]
@@ -1023,11 +869,6 @@ mod tests {
                 exists: true,
                 accessible: true,
             },
-            qemu: Some(BinaryInfo {
-                path: PathBuf::from("/usr/bin/qemu-system-x86_64"),
-                version: Some("QEMU emulator version 10.0.0".into()),
-            }),
-            qemu_img: None,
             virtiofsd: None,
             passt: None,
             passt_vhost_user: false,
@@ -1036,7 +877,7 @@ mod tests {
             ovmf_secure_boot: None,
             pipewire_available: false,
             resources: HostResources::default(),
-            graphics: GraphicsCapabilities::from_qemu_probe(None, None),
+            graphics: GraphicsCapabilities::from_native_probe(false, false, false),
         };
 
         assert!(!caps.is_ready_to_boot());

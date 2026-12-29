@@ -1,7 +1,10 @@
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+/// Optional on-demand RGBA readback hook used by 3D/Venus scanouts for screenshots.
+pub type ScanoutReadbackFn = Arc<dyn Fn() -> Option<(u32, u32, Vec<u8>)> + Send + Sync>;
 
 /// VirtIO absolute tablet axis maximum (`ABS_X` / `ABS_Y` in `0..=32767`).
 pub const VIRTIO_ABS_MAX: u32 = 32_767;
@@ -41,6 +44,7 @@ struct SurfaceState {
 pub struct FrameSurface {
     state: Mutex<SurfaceState>,
     changed: Condvar,
+    readback: Mutex<Option<ScanoutReadbackFn>>,
 }
 
 impl FrameSurface {
@@ -55,7 +59,13 @@ impl FrameSurface {
                 last_damage_at: Instant::now(),
             }),
             changed: Condvar::new(),
+            readback: Mutex::new(None),
         }
+    }
+
+    /// Registers an on-demand 3D scanout readback callback used by [`Self::snapshot_rgba`].
+    pub fn set_readback(&self, cb: Option<ScanoutReadbackFn>) {
+        *self.readback.lock().unwrap_or_else(|e| e.into_inner()) = cb;
     }
 
     pub fn snapshot_meta(&self) -> FrameMeta {
@@ -89,8 +99,92 @@ impl FrameSurface {
         generation
     }
 
+    /// Updates only the damaged sub-rectangle from a source RGBA8888 resource buffer
+    /// (with optional scanout crop `(src_x, src_y)` and `src_stride_px`), avoiding
+    /// full-framebuffer copies on every incremental `RESOURCE_FLUSH`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "scanout crop + dirty-rect blitting parameters"
+    )]
+    pub fn publish_scanout_damage(
+        &self,
+        scanout_w: u32,
+        scanout_h: u32,
+        src_pixels: &[u8],
+        src_stride_px: u32,
+        src_origin_x: u32,
+        src_origin_y: u32,
+        rect: DamageRect,
+    ) -> u64 {
+        let expected_len = (scanout_w as usize)
+            .saturating_mul(scanout_h as usize)
+            .saturating_mul(4);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let resized = guard.width != scanout_w
+            || guard.height != scanout_h
+            || guard.pixels.len() != expected_len;
+        if resized {
+            guard.width = scanout_w;
+            guard.height = scanout_h;
+            guard.pixels.resize(expected_len, 0);
+        }
+
+        let copy_rect = if resized {
+            DamageRect {
+                x: 0,
+                y: 0,
+                width: scanout_w,
+                height: scanout_h,
+            }
+        } else {
+            rect
+        };
+
+        let dst_stride = (scanout_w as usize) * 4;
+        let src_stride = (src_stride_px as usize) * 4;
+        let copy_w = copy_rect.width.min(scanout_w.saturating_sub(copy_rect.x)) as usize;
+        let copy_h = copy_rect.height.min(scanout_h.saturating_sub(copy_rect.y)) as usize;
+        let row_bytes = copy_w * 4;
+        if row_bytes > 0 && copy_h > 0 {
+            for row in 0..copy_h {
+                let dst_y = (copy_rect.y as usize) + row;
+                let src_y = (src_origin_y as usize) + dst_y;
+                let src_off = src_y * src_stride + ((src_origin_x + copy_rect.x) as usize) * 4;
+                let dst_off = dst_y * dst_stride + (copy_rect.x as usize) * 4;
+                if src_off + row_bytes <= src_pixels.len()
+                    && dst_off + row_bytes <= guard.pixels.len()
+                {
+                    guard.pixels[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&src_pixels[src_off..src_off + row_bytes]);
+                }
+            }
+        }
+
+        guard.generation = guard.generation.saturating_add(1);
+        guard.last_dirty = vec![rect];
+        guard.last_damage_at = Instant::now();
+        let generation = guard.generation;
+        self.changed.notify_all();
+        generation
+    }
+
     /// Returns a snapshot of `(width, height, generation, rgba_pixels)`.
     pub fn snapshot_rgba(&self) -> (u32, u32, u64, Vec<u8>) {
+        let cb = self
+            .readback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(readback) = cb
+            && let Some((w, h, rgba)) = readback()
+        {
+            let generation = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation;
+            return (w, h, generation, rgba);
+        }
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (
             guard.width,

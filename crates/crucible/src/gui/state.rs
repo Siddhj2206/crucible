@@ -341,7 +341,7 @@ pub enum Msg {
         tag: String,
         readonly: bool,
     },
-    MountSharedFolderQga {
+    MountSharedFolderGuestd {
         vm: String,
         tag: String,
         readonly: bool,
@@ -860,11 +860,11 @@ impl CrucibleApp {
             .map(str::to_ascii_lowercase);
         let mode = match ext.as_deref() {
             Some("iso") => CreationMode::InstallFromIso,
-            Some("img" | "qcow2" | "qcow" | "raw") => CreationMode::BootDiskImage,
+            Some("img" | "raw") => CreationMode::BootDiskImage,
             _ => {
                 self.push_toast(
                     "Unsupported file type",
-                    Some("Drop an .iso, .img, or .qcow2 file to create a VM."),
+                    Some("Drop an .iso, .img, or .raw file to create a VM."),
                     true,
                     now,
                 );
@@ -1226,10 +1226,7 @@ impl DesktopApp for CrucibleApp {
                     CreationMode::BootDiskImage => {
                         FileDialogRequest::open_file("Select disk image")
                             .accept_label("Select")
-                            .filter(FileFilter::new(
-                                "Disk images",
-                                ["*.img", "*.qcow2", "*.qcow", "*.raw"],
-                            ))
+                            .filter(FileFilter::new("Disk images", ["*.img", "*.raw"]))
                     }
                 };
                 self.open_file_picker(FileDialogPurpose::NewVmMedia, req);
@@ -1305,7 +1302,7 @@ impl DesktopApp for CrucibleApp {
                 cmds.push(AppCommand::CopyClipboard(cmd.clone()));
                 self.push_toast(&format!("Copied mount command for {tag}"), None, false, now);
             }
-            Msg::MountSharedFolderQga { vm, tag, readonly } => {
+            Msg::MountSharedFolderGuestd { vm, tag, readonly } => {
                 if let Some(tx) = self.events.clone() {
                     spawn_mount_shared_folder(vm, tag, readonly, self.layout.clone(), tx);
                 }

@@ -867,7 +867,8 @@ impl VirglInner {
                             offset: fallback_offset,
                             fourcc,
                             modifier: info.modifiers,
-                            y0_top: (info.base.flags & 1) == 0,
+                            // `VIRGL_RESOURCE_Y_0_TOP = 1 << 0`: bit 0 set means row 0 is at top.
+                            y0_top: (info.base.flags & 1) != 0,
                         });
                     }
                 }
@@ -893,7 +894,8 @@ impl VirglInner {
                             offset: offset as u32,
                             fourcc,
                             modifier: info.modifiers,
-                            y0_top: (info.base.flags & 1) == 0,
+                            // `VIRGL_RESOURCE_Y_0_TOP = 1 << 0`: bit 0 set means row 0 is at top.
+                            y0_top: (info.base.flags & 1) != 0,
                         });
                     }
                 }
@@ -1053,6 +1055,13 @@ enum VirglReq {
         fallback_stride: u32,
         fallback_offset: u32,
         reply: SyncSender<Option<ExportedDmaBuf>>,
+    },
+    ReadScanoutRgba {
+        res_id: u32,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        reply: SyncSender<Option<(u32, u32, Vec<u8>)>>,
     },
     Shutdown,
 }
@@ -1406,9 +1415,151 @@ fn run_virgl_thread(mut inner: VirglInner, rx: mpsc::Receiver<VirglReq>) {
                 );
                 let _ = reply.send(out);
             }
+            VirglReq::ReadScanoutRgba {
+                res_id,
+                width,
+                height,
+                fourcc,
+                reply,
+            } => {
+                let out = read_scanout_rgba_inner(&inner, res_id, width, height, fourcc);
+                let _ = reply.send(out);
+            }
         }
     }
     drop(inner);
+}
+
+fn read_scanout_rgba_inner(
+    inner: &VirglInner,
+    res_id: u32,
+    width: u32,
+    height: u32,
+    fourcc: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return None;
+    }
+    let row_bytes = (width as usize).checked_mul(4)?;
+    let byte_len = row_bytes.checked_mul(height as usize)?;
+    let mut raw = vec![0u8; byte_len];
+    let mut iov = libc::iovec {
+        iov_base: raw.as_mut_ptr().cast::<c_void>(),
+        iov_len: byte_len,
+    };
+    let mut box_ = VirglBox {
+        x: 0,
+        y: 0,
+        z: 0,
+        w: width,
+        h: height,
+        d: 1,
+    };
+    // 1. Primary path: ask virglrenderer to read back the 3D resource into our linear buffer.
+    // SAFETY: `raw` is exclusively owned and lives for the duration of the synchronous FFI call.
+    let rc = unsafe {
+        (inner.lib.transfer_read_iov)(res_id, 0, 0, row_bytes as u32, 0, &mut box_, 0, &mut iov, 1)
+    };
+    if rc == 0 {
+        let mut rgba = vec![0u8; byte_len];
+        // `virgl_renderer_transfer_read_iov` reads back `B8G8R8A8`/`B8G8R8X8` scanouts
+        // in BGRA byte order even when the exported DMA-BUF reports `AB24`. Convert
+        // BGRA -> opaque RGBA so CLI screenshots match the live GUI viewport colors.
+        let (src_px, _) = raw.as_chunks::<4>();
+        let (dst_px, _) = rgba.as_chunks_mut::<4>();
+        for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+            *d = [s[2], s[1], s[0], 0xff];
+        }
+        return Some((width, height, rgba));
+    }
+
+    // 2. Fallback for Venus / GBM blob scanouts: export DMA-BUF and mmap linear planes.
+    let dma = inner.export_dmabuf(res_id, width, height, fourcc, row_bytes as u32, 0)?;
+    let out_w = width.min(dma.width);
+    let out_h = height.min(dma.height);
+    let src_stride = dma.stride as usize;
+    let map_len = (dma.offset as usize).checked_add(src_stride.checked_mul(out_h as usize)?)?;
+    if map_len == 0 || src_stride < (out_w as usize) * 4 {
+        return None;
+    }
+    // SAFETY: `dma.fd` is a valid exported DMA-BUF fd; `map_len` is non-zero.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            map_len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            dma.fd.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return None;
+    }
+    let out_len = (out_w as usize)
+        .checked_mul(out_h as usize)?
+        .checked_mul(4)?;
+    let mut rgba = vec![0u8; out_len];
+    // SAFETY: `ptr` is mapped for `map_len` readable bytes.
+    let mapped = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), map_len) };
+    let src = &mapped[dma.offset as usize..];
+    convert_fourcc_rows(
+        src,
+        src_stride,
+        &mut rgba,
+        out_w as usize,
+        out_h as usize,
+        dma.fourcc,
+        dma.y0_top,
+    );
+    // SAFETY: `ptr` and `map_len` match the successful `mmap` above.
+    unsafe {
+        let _ = libc::munmap(ptr, map_len);
+    }
+    Some((out_w, out_h, rgba))
+}
+
+fn convert_fourcc_rows(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    fourcc: u32,
+    y0_top: bool,
+) {
+    const AR24: u32 = u32::from_le_bytes(*b"AR24");
+    const XR24: u32 = u32::from_le_bytes(*b"XR24");
+    const AB24: u32 = u32::from_le_bytes(*b"AB24");
+    const XB24: u32 = u32::from_le_bytes(*b"XB24");
+
+    let row_bytes = width * 4;
+    for y in 0..height {
+        let src_y = if y0_top { y } else { height - 1 - y };
+        let s_off = src_y * src_stride;
+        let d_off = y * row_bytes;
+        if s_off + row_bytes > src.len() || d_off + row_bytes > dst.len() {
+            continue;
+        }
+        let s_row = &src[s_off..s_off + row_bytes];
+        let d_row = &mut dst[d_off..d_off + row_bytes];
+        let (s_px, _) = s_row.as_chunks::<4>();
+        let (d_px, _) = d_row.as_chunks_mut::<4>();
+        match fourcc {
+            AB24 | XB24 => {
+                for (s, d) in s_px.iter().zip(d_px.iter_mut()) {
+                    *d = [s[0], s[1], s[2], 0xff];
+                }
+            }
+            // `AR24` (ARGB8888), `XR24` (XRGB8888), and any fallback 32-bit BGRX format
+            _ => {
+                let _ = (AR24, XR24);
+                for (s, d) in s_px.iter().zip(d_px.iter_mut()) {
+                    *d = [s[2], s[1], s[0], 0xff];
+                }
+            }
+        }
+    }
 }
 
 struct InitResult {
@@ -1925,6 +2076,41 @@ impl VirglRenderer {
 
     pub fn wake_fd_raw(&self) -> RawFd {
         self.wake_fd.as_raw_fd()
+    }
+
+    /// Returns a lightweight cloneable handle for on-demand 3D scanout screenshot readback.
+    pub fn readback_handle(&self) -> VirglReadbackHandle {
+        VirglReadbackHandle {
+            tx: self.tx.clone(),
+        }
+    }
+}
+
+/// Thread-safe handle allowing on-demand RGBA screenshot readback from the `virglrenderer` thread.
+#[derive(Clone)]
+pub struct VirglReadbackHandle {
+    tx: mpsc::Sender<VirglReq>,
+}
+
+impl VirglReadbackHandle {
+    pub fn read_scanout_rgba(
+        &self,
+        res_id: u32,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VirglReq::ReadScanoutRgba {
+                res_id,
+                width,
+                height,
+                fourcc,
+                reply,
+            })
+            .ok()?;
+        rx.recv().ok().flatten()
     }
 }
 

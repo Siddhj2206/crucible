@@ -1,13 +1,11 @@
-//! Embedded zero-copy VM viewport manager bridging QEMU's D-Bus display
-//! (`crucible_core::DbusDisplaySession`) with `triton_engine::ImageStore` and
+//! Embedded zero-copy VM viewport manager bridging `crucible-vmm`'s `display.sock`
+//! (`crucible_core::DisplaySession`) with `triton_engine::ImageStore` and
 //! raw Wayland input (`RawInputEvent`, `zwp_relative_pointer_v1`,
 //! `zwp_pointer_constraints_v1`, `axis_value120`).
 
 use std::collections::{HashMap, HashSet};
 
-use crucible_core::{
-    DbusDisplaySession, DisplayCommand, DisplayDmaBuf, DisplayEvent, StorageLayout,
-};
+use crucible_core::{DisplayCommand, DisplayDmaBuf, DisplayEvent, DisplaySession, StorageLayout};
 use triton_engine::{
     DmaBufData, DmaBufPlane, EventSender, ImageData, ImageId, ImageStore, RawInputEvent, Rect,
 };
@@ -50,8 +48,8 @@ pub struct CursorOverlay {
 
 /// Live display state for one running embedded-display VM.
 pub struct VmViewport {
-    session: DbusDisplaySession,
-    /// QEMU process ID this display session is attached to (used to detect
+    session: DisplaySession,
+    /// VMM process ID this display session is attached to (used to detect
     /// CLI restarts and re-attach seamlessly without restarting the GUI).
     pid: Option<u32>,
     pub connected: bool,
@@ -103,7 +101,7 @@ pub enum DisplayScaleMode {
 #[derive(Debug)]
 pub struct ViewportManager {
     sessions: HashMap<String, VmViewport>,
-    /// Pre-seeded or test-only static thumbnails/frames (no live QEMU session).
+    /// Pre-seeded or test-only static thumbnails/frames (no live VMM session).
     static_frames: HashMap<String, (ImageId, (u32, u32), bool)>,
     pending_removals: Vec<ImageId>,
 
@@ -242,15 +240,18 @@ impl ViewportManager {
         let mut outcome = ViewportSyncOutcome::default();
         let mut active_pids: HashMap<&str, Option<u32>> = HashMap::new();
         for vm in vms {
+            let has_native_display = layout
+                .runtime_paths(&vm.config.name)
+                .is_ok_and(|rt| rt.display_socket().exists());
             let running_embedded = (vm.status.state == "running" || vm.status.state == "paused")
                 && !vm.status.headless
-                && vm.status.embedded_display;
+                && (vm.status.embedded_display || has_native_display);
             if running_embedded {
                 active_pids.insert(vm.config.name.as_str(), vm.status.pid);
             }
         }
 
-        // Tear down sessions for VMs that stopped OR restarted with a new QEMU PID.
+        // Tear down sessions for VMs that stopped OR restarted with a new VMM PID.
         let to_remove: Vec<String> = self
             .sessions
             .iter()
@@ -293,9 +294,7 @@ impl ViewportManager {
                 continue;
             };
             let display_sock = rt.display_socket();
-            let qmp_sock = rt.qmp_socket();
-            let use_native = display_sock.exists();
-            if !use_native && !qmp_sock.exists() {
+            if !display_sock.exists() {
                 continue;
             }
             let vm_name = name.to_owned();
@@ -306,19 +305,10 @@ impl ViewportManager {
                     event,
                 });
             };
-            let session_res = if use_native {
-                DbusDisplaySession::connect_native(display_sock, callback)
-            } else {
-                DbusDisplaySession::connect(qmp_sock, callback)
-            };
+            let session_res = DisplaySession::connect(display_sock, callback);
             match session_res {
                 Ok(session) => {
-                    tracing::debug!(
-                        vm = name,
-                        ?pid,
-                        native = use_native,
-                        "attached embedded display session"
-                    );
+                    tracing::debug!(vm = name, ?pid, "attached native display session");
                     self.sessions.insert(
                         name.to_owned(),
                         VmViewport {
@@ -583,7 +573,7 @@ impl ViewportManager {
     }
 
     /// Send a synthetic key chord (e.g. `Ctrl+Alt+Del`, `Ctrl+Alt+F2`, `Super`)
-    /// directly to `vm` via QEMU's D-Bus keyboard interface.
+    /// directly to `vm` via the native `display.sock` keyboard interface.
     pub fn send_key_chord(&self, vm: &str, evdev_codes: &[u32]) {
         let Some(vp) = self.sessions.get(vm) else {
             return;

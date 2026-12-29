@@ -15,8 +15,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use crucible_core::{
-    BoundedLineBuffer, CreationMode, DisplayEvent, Error, FeatureMode, QmpClient, StorageLayout,
-    VmConfig, VmStatus, create_vm, delete_vm, is_vm_running, mount_shared_folder, query_vm_status,
+    BoundedLineBuffer, CreationMode, DisplayEvent, Error, FeatureMode, StorageLayout, VmConfig,
+    VmStatus, create_vm, delete_vm, is_vm_running, mount_shared_folder, query_vm_status,
     read_serial_log, set_vm_iso, stop_running_vm, verify_ephemeral_overlay,
 };
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -98,7 +98,7 @@ pub enum GuiEvent {
 
 /// Read all configured VMs from `layout` and query their live status.
 /// Always run this off the GUI thread (e.g. via [`ScanWorker`]) because
-/// `query_vm_status` talks to running VMs over QMP/QGA sockets.
+/// `query_vm_status` talks to running VMs over `cua.sock` / `vsock`.
 pub fn scan_vms(layout: &StorageLayout) -> Vec<VmSnapshot> {
     let names = match layout.list_vm_names() {
         Ok(names) => names,
@@ -139,7 +139,7 @@ pub fn scan_vms(layout: &StorageLayout) -> Vec<VmSnapshot> {
                 let persistent_stale = matches!(
                     verify_ephemeral_overlay(
                         backing,
-                        &vm_paths.overlay_file(),
+                        &vm_paths.raw_overlay_file(),
                         &vm_paths.overlay_meta_file(),
                     ),
                     Err(Error::StaleOverlay { .. })
@@ -147,7 +147,7 @@ pub fn scan_vms(layout: &StorageLayout) -> Vec<VmSnapshot> {
                 let runtime_stale = matches!(
                     verify_ephemeral_overlay(
                         backing,
-                        &rt_paths.ephemeral_overlay_file(),
+                        &rt_paths.ephemeral_raw_overlay_file(),
                         &rt_paths.ephemeral_meta_file(),
                     ),
                     Err(Error::StaleOverlay { .. })
@@ -205,7 +205,7 @@ pub fn scan_vms(layout: &StorageLayout) -> Vec<VmSnapshot> {
 }
 
 /// Coalescing single-thread background scanner for [`scan_vms`] so the Wayland
-/// GUI thread never blocks on QMP/QGA I/O and rapid `inotify` bursts collapse
+/// GUI thread never blocks on VM socket I/O and rapid `inotify` bursts collapse
 /// into one scan.
 #[derive(Clone)]
 pub struct ScanWorker {
@@ -671,7 +671,7 @@ fn call_cua(
     Ok(resp)
 }
 
-/// Pause or resume a running VM via `cua.sock` / `vmm.sock` (native) or QMP (`stop` / `cont`).
+/// Pause or resume a running VM via `cua.sock`.
 pub fn spawn_pause_resume(
     vm: String,
     pause: bool,
@@ -702,8 +702,10 @@ pub fn spawn_pause_resume(
                     message: e.to_string(),
                 })
             } else {
-                let mut qmp = QmpClient::connect(&rt.qmp_socket())?;
-                if pause { qmp.pause() } else { qmp.resume() }
+                Err(Error::Protocol {
+                    protocol: "vmm",
+                    message: "VM control socket is not available".into(),
+                })
             }
         })();
         match res {
@@ -870,7 +872,7 @@ pub fn spawn_set_input_policy(
     });
 }
 
-/// Capture a PNG screenshot of a running VM via `cua.sock` (or QMP fallback).
+/// Capture a PNG screenshot of a running VM via `cua.sock`.
 pub fn spawn_take_screenshot(vm: String, layout: StorageLayout, sender: EventSender<GuiEvent>) {
     spawn_action("screenshot", sender, move || {
         let res = (|| -> crucible_core::Result<(PathBuf, u32, u32)> {
@@ -894,9 +896,10 @@ pub fn spawn_take_screenshot(vm: String, layout: StorageLayout, sender: EventSen
                 });
                 Ok((dest, f.width, f.height))
             } else {
-                let mut qmp = QmpClient::connect(&rt.qmp_socket())?;
-                let info = qmp.screendump_png(&dest)?;
-                Ok((info.path, info.width, info.height))
+                Err(Error::Protocol {
+                    protocol: "cua",
+                    message: "VM cua.sock is not available for screenshot capture".into(),
+                })
             }
         })();
         match res {
@@ -970,8 +973,10 @@ pub fn spawn_stop_vm(
                     message: e.to_string(),
                 })
             } else {
-                let mut qmp = QmpClient::connect(&rt.qmp_socket())?;
-                qmp.system_powerdown()
+                Err(Error::Protocol {
+                    protocol: "vmm",
+                    message: "VM control socket is not available".into(),
+                })
             }
         })();
         match res {
@@ -997,7 +1002,7 @@ pub fn spawn_stop_vm(
     });
 }
 
-/// Force reset a running VM via QMP `system_reset`, or stop & relaunch cleanly
+/// Force reset a running VM via `cua.sock`, or stop & relaunch cleanly
 /// when `recreate_ephemeral` or `safe_2d` is requested.
 pub fn spawn_reset_vm(
     vm: String,
@@ -1050,8 +1055,10 @@ pub fn spawn_reset_vm(
                     message: e.to_string(),
                 })
             } else {
-                let mut qmp = QmpClient::connect(&rt.qmp_socket())?;
-                qmp.system_reset()
+                Err(Error::Protocol {
+                    protocol: "vmm",
+                    message: "VM control socket is not available".into(),
+                })
             }
         })();
 
@@ -1080,7 +1087,7 @@ pub fn spawn_reset_vm(
     });
 }
 
-/// Insert or eject an ISO image. When the VM is running, hot-swaps via QMP
+/// Insert or eject an ISO image. When the VM is running, hot-swaps via `cua.sock`
 /// first (propagating connection/command errors) before persisting `vm.toml`.
 pub fn spawn_set_iso(
     vm: String,
@@ -1113,7 +1120,7 @@ pub fn spawn_set_iso(
     });
 }
 
-/// Mount a `virtiofs` shared folder inside the guest via `qemu-guest-agent`.
+/// Mount a `virtiofs` shared folder inside the guest via `crucible-guestd`.
 pub fn spawn_mount_shared_folder(
     vm: String,
     tag: String,

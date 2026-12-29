@@ -184,6 +184,66 @@ impl GuestMemory {
             .collect()
     }
 
+    /// Returns allocated (non-hole) `(gpa, len)` byte extents in the backing `memfd`
+    /// using `SEEK_DATA` / `SEEK_HOLE`, skipping untouched zero pages in O(extents)
+    /// without faulting them into the page table.
+    ///
+    /// Falls back to full `kvm_regions()` if `SEEK_DATA` is unsupported.
+    pub fn allocated_data_ranges(&self) -> Vec<(u64, u64)> {
+        let fd = self.fd.as_raw_fd();
+        let low_size = self.low_ram_size() as u64;
+        let total_size = self.size as u64;
+        let mut out = Vec::new();
+        let mut off: u64 = 0;
+
+        while off < total_size {
+            // SAFETY: `fd` is a valid open `memfd` owned by `self`; `SEEK_DATA` only queries
+            // extent metadata and does not mutate file contents.
+            let data_start = unsafe { libc::lseek(fd, off as libc::off_t, libc::SEEK_DATA) };
+            if data_start < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENXIO) {
+                    // No more data extents before EOF.
+                    break;
+                }
+                // `SEEK_DATA` unsupported: fall back to full regions.
+                return self
+                    .kvm_regions()
+                    .into_iter()
+                    .map(|(gpa, len, _)| (gpa, len))
+                    .collect();
+            }
+            let data_start = data_start as u64;
+            if data_start >= total_size {
+                break;
+            }
+            // SAFETY: `fd` is a valid open `memfd`; `SEEK_HOLE` finds the end of the data extent.
+            let data_end = unsafe { libc::lseek(fd, data_start as libc::off_t, libc::SEEK_HOLE) };
+            let data_end = if data_end < 0 {
+                total_size
+            } else {
+                (data_end as u64).min(total_size)
+            };
+            if data_end <= data_start {
+                break;
+            }
+
+            // Map memfd `[data_start, data_end)` back to Low RAM (`0..low_size`) and
+            // High RAM (`HIGH_RAM_START..`).
+            if data_start < low_size {
+                let low_end = data_end.min(low_size);
+                out.push((data_start, low_end - data_start));
+            }
+            if data_end > low_size {
+                let high_start = data_start.max(low_size);
+                let gpa = HIGH_RAM_START + (high_start - low_size);
+                out.push((gpa, data_end - high_start));
+            }
+            off = data_end;
+        }
+        out
+    }
+
     pub fn host_addr(&self) -> u64 {
         self.mmap
             .find_region(GuestAddress(0))

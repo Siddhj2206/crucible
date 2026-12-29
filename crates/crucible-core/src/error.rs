@@ -61,7 +61,7 @@ pub enum Error {
     #[error("missing host capability: {0}")]
     MissingCapability(String),
 
-    /// An external command (`qemu-img`, `qemu-system-x86_64`, `virtiofsd`, `passt`) failed.
+    /// An external helper command (`virtiofsd`, `passt`, `swtpm`, `ssh`) failed.
     #[error("command '{program}' failed: {message}")]
     CommandFailed {
         /// Program name or path.
@@ -86,10 +86,10 @@ pub enum Error {
         path: PathBuf,
     },
 
-    /// QMP or QEMU Guest Agent protocol error.
+    /// VMM control or guest agent protocol error.
     #[error("protocol error ({protocol}): {message}")]
     Protocol {
-        /// Protocol name (`qmp`, `qga`, `ppm`, `ssh`).
+        /// Protocol name (`cua`, `guestd`, `display`, `ssh`).
         protocol: &'static str,
         /// Error detail.
         message: String,

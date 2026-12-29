@@ -158,7 +158,7 @@ fn cli_detached_run_status_and_stop() {
             .unwrap()
     };
 
-    // Only run the real QEMU detached launch if the host is KVM+QEMU+OVMF ready.
+    // Only run the real detached launch if the host is KVM+OVMF ready.
     let doc_out = run(&["doctor", "--json"]);
     assert_eq!(doc_out.status.code(), Some(0));
     let doc: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
@@ -193,7 +193,7 @@ fn cli_detached_run_status_and_stop() {
     let rt: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rt["vm_name"], "detach-vm");
     assert_eq!(rt["headless"], true);
-    assert!(rt["qemu"]["pid"].as_u64().unwrap() > 0);
+    assert!(rt["vmm"]["pid"].as_u64().unwrap() > 0);
 
     // Immediately query status (no sleep needed — --detach waits for QMP readiness).
     let out = run(&["status", "detach-vm", "--json"]);

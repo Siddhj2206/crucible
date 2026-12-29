@@ -448,7 +448,7 @@ impl VirtioPciDevice {
         let slot = self.func.device;
 
         let handle = thread::Builder::new()
-            .name(format!("crucible-virtio-{slot}"))
+            .name(format!("virtio-slot-{slot}"))
             .spawn(move || {
                 let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
                 loop {
@@ -628,20 +628,18 @@ impl VirtioPciDevice {
             0x00 => u64::from(st.device_feature_select),
             0x04 => {
                 let f = st.device.features();
-                if st.device_feature_select == 0 {
-                    f & 0xffff_ffff
-                } else {
-                    f >> 32
+                match st.device_feature_select {
+                    0 => f & 0xffff_ffff,
+                    1 => f >> 32,
+                    _ => 0,
                 }
             }
             0x08 => u64::from(st.driver_feature_select),
-            0x0c => {
-                if st.driver_feature_select == 0 {
-                    st.driver_features & 0xffff_ffff
-                } else {
-                    st.driver_features >> 32
-                }
-            }
+            0x0c => match st.driver_feature_select {
+                0 => st.driver_features & 0xffff_ffff,
+                1 => st.driver_features >> 32,
+                _ => 0,
+            },
             0x10 => u64::from(st.msix_config_vector),
             0x12 => st.queues.len() as u64,
             0x14 => u64::from(st.device_status),
@@ -690,15 +688,17 @@ impl VirtioPciDevice {
             match offset {
                 0x00 => st.device_feature_select = val as u32,
                 0x08 => st.driver_feature_select = val as u32,
-                0x0c => {
-                    if st.driver_feature_select == 0 {
+                0x0c => match st.driver_feature_select {
+                    0 => {
                         st.driver_features =
                             (st.driver_features & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
-                    } else {
+                    }
+                    1 => {
                         st.driver_features = (st.driver_features & 0x0000_0000_ffff_ffff)
                             | ((val & 0xffff_ffff) << 32);
                     }
-                }
+                    _ => {}
+                },
                 0x10 => st.msix_config_vector = val as u16,
                 0x14 => {
                     st.device_status = val as u8;

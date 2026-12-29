@@ -301,9 +301,6 @@ pub struct VmConfig {
     /// Networking configuration (`passt`).
     #[serde(default)]
     pub network: NetworkConfig,
-    /// Escape-hatch extra arguments appended to the QEMU invocation.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extra_qemu_args: Vec<String>,
 }
 
 impl VmConfig {
@@ -321,7 +318,6 @@ impl VmConfig {
             tpm: FeatureMode::Auto,
             shared_folders: Vec::new(),
             network: NetworkConfig::default(),
-            extra_qemu_args: Vec::new(),
         }
     }
 
@@ -504,7 +500,6 @@ mod tests {
         assert_eq!(parsed.graphics, GraphicsMode::Auto);
         assert!(parsed.network.online);
         assert!(parsed.shared_folders.is_empty());
-        assert!(parsed.extra_qemu_args.is_empty());
     }
 
     #[test]
@@ -525,7 +520,6 @@ mod tests {
             guest_port: 22,
             protocol: PortProtocol::Tcp,
         });
-        cfg.extra_qemu_args = vec!["-d".into(), "guest_errors".into()];
 
         let toml_str = cfg.to_toml_string().unwrap();
         assert!(toml_str.contains(r#"mode = "boot-disk-image""#));

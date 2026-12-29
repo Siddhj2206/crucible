@@ -294,7 +294,7 @@ fn build_vm_card(
             image(
                 img_id,
                 ImageStyle {
-                    fit: ImageFit::Cover,
+                    fit: ImageFit::Contain,
                     ..ImageStyle::default()
                 },
             )
@@ -351,22 +351,34 @@ fn build_vm_card(
         has_badge = true;
     }
     if is_active && vm.status.ephemeral {
-        overlay_badges = overlay_badges.child(tag(
-            "Ephemeral",
-            None,
-            PillStatus::Neutral,
-            TagSize::S,
-            badge_theme,
-        ));
+        // Dark scrim behind Neutral tag so it stays legible over bright guest frames
+        // (e.g. white installer/welcome dialogs).
+        overlay_badges = overlay_badges.child(
+            box_()
+                .bg(Scheme::DARK.surface_container_lowest.with_alpha(0.84))
+                .rounded(RADII.full)
+                .child(tag(
+                    "Ephemeral",
+                    None,
+                    PillStatus::Neutral,
+                    TagSize::S,
+                    badge_theme,
+                )),
+        );
         has_badge = true;
     } else if vm.stale_overlay {
-        overlay_badges = overlay_badges.child(tag(
-            "Rebuilt",
-            Some(Icon::Sync),
-            PillStatus::Attention,
-            TagSize::S,
-            badge_theme,
-        ));
+        overlay_badges = overlay_badges.child(
+            box_()
+                .bg(Scheme::DARK.surface_container_lowest.with_alpha(0.84))
+                .rounded(RADII.full)
+                .child(tag(
+                    "Rebuilt",
+                    Some(Icon::Sync),
+                    PillStatus::Attention,
+                    TagSize::S,
+                    badge_theme,
+                )),
+        );
         has_badge = true;
     }
     if has_badge {
@@ -481,7 +493,7 @@ fn build_compact_list(
                 image(
                     img_id,
                     ImageStyle {
-                        fit: ImageFit::Cover,
+                        fit: ImageFit::Contain,
                         ..ImageStyle::default()
                     },
                 )

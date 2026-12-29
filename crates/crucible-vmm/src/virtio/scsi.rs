@@ -349,10 +349,18 @@ impl VirtioDevice for VirtioScsiCdrom {
         queue: &mut VirtQueue,
         mem: &GuestMemory,
     ) -> Result<bool> {
+        // Queue 1 (`eventq`): per VirtIO-SCSI spec, the guest pre-posts empty event
+        // buffers for asynchronous hotplug/media-change notifications. Completing them
+        // immediately causes Linux's `virtio_scsi` driver to re-post and kick in a
+        // tight 100% CPU loop! Leave `eventq` buffers parked until a real event occurs.
+        if queue_idx == 1 {
+            return Ok(false);
+        }
+
         let mut notified = false;
         while let Some((head, chain)) = queue.pop_avail(mem)? {
-            // Queue 0 (controlq) and Queue 1 (eventq): complete cleanly without blocking.
-            if queue_idx != 2 {
+            // Queue 0 (`controlq`): TMF / AN commands complete cleanly without blocking.
+            if queue_idx == 0 {
                 queue.push_used(mem, head, 0)?;
                 notified = true;
                 continue;

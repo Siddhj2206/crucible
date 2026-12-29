@@ -10,15 +10,18 @@
     reason = "Audited PR_SET_PDEATHSIG in pre_exec and O_NONBLOCK on PipeWire stdin pipe"
 )]
 
+use std::collections::VecDeque;
 use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::error::Result;
 use crate::memory::GuestMemory;
 use crate::virtio::{
-    VIRTIO_DEVICE_SND, VIRTIO_F_VERSION_1, VIRTQ_DESC_F_WRITE, VirtQueue, VirtioDevice,
+    HostEventWake, VIRTIO_DEVICE_SND, VIRTIO_F_VERSION_1, VIRTQ_DESC_F_WRITE, VirtQueue,
+    VirtioDevice, VirtqDesc,
 };
 
 // VirtIO-SND control request codes (VirtIO 1.2 §5.14.6)
@@ -97,6 +100,91 @@ impl PcmParams {
             _ => "s16",
         }
     }
+
+    fn bytes_per_sec(self) -> u64 {
+        let bps: u64 = match self.format {
+            VIRTIO_SND_PCM_FMT_FLOAT => 4,
+            _ => 2,
+        };
+        u64::from(self.sample_rate_hz()) * u64::from(self.channels.max(1)) * bps
+    }
+
+    fn duration_for_bytes(self, pcm_bytes: usize) -> Duration {
+        let bps = self.bytes_per_sec();
+        if bps == 0 || pcm_bytes == 0 {
+            return Duration::ZERO;
+        }
+        let nanos = ((pcm_bytes as u128) * 1_000_000_000u128 / u128::from(bps))
+            .clamp(1_000_000, 100_000_000) as u64;
+        Duration::from_nanos(nanos)
+    }
+}
+
+struct PendingTx {
+    due: Instant,
+    head: u16,
+    resp_descs: Vec<VirtqDesc>,
+    resp_bytes: [u8; 8],
+}
+
+fn create_timerfd() -> Option<OwnedFd> {
+    // SAFETY: Standard Linux `timerfd_create` with monotonic clock + non-blocking/cloexec.
+    let raw = unsafe {
+        libc::timerfd_create(
+            libc::CLOCK_MONOTONIC,
+            libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        None
+    } else {
+        // SAFETY: `raw` is a newly created valid timerfd.
+        Some(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+}
+
+fn arm_timerfd(fd: &OwnedFd, delay: Option<Duration>) {
+    let its = match delay {
+        Some(d) => {
+            let ns = d.as_nanos().max(1);
+            libc::itimerspec {
+                it_interval: libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+                it_value: libc::timespec {
+                    tv_sec: (ns / 1_000_000_000) as libc::time_t,
+                    tv_nsec: (ns % 1_000_000_000) as libc::c_long,
+                },
+            }
+        }
+        None => libc::itimerspec {
+            it_interval: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+        },
+    };
+    // SAFETY: `fd` is a valid timerfd and `its` is a valid `itimerspec`.
+    unsafe {
+        let _ = libc::timerfd_settime(fd.as_raw_fd(), 0, &its, std::ptr::null_mut());
+    }
+}
+
+fn drain_timerfd(fd: &OwnedFd) {
+    let mut expirations = 0u64;
+    // SAFETY: `fd` is a valid non-blocking timerfd; `expirations` is 8 bytes.
+    unsafe {
+        let _ = libc::read(
+            fd.as_raw_fd(),
+            (&mut expirations as *mut u64).cast::<libc::c_void>(),
+            8,
+        );
+    }
 }
 
 struct PipeWireSink {
@@ -169,9 +257,13 @@ impl Drop for PipeWireSink {
 pub struct VirtioSnd {
     stream_name: String,
     enable_host_pipewire: bool,
+    pace_tx: bool,
     state: StreamState,
     params: PcmParams,
     sink: Option<PipeWireSink>,
+    timer_fd: Option<OwnedFd>,
+    pending_tx: VecDeque<PendingTx>,
+    next_tx_due: Option<Instant>,
 }
 
 impl VirtioSnd {
@@ -183,9 +275,13 @@ impl VirtioSnd {
         Self {
             stream_name,
             enable_host_pipewire: true,
+            pace_tx: true,
             state: StreamState::Idle,
             params: PcmParams::default(),
             sink: None,
+            timer_fd: create_timerfd(),
+            pending_tx: VecDeque::new(),
+            next_tx_due: None,
         }
     }
 
@@ -195,10 +291,59 @@ impl VirtioSnd {
         Self {
             stream_name: "Crucible Test".to_owned(),
             enable_host_pipewire: false,
+            pace_tx: false,
             state: StreamState::Idle,
             params: PcmParams::default(),
             sink: None,
+            timer_fd: None,
+            pending_tx: VecDeque::new(),
+            next_tx_due: None,
         }
+    }
+
+    fn sync_timer(&self) {
+        let Some(tfd) = &self.timer_fd else {
+            return;
+        };
+        if let Some(front) = self.pending_tx.front() {
+            let delay = front.due.saturating_duration_since(Instant::now());
+            arm_timerfd(tfd, Some(delay.max(Duration::from_micros(50))));
+        } else {
+            arm_timerfd(tfd, None);
+        }
+    }
+
+    fn flush_due_tx(&mut self, txq: &mut VirtQueue, mem: &GuestMemory, force_all: bool) -> bool {
+        let now = Instant::now();
+        let mut completed = false;
+        while let Some(front) = self.pending_tx.front() {
+            if !force_all && front.due > now {
+                break;
+            }
+            if let Some(done) = self.pending_tx.pop_front() {
+                let mut written = 0usize;
+                for desc in &done.resp_descs {
+                    if written >= done.resp_bytes.len() {
+                        break;
+                    }
+                    let n = (desc.len as usize).min(done.resp_bytes.len() - written);
+                    if mem
+                        .write_slice(desc.addr, &done.resp_bytes[written..written + n])
+                        .is_ok()
+                    {
+                        written += n;
+                    }
+                }
+                if txq.push_used(mem, done.head, written as u32).is_ok() {
+                    completed = true;
+                }
+            }
+        }
+        if self.pending_tx.is_empty() {
+            self.next_tx_due = None;
+        }
+        self.sync_timer();
+        completed
     }
 
     fn handle_control(&mut self, req: &[u8]) -> Vec<u8> {
@@ -353,6 +498,36 @@ impl VirtioDevice for VirtioSnd {
         self.sink = None;
         self.state = StreamState::Idle;
         self.params = PcmParams::default();
+        self.pending_tx.clear();
+        self.next_tx_due = None;
+        if let Some(tfd) = &self.timer_fd {
+            arm_timerfd(tfd, None);
+        }
+    }
+
+    fn extra_poll_fds(&self) -> Vec<RawFd> {
+        self.timer_fd
+            .as_ref()
+            .map(AsRawFd::as_raw_fd)
+            .into_iter()
+            .collect()
+    }
+
+    fn poll_host_events(
+        &mut self,
+        queues: &mut [VirtQueue],
+        mem: &GuestMemory,
+    ) -> Result<HostEventWake> {
+        if let Some(tfd) = &self.timer_fd {
+            drain_timerfd(tfd);
+        }
+        let mut wake = HostEventWake::default();
+        if let Some(txq) = queues.get_mut(2)
+            && self.flush_due_tx(txq, mem, self.state != StreamState::Running)
+        {
+            wake.queue_irqs |= 1 << 2;
+        }
+        Ok(wake)
     }
 
     fn process_queue(
@@ -381,26 +556,67 @@ impl VirtioDevice for VirtioSnd {
                 }
             }
 
+            if queue_idx == 2 {
+                // txq: virtio_snd_pcm_xfer (4 bytes stream_id) + PCM payload
+                let pcm_bytes = req_buf.len().saturating_sub(4);
+                let status = if req_buf.len() >= 4 && read_u32_le(&req_buf, 0) == 0 {
+                    if self.state == StreamState::Running
+                        && let Some(sink) = &mut self.sink
+                        && pcm_bytes > 0
+                    {
+                        sink.write_pcm(&req_buf[4..]);
+                    }
+                    VIRTIO_SND_S_OK
+                } else {
+                    VIRTIO_SND_S_IO_ERR
+                };
+                let mut st = [0u8; 8];
+                st[0..4].copy_from_slice(&status.to_le_bytes());
+                st[4..8].copy_from_slice(&self.params.period_bytes.to_le_bytes());
+
+                // Pace TX period completions at real audio sample rate using `timerfd`
+                // so guest ALSA/PipeWire doesn't spin in a tight zero-latency refill loop.
+                if self.pace_tx
+                    && self.timer_fd.is_some()
+                    && self.state == StreamState::Running
+                    && status == VIRTIO_SND_S_OK
+                    && pcm_bytes > 0
+                {
+                    let period = self.params.duration_for_bytes(pcm_bytes);
+                    let now = Instant::now();
+                    let base = self.next_tx_due.map_or(now, |prev| prev.max(now));
+                    let due = base + period;
+                    self.next_tx_due = Some(due);
+                    self.pending_tx.push_back(PendingTx {
+                        due,
+                        head,
+                        resp_descs,
+                        resp_bytes: st,
+                    });
+                    self.sync_timer();
+                    continue;
+                }
+
+                let mut written = 0usize;
+                for desc in resp_descs {
+                    if written >= st.len() {
+                        break;
+                    }
+                    let n = (desc.len as usize).min(st.len() - written);
+                    if mem
+                        .write_slice(desc.addr, &st[written..written + n])
+                        .is_ok()
+                    {
+                        written += n;
+                    }
+                }
+                queue.push_used(mem, head, written as u32)?;
+                notified = true;
+                continue;
+            }
+
             let resp = match queue_idx {
                 0 => self.handle_control(&req_buf),
-                2 => {
-                    // txq: virtio_snd_pcm_xfer (4 bytes stream_id) + PCM payload
-                    let status = if req_buf.len() >= 4 && read_u32_le(&req_buf, 0) == 0 {
-                        if self.state == StreamState::Running
-                            && let Some(sink) = &mut self.sink
-                            && req_buf.len() > 4
-                        {
-                            sink.write_pcm(&req_buf[4..]);
-                        }
-                        VIRTIO_SND_S_OK
-                    } else {
-                        VIRTIO_SND_S_IO_ERR
-                    };
-                    let mut st = [0u8; 8];
-                    st[0..4].copy_from_slice(&status.to_le_bytes());
-                    st[4..8].copy_from_slice(&self.params.period_bytes.to_le_bytes());
-                    st.to_vec()
-                }
                 _ => VIRTIO_SND_S_NOT_SUPP.to_le_bytes().to_vec(),
             };
 

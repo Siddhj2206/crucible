@@ -9,12 +9,12 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use clap::{Parser, Subcommand, ValueEnum};
 use crucible_core::{
     CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, Error, FeatureMode, GraphicsMode,
-    HostCapabilities, LaunchOptions, PortForward, PortProtocol, QmpClient, RuntimePaths,
-    RuntimeState, SharedFolder, StorageLayout, VmConfig, VmLifecycleLock, VmPaths, VmStatus,
-    VmSupervisor, cleanup_runtime_files, cleanup_stale_runtime, configure_detached_session,
-    create_vm, delete_vm, exec_in_guest, follow_serial, follow_serial_chunks, is_vm_running,
-    prepare_ovmf_vars, query_vm_status, read_serial_log, recreate_ephemeral_overlay,
-    redirect_stdio_to_devnull, stop_running_vm, verify_ephemeral_overlay,
+    HostCapabilities, LaunchOptions, PortForward, PortProtocol, RuntimePaths, RuntimeState,
+    SharedFolder, StorageLayout, VmConfig, VmLifecycleLock, VmPaths, VmStatus, VmSupervisor,
+    cleanup_runtime_files, cleanup_stale_runtime, configure_detached_session, create_vm, delete_vm,
+    exec_in_guest, follow_serial, follow_serial_chunks, is_vm_running, prepare_ovmf_vars,
+    query_vm_status, read_serial_log, recreate_raw_overlay, redirect_stdio_to_devnull,
+    stop_running_vm, verify_ephemeral_overlay,
 };
 use serde::Serialize;
 
@@ -106,16 +106,17 @@ pub enum Command {
     Doctor,
 
     /// List all configured VMs and their live state.
+    #[command(visible_alias = "ls")]
     List,
 
-    /// Create a new VM configuration and (when installing from ISO) sparse qcow2 disk.
+    /// Create a new VM configuration and (when installing from ISO) sparse raw disk.
     Create {
         /// Unique VM name.
         name: String,
         /// ISO image path (required for install-from-iso and --live modes).
         #[arg(long)]
         iso: Option<PathBuf>,
-        /// Existing disk image path (.img or .qcow2) for boot-disk-image mode.
+        /// Existing raw disk image path (.img or .raw) for boot-disk-image mode.
         #[arg(long)]
         disk: Option<PathBuf>,
         /// Boot as a throwaway live ISO with no persistent disk.
@@ -161,21 +162,21 @@ pub enum Command {
 
     /// Boot a named VM or a direct disk/ISO image path.
     Run {
-        /// Named VM or path to an `.iso`, `.img`, or `.qcow2` file.
+        /// Named VM or path to an `.iso`, `.img`, or `.raw` file.
         target: String,
-        /// Boot via a separate disposable qcow2 overlay (leaves persistent overlay untouched).
+        /// Boot via a separate disposable reflink/copy disk (leaves persistent disk untouched).
         #[arg(long)]
         ephemeral: bool,
-        /// Run without a graphical window (`-display none`, `virtio-vga`).
+        /// Run without a graphical window (headless 2D framebuffer).
         #[arg(long)]
         headless: bool,
-        /// Use QEMU's peer-to-peer D-Bus display (`-display dbus,p2p=on`) for Crucible's embedded zero-copy viewport.
+        /// Expose the zero-copy embedded `display.sock` viewport (enabled by default for graphical runs).
         #[arg(long)]
         embedded: bool,
-        /// Force safe 2D graphics (`virtio-vga`), bypassing 3D acceleration.
+        /// Force safe 2D graphics, bypassing 3D acceleration.
         #[arg(long)]
         safe_2d: bool,
-        /// Detach into a background supervisor session once QEMU is ready.
+        /// Detach into a background supervisor session once the VMM is ready.
         #[arg(short, long)]
         detach: bool,
         /// Internal flag used by `--detach` to run as the detached supervisor child.
@@ -187,7 +188,7 @@ pub enum Command {
     Stop {
         /// VM name.
         vm: String,
-        /// Force-kill QEMU and helper processes immediately.
+        /// Force-kill the VMM and helper processes immediately.
         #[arg(long)]
         force: bool,
     },
@@ -219,7 +220,7 @@ pub enum Command {
         output: Option<PathBuf>,
     },
 
-    /// Execute a command inside a running VM (vsock guestd first, QGA, then SSH-over-passt).
+    /// Execute a command inside a running VM (vsock guestd first, then SSH-over-passt).
     Exec {
         /// VM name.
         vm: String,
@@ -590,8 +591,6 @@ fn cmd_doctor(as_json: bool) -> crucible_core::Result<u8> {
             "missing"
         }
     );
-    print_binary("qemu", report.capabilities.qemu.as_ref());
-    print_binary("qemu-img", report.capabilities.qemu_img.as_ref());
     print_binary("virtiofsd", report.capabilities.virtiofsd.as_ref());
     print_binary("passt", report.capabilities.passt.as_ref());
     match &report.capabilities.ovmf {
@@ -799,7 +798,7 @@ fn cmd_run_detached(
             println!(
                 "running VM '{}' in background (pid={}, graphics={:?}, headless={}, ephemeral={})",
                 state.vm_name,
-                state.qemu.pid,
+                state.vmm.pid,
                 state.graphics_backend,
                 state.headless,
                 state.ephemeral
@@ -946,63 +945,23 @@ fn cmd_run(
         _ => None,
     };
 
-    // 4. Prepare effective disk:
-    //    - Native `crucible-vmm` uses sparse raw images and Linux `FICLONE` reflink
-    //      overlays (`*.img`), requiring zero `qemu-img` dependency.
-    //    - Legacy `CRUCIBLE_ENGINE=qemu` uses `qcow2` overlays via `qemu-img`.
-    let use_qemu = env::var("CRUCIBLE_ENGINE")
-        .ok()
-        .is_some_and(|v| v.eq_ignore_ascii_case("qemu"))
-        || !cfg.extra_qemu_args.is_empty();
+    // 4. Prepare effective disk using sparse raw images and Linux `FICLONE` reflink overlays.
     let effective_disk = if let Some(backing) = &cfg.disk {
         if is_ephemeral {
-            if use_qemu {
-                let qemu_img = caps
-                    .qemu_img
-                    .as_ref()
-                    .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
-                let overlay_path = rt_paths.ephemeral_overlay_file();
-                let meta_path = rt_paths.ephemeral_meta_file();
-                recreate_ephemeral_overlay(&qemu_img.path, backing, &overlay_path, &meta_path)?;
-                Some(overlay_path)
-            } else {
-                let overlay_path = rt_paths.ephemeral_raw_overlay_file();
-                let meta_path = rt_paths.ephemeral_meta_file();
-                crucible_core::recreate_raw_overlay(
-                    backing,
-                    &overlay_path,
-                    &meta_path,
-                    caps.qemu_img.as_ref().map(|b| b.path.as_path()),
-                )?;
-                Some(overlay_path)
-            }
+            let overlay_path = rt_paths.ephemeral_raw_overlay_file();
+            let meta_path = rt_paths.ephemeral_meta_file();
+            recreate_raw_overlay(backing, &overlay_path, &meta_path)?;
+            Some(overlay_path)
         } else if cfg.mode == CreationMode::BootDiskImage {
             let vp = vm_paths.as_ref().ok_or_else(|| {
                 Error::Validation("persistent boot-disk-image requires a named VM".into())
             })?;
             let meta_path = vp.overlay_meta_file();
-            if use_qemu {
-                let qemu_img = caps
-                    .qemu_img
-                    .as_ref()
-                    .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
-                let overlay_path = vp.overlay_file();
-                if !verify_ephemeral_overlay(backing, &overlay_path, &meta_path)? {
-                    recreate_ephemeral_overlay(&qemu_img.path, backing, &overlay_path, &meta_path)?;
-                }
-                Some(overlay_path)
-            } else {
-                let overlay_path = vp.raw_overlay_file();
-                if !verify_ephemeral_overlay(backing, &overlay_path, &meta_path)? {
-                    crucible_core::recreate_raw_overlay(
-                        backing,
-                        &overlay_path,
-                        &meta_path,
-                        caps.qemu_img.as_ref().map(|b| b.path.as_path()),
-                    )?;
-                }
-                Some(overlay_path)
+            let overlay_path = vp.raw_overlay_file();
+            if !verify_ephemeral_overlay(backing, &overlay_path, &meta_path)? {
+                recreate_raw_overlay(backing, &overlay_path, &meta_path)?;
             }
+            Some(overlay_path)
         } else {
             Some(backing.clone())
         }
@@ -1010,12 +969,11 @@ fn cmd_run(
         None
     };
 
+    let _ = embedded;
     let launch_opts = LaunchOptions {
         headless,
-        embedded_display: embedded,
         safe_2d,
         effective_disk,
-        disk_format: None,
         ovmf_vars,
         tpm_state_dir,
     };
@@ -1048,7 +1006,7 @@ fn cmd_run(
         println!(
             "running VM '{}' (pid={}, graphics={:?}, headless={}, ephemeral={})",
             cfg.name,
-            supervisor.state().qemu.pid,
+            supervisor.state().vmm.pid,
             supervisor.state().graphics_backend,
             headless,
             is_ephemeral
@@ -1197,15 +1155,10 @@ fn cmd_screenshot(vm: &str, output: Option<PathBuf>, as_json: bool) -> crucible_
         return Ok(exit_code::OK);
     }
 
-    let mut qmp = QmpClient::connect(&rt_paths.qmp_socket())?;
-    let info = qmp.screendump_png(&dest)?;
-
-    if as_json {
-        print_json(&info)?;
-    } else {
-        println!("{} ({}x{})", info.path.display(), info.width, info.height);
-    }
-    Ok(exit_code::OK)
+    Err(Error::Protocol {
+        protocol: "cua",
+        message: "VM cua.sock is not available for screenshot capture".into(),
+    })
 }
 
 fn call_vm_cua(
@@ -1713,7 +1666,7 @@ fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
             };
             let rt_state = RuntimeState {
                 vm_name: args.vm.clone(),
-                qemu: self_id,
+                vmm: self_id,
                 passt: None,
                 swtpm: None,
                 virtiofsd: Vec::new(),

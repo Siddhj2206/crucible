@@ -1,10 +1,9 @@
-//! `qcow2` disk management, ephemeral backing-file overlays, OVMF NVRAM setup,
+//! Raw sparse disk management, reflink CoW overlays, OVMF NVRAM setup,
 //! and config-level ISO attach/eject helpers.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +11,6 @@ use sha2::{Digest, Sha256};
 
 use crate::config::VmConfig;
 use crate::error::{Error, Result};
-use crate::qemu::DiskFormat;
 
 /// Fingerprint of a backing image stored alongside a `qcow2` overlay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,7 +45,7 @@ impl BackingFingerprint {
             .unwrap_or_default();
 
         let content_hash = hash_file_sampled(&canonical, size_bytes)?;
-        let format = DiskFormat::from_path(&canonical).as_qemu_str().to_owned();
+        let format = "raw".to_owned();
 
         Ok(Self {
             path: canonical,
@@ -116,80 +114,19 @@ pub fn create_sparse_raw(disk_path: &Path, size_gib: u64) -> Result<()> {
 /// Create (or discard and recreate) a raw copy-on-write overlay cloned from
 /// `backing_path` via Linux `FICLONE` reflink (Btrfs/XFS) with automatic copy
 /// fallback, and persist its [`BackingFingerprint`] to `meta_path`.
-///
-/// If `backing_path` is a `.qcow2` image and `qemu_img` is provided, converts
-/// it to a raw overlay transparently; otherwise returns a clear validation error.
 pub fn recreate_raw_overlay(
     backing_path: &Path,
     overlay_path: &Path,
     meta_path: &Path,
-    qemu_img: Option<&Path>,
 ) -> Result<BackingFingerprint> {
     let fingerprint = BackingFingerprint::compute(backing_path)?;
-
-    if overlay_path.exists() {
-        fs::remove_file(overlay_path).map_err(|e| Error::io(overlay_path, e))?;
-    }
-    if let Some(parent) = overlay_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-    }
 
     if is_qcow2_file(&fingerprint.path) {
-        let Some(qemu_img_bin) = qemu_img else {
-            return Err(Error::Validation(format!(
-                "backing disk '{}' is qcow2, which native crucible-vmm cannot open without qemu-img conversion (convert to raw or set CRUCIBLE_ENGINE=qemu)",
-                backing_path.display()
-            )));
-        };
-        run_qemu_img(
-            qemu_img_bin,
-            &[
-                "convert",
-                "-O",
-                "raw",
-                &fingerprint.path.display().to_string(),
-                &overlay_path.display().to_string(),
-            ],
-        )?;
-    } else {
-        crucible_vmm::virtio::blk::clone_disk_reflink(&fingerprint.path, overlay_path)
-            .map_err(|e| Error::io(overlay_path, std::io::Error::other(e.to_string())))?;
+        return Err(Error::Validation(format!(
+            "backing disk '{}' is in qcow2 format; Crucible requires raw disk images",
+            backing_path.display()
+        )));
     }
-
-    fingerprint.save(meta_path)?;
-    Ok(fingerprint)
-}
-
-/// Create a sparse `qcow2` disk image of `size_gib` GiB (for legacy QEMU engine).
-pub fn create_sparse_qcow2(qemu_img: &Path, disk_path: &Path, size_gib: u64) -> Result<()> {
-    if size_gib == 0 {
-        return Err(Error::Validation("disk size must be at least 1 GiB".into()));
-    }
-    if let Some(parent) = disk_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-    }
-
-    run_qemu_img(
-        qemu_img,
-        &[
-            "create",
-            "-f",
-            "qcow2",
-            &disk_path.display().to_string(),
-            &format!("{size_gib}G"),
-        ],
-    )
-}
-
-/// Create (or discard and recreate) a `qcow2` overlay backed by `backing_path`,
-/// and persist its [`BackingFingerprint`] to `meta_path`.
-pub fn recreate_ephemeral_overlay(
-    qemu_img: &Path,
-    backing_path: &Path,
-    overlay_path: &Path,
-    meta_path: &Path,
-) -> Result<BackingFingerprint> {
-    let fingerprint = BackingFingerprint::compute(backing_path)?;
 
     if overlay_path.exists() {
         fs::remove_file(overlay_path).map_err(|e| Error::io(overlay_path, e))?;
@@ -198,19 +135,8 @@ pub fn recreate_ephemeral_overlay(
         fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     }
 
-    run_qemu_img(
-        qemu_img,
-        &[
-            "create",
-            "-f",
-            "qcow2",
-            "-b",
-            &fingerprint.path.display().to_string(),
-            "-F",
-            &fingerprint.format,
-            &overlay_path.display().to_string(),
-        ],
-    )?;
+    crucible_vmm::virtio::blk::clone_disk_reflink(&fingerprint.path, overlay_path)
+        .map_err(|e| Error::io(overlay_path, std::io::Error::other(e.to_string())))?;
 
     fingerprint.save(meta_path)?;
     Ok(fingerprint)
@@ -316,25 +242,6 @@ pub fn eject_iso(config: &mut VmConfig) {
     config.iso = None;
 }
 
-fn run_qemu_img(qemu_img: &Path, args: &[&str]) -> Result<()> {
-    let output = Command::new(qemu_img)
-        .args(args)
-        .output()
-        .map_err(|e| Error::CommandFailed {
-            program: qemu_img.display().to_string(),
-            message: e.to_string(),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(Error::CommandFailed {
-            program: qemu_img.display().to_string(),
-            message: format!("exit {}: {stderr}", output.status),
-        });
-    }
-    Ok(())
-}
-
 /// Size of each head/middle/tail window hashed for large backing images (256 KiB).
 const SAMPLE_WINDOW_BYTES: u64 = 256 * 1024;
 
@@ -390,32 +297,29 @@ fn hash_file_sampled(path: &Path, size_bytes: u64) -> Result<String> {
 mod tests {
     use super::*;
     use crate::config::CreationMode;
-    use crate::probe::HostCapabilities;
 
     #[test]
-    fn sparse_qcow2_and_ephemeral_overlay_detect_backing_changes_and_path_swaps() {
-        let caps = HostCapabilities::probe();
-        let Some(qemu_img) = caps.qemu_img else {
-            return;
-        };
-
+    fn sparse_raw_and_ephemeral_overlay_detect_backing_changes_and_path_swaps() {
         let tmp = tempfile::tempdir().unwrap();
-        let sparse_disk = tmp.path().join("install.qcow2");
-        create_sparse_qcow2(&qemu_img.path, &sparse_disk, 4).unwrap();
+        let sparse_disk = tmp.path().join("install.img");
+        create_sparse_raw(&sparse_disk, 4).unwrap();
         assert!(sparse_disk.is_file());
-        assert!(fs::metadata(&sparse_disk).unwrap().len() < 1024 * 1024);
+        assert_eq!(
+            fs::metadata(&sparse_disk).unwrap().len(),
+            4 * 1024 * 1024 * 1024
+        );
 
         let backing_a = tmp.path().join("mercury-a.img");
         let backing_b = tmp.path().join("mercury-b.img");
         fs::write(&backing_a, vec![0xABu8; 64 * 1024]).unwrap();
         fs::write(&backing_b, vec![0xABu8; 64 * 1024]).unwrap();
 
-        let overlay = tmp.path().join("overlay.qcow2");
+        let overlay = tmp.path().join("overlay.img");
         let meta = tmp.path().join("ephemeral.json");
 
         assert!(!verify_ephemeral_overlay(&backing_a, &overlay, &meta).unwrap());
 
-        let fp1 = recreate_ephemeral_overlay(&qemu_img.path, &backing_a, &overlay, &meta).unwrap();
+        let fp1 = recreate_raw_overlay(&backing_a, &overlay, &meta).unwrap();
         assert!(overlay.is_file());
         assert!(verify_ephemeral_overlay(&backing_a, &overlay, &meta).unwrap());
 
@@ -428,7 +332,7 @@ mod tests {
         let err = verify_ephemeral_overlay(&backing_a, &overlay, &meta).unwrap_err();
         assert!(matches!(err, Error::StaleOverlay { .. }));
 
-        let fp2 = recreate_ephemeral_overlay(&qemu_img.path, &backing_a, &overlay, &meta).unwrap();
+        let fp2 = recreate_raw_overlay(&backing_a, &overlay, &meta).unwrap();
         assert_ne!(fp1.content_hash, fp2.content_hash);
         assert!(verify_ephemeral_overlay(&backing_a, &overlay, &meta).unwrap());
     }

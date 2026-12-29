@@ -1,5 +1,5 @@
 //! Crucible Native Display Protocol over `display.sock` (`AF_UNIX` `SOCK_SEQPACKET`
-//! + `SCM_RIGHTS` FD passing).
+//! + `SCM_RIGHTS` FD passing, `postcard` binary framing).
 //!
 //! Zero `unsafe` code: uses `rustix::net` for `SOCK_SEQPACKET` + `SCM_RIGHTS` and
 //! `vmm_sys_util::epoll::Epoll` for the 0%-idle-CPU server loop.
@@ -9,14 +9,16 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+use parking_lot::Mutex;
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
     SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
     accept_with, bind, connect, listen, recvmsg, sendmsg, socket_with,
 };
+use serde::{Deserialize, Serialize};
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::EventFd;
 
@@ -25,20 +27,6 @@ use crate::error::{Result, VmmError};
 use crate::virtio::gpu::{GpuDisplayEvent, GpuEventSink, ScanoutDmaBuf, VirtioGpuHandle};
 use crate::virtio::input::{InputSource, VirtioInputMux};
 use crate::virtio::virgl::DmaBufPlane;
-
-const TAG_SCANOUT_MEMFD: u8 = 0x01;
-const TAG_SCANOUT_DMABUF: u8 = 0x02;
-const TAG_DAMAGE: u8 = 0x03;
-const TAG_CURSOR_DEFINE: u8 = 0x04;
-const TAG_CURSOR_MOVE: u8 = 0x05;
-const TAG_DISABLED: u8 = 0x06;
-
-const TAG_KEY: u8 = 0x10;
-const TAG_MOUSE_BUTTON: u8 = 0x11;
-const TAG_MOUSE_ABS: u8 = 0x12;
-const TAG_MOUSE_REL: u8 = 0x13;
-const TAG_SCROLL_120: u8 = 0x14;
-const TAG_SET_DISPLAY_INFO: u8 = 0x15;
 
 const MAX_PACKET_BYTES: usize = 64 * 1024;
 const MAX_DMABUF_PLANES: usize = 4;
@@ -49,16 +37,37 @@ const EPOLL_EVENT_WAKE: u64 = 3;
 const EPOLL_STOP: u64 = 4;
 
 /// Messages sent from the VMM (`DisplayServer`) to the Triton GUI client.
-#[derive(Debug)]
-pub enum DisplayServerMsg {
+pub type DisplayServerMsg = GpuDisplayEvent;
+
+/// Messages sent from the Triton GUI client to the VMM (`DisplayServer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayClientMsg {
+    Key { evdev: u32, pressed: bool },
+    MouseButton { evdev: u32, pressed: bool },
+    MouseAbs { x: u32, y: u32 },
+    MouseRel { dx: i32, dy: i32 },
+    Scroll120 { h120: i32, v120: i32 },
+    SetDisplayInfo { width: u32, height: u32 },
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireServerMsg {
     ScanoutMemfd {
         generation: u64,
-        fd: OwnedFd,
         width: u32,
         height: u32,
         stride: u32,
     },
-    ScanoutDmaBuf(ScanoutDmaBuf),
+    ScanoutDmaBuf {
+        generation: u64,
+        width: u32,
+        height: u32,
+        crop: Option<[u32; 4]>,
+        fourcc: u32,
+        modifier: u64,
+        y0_top: bool,
+        planes: Vec<(u32, u32)>,
+    },
     Damage(DamageRect),
     CursorDefine {
         width: u32,
@@ -75,15 +84,8 @@ pub enum DisplayServerMsg {
     Disabled,
 }
 
-/// Messages sent from the Triton GUI client to the VMM (`DisplayServer`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DisplayClientMsg {
-    Key { evdev: u32, pressed: bool },
-    MouseButton { evdev: u32, pressed: bool },
-    MouseAbs { x: u32, y: u32 },
-    MouseRel { dx: i32, dy: i32 },
-    Scroll120 { h120: i32, v120: i32 },
-    SetDisplayInfo { width: u32, height: u32 },
+fn invalid_data(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
 /// Connects to a VMM's `display.sock` as a `SOCK_SEQPACKET` client.
@@ -103,20 +105,8 @@ pub fn connect_display_socket(path: &Path) -> io::Result<OwnedFd> {
 
 /// Sends a [`DisplayClientMsg`] over a `SOCK_SEQPACKET` `display.sock` fd.
 pub fn send_client_msg(fd: impl AsFd, msg: DisplayClientMsg) -> io::Result<()> {
-    let mut w = PacketWriter::with_capacity(16);
-    match msg {
-        DisplayClientMsg::Key { evdev, pressed } => w.u8(TAG_KEY).u32(evdev).bool(pressed),
-        DisplayClientMsg::MouseButton { evdev, pressed } => {
-            w.u8(TAG_MOUSE_BUTTON).u32(evdev).bool(pressed)
-        }
-        DisplayClientMsg::MouseAbs { x, y } => w.u8(TAG_MOUSE_ABS).u32(x).u32(y),
-        DisplayClientMsg::MouseRel { dx, dy } => w.u8(TAG_MOUSE_REL).i32(dx).i32(dy),
-        DisplayClientMsg::Scroll120 { h120, v120 } => w.u8(TAG_SCROLL_120).i32(h120).i32(v120),
-        DisplayClientMsg::SetDisplayInfo { width, height } => {
-            w.u8(TAG_SET_DISPLAY_INFO).u32(width).u32(height)
-        }
-    };
-    send_packet(fd.as_fd(), &w.buf, &[])
+    let buf = postcard::to_allocvec(&msg).map_err(|e| invalid_data(e.to_string()))?;
+    send_packet(fd.as_fd(), &buf, &[])
 }
 
 /// Receives a [`DisplayServerMsg`] (including any attached `SCM_RIGHTS` FDs).
@@ -127,14 +117,19 @@ pub fn recv_server_msg(fd: impl AsFd) -> io::Result<Option<DisplayServerMsg>> {
     if n == 0 {
         return Ok(None);
     }
-    let mut r = PacketReader::new(&buf[..n]);
-    let tag = r.u8()?;
-    let msg = match tag {
-        TAG_SCANOUT_MEMFD => {
-            let (width, height, stride, generation) = (r.u32()?, r.u32()?, r.u32()?, r.u64()?);
-            let fd = fds.drain(..).next().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "ScanoutMemfd missing fd")
-            })?;
+    let wire: WireServerMsg =
+        postcard::from_bytes(&buf[..n]).map_err(|e| invalid_data(e.to_string()))?;
+    let msg = match wire {
+        WireServerMsg::ScanoutMemfd {
+            generation,
+            width,
+            height,
+            stride,
+        } => {
+            let fd = fds
+                .drain(..)
+                .next()
+                .ok_or_else(|| invalid_data("ScanoutMemfd missing fd"))?;
             DisplayServerMsg::ScanoutMemfd {
                 generation,
                 fd,
@@ -143,30 +138,24 @@ pub fn recv_server_msg(fd: impl AsFd) -> io::Result<Option<DisplayServerMsg>> {
                 stride,
             }
         }
-        TAG_SCANOUT_DMABUF => {
-            let (generation, width, height, fourcc, modifier) =
-                (r.u64()?, r.u32()?, r.u32()?, r.u32()?, r.u64()?);
-            let y0_top = r.bool()?;
-            let crop = if r.bool()? {
-                Some([r.u32()?, r.u32()?, r.u32()?, r.u32()?])
-            } else {
-                None
-            };
-            let n_planes = usize::from(r.u8()?);
-            if n_planes == 0 || n_planes > MAX_DMABUF_PLANES || fds.len() < n_planes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "ScanoutDmaBuf plane/fd count mismatch",
-                ));
+        WireServerMsg::ScanoutDmaBuf {
+            generation,
+            width,
+            height,
+            crop,
+            fourcc,
+            modifier,
+            y0_top,
+            planes: meta,
+        } => {
+            if meta.is_empty() || meta.len() > MAX_DMABUF_PLANES || fds.len() < meta.len() {
+                return Err(invalid_data("ScanoutDmaBuf plane/fd count mismatch"));
             }
-            let mut planes = Vec::with_capacity(n_planes);
-            for fd in fds.drain(..n_planes) {
-                planes.push(DmaBufPlane {
-                    fd,
-                    offset: r.u32()?,
-                    stride: r.u32()?,
-                });
-            }
+            let planes = fds
+                .drain(..meta.len())
+                .zip(meta)
+                .map(|(fd, (offset, stride))| DmaBufPlane { fd, offset, stride })
+                .collect();
             DisplayServerMsg::ScanoutDmaBuf(ScanoutDmaBuf {
                 generation,
                 width,
@@ -178,31 +167,24 @@ pub fn recv_server_msg(fd: impl AsFd) -> io::Result<Option<DisplayServerMsg>> {
                 planes,
             })
         }
-        TAG_DAMAGE => DisplayServerMsg::Damage(DamageRect {
-            x: r.u32()?,
-            y: r.u32()?,
-            width: r.u32()?,
-            height: r.u32()?,
-        }),
-        TAG_CURSOR_DEFINE => DisplayServerMsg::CursorDefine {
-            width: r.u32()?,
-            height: r.u32()?,
-            hot_x: r.i32()?,
-            hot_y: r.i32()?,
-            rgba: r.rest().to_vec(),
+        WireServerMsg::Damage(r) => DisplayServerMsg::Damage(r),
+        WireServerMsg::CursorDefine {
+            width,
+            height,
+            hot_x,
+            hot_y,
+            rgba,
+        } => DisplayServerMsg::CursorDefine {
+            width,
+            height,
+            hot_x,
+            hot_y,
+            rgba,
         },
-        TAG_CURSOR_MOVE => DisplayServerMsg::CursorMove {
-            x: r.i32()?,
-            y: r.i32()?,
-            visible: r.bool()?,
-        },
-        TAG_DISABLED => DisplayServerMsg::Disabled,
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unknown display server tag 0x{other:02x}"),
-            ));
+        WireServerMsg::CursorMove { x, y, visible } => {
+            DisplayServerMsg::CursorMove { x, y, visible }
         }
+        WireServerMsg::Disabled => DisplayServerMsg::Disabled,
     };
     Ok(Some(msg))
 }
@@ -225,13 +207,12 @@ impl DisplayServer {
         let listen_fd = bind_seqpacket_listener(&socket_path)?;
         let stop_fd = EventFd::new(libc::EFD_NONBLOCK)?;
         let wake_fd = Arc::new(EventFd::new(libc::EFD_NONBLOCK)?);
-        let queue: Arc<Mutex<VecDeque<GpuDisplayEvent>>> =
-            Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
 
         let (sink_q, sink_w) = (Arc::clone(&queue), Arc::clone(&wake_fd));
         let sink: GpuEventSink = Arc::new(move |ev: GpuDisplayEvent| {
             {
-                let mut q = sink_q.lock().unwrap_or_else(|e| e.into_inner());
+                let mut q = sink_q.lock();
                 if q.len() >= 256 {
                     if let Some(pos) = q.iter().position(|e| {
                         matches!(
@@ -288,7 +269,8 @@ impl Drop for DisplayServer {
 }
 
 fn send_gpu_event(cli_fd: BorrowedFd<'_>, ev: &GpuDisplayEvent) -> io::Result<()> {
-    match ev {
+    let mut fds: Vec<BorrowedFd<'_>> = Vec::new();
+    let wire = match ev {
         GpuDisplayEvent::ScanoutMemfd {
             generation,
             fd,
@@ -296,74 +278,61 @@ fn send_gpu_event(cli_fd: BorrowedFd<'_>, ev: &GpuDisplayEvent) -> io::Result<()
             height,
             stride,
         } => {
-            let mut w = PacketWriter::with_capacity(21);
-            w.u8(TAG_SCANOUT_MEMFD)
-                .u32(*width)
-                .u32(*height)
-                .u32(*stride)
-                .u64(*generation);
-            send_packet(cli_fd, &w.buf, &[fd.as_fd()])
+            fds.push(fd.as_fd());
+            WireServerMsg::ScanoutMemfd {
+                generation: *generation,
+                width: *width,
+                height: *height,
+                stride: *stride,
+            }
         }
         GpuDisplayEvent::ScanoutDmaBuf(sc) => {
             let n_planes = sc.planes.len().min(MAX_DMABUF_PLANES);
             if n_planes == 0 {
                 return Ok(());
             }
-            let mut w = PacketWriter::with_capacity(64 + n_planes * 8);
-            w.u8(TAG_SCANOUT_DMABUF)
-                .u64(sc.generation)
-                .u32(sc.width)
-                .u32(sc.height)
-                .u32(sc.fourcc)
-                .u64(sc.modifier)
-                .bool(sc.y0_top)
-                .bool(sc.crop.is_some());
-            if let Some([x, y, cw, ch]) = sc.crop {
-                w.u32(x).u32(y).u32(cw).u32(ch);
-            }
-            w.u8(n_planes as u8);
-            let mut fds = Vec::with_capacity(n_planes);
+            let mut planes = Vec::with_capacity(n_planes);
             for p in &sc.planes[..n_planes] {
                 fds.push(p.fd.as_fd());
-                w.u32(p.offset).u32(p.stride);
+                planes.push((p.offset, p.stride));
             }
-            send_packet(cli_fd, &w.buf, &fds)
+            WireServerMsg::ScanoutDmaBuf {
+                generation: sc.generation,
+                width: sc.width,
+                height: sc.height,
+                crop: sc.crop,
+                fourcc: sc.fourcc,
+                modifier: sc.modifier,
+                y0_top: sc.y0_top,
+                planes,
+            }
         }
-        GpuDisplayEvent::Damage(r) => {
-            let mut w = PacketWriter::with_capacity(17);
-            w.u8(TAG_DAMAGE)
-                .u32(r.x)
-                .u32(r.y)
-                .u32(r.width)
-                .u32(r.height);
-            send_packet(cli_fd, &w.buf, &[])
-        }
+        GpuDisplayEvent::Damage(r) => WireServerMsg::Damage(*r),
         GpuDisplayEvent::CursorDefine {
             width,
             height,
             hot_x,
             hot_y,
             rgba,
-        } => {
-            if 17 + rgba.len() > MAX_PACKET_BYTES {
-                return Ok(());
-            }
-            let mut w = PacketWriter::with_capacity(17 + rgba.len());
-            w.u8(TAG_CURSOR_DEFINE)
-                .u32(*width)
-                .u32(*height)
-                .i32(*hot_x)
-                .i32(*hot_y)
-                .bytes(rgba);
-            send_packet(cli_fd, &w.buf, &[])
-        }
-        GpuDisplayEvent::CursorMove { x, y, visible } => {
-            let mut w = PacketWriter::with_capacity(10);
-            w.u8(TAG_CURSOR_MOVE).i32(*x).i32(*y).bool(*visible);
-            send_packet(cli_fd, &w.buf, &[])
-        }
-        GpuDisplayEvent::Disabled => send_packet(cli_fd, &[TAG_DISABLED], &[]),
+        } => WireServerMsg::CursorDefine {
+            width: *width,
+            height: *height,
+            hot_x: *hot_x,
+            hot_y: *hot_y,
+            rgba: rgba.clone(),
+        },
+        GpuDisplayEvent::CursorMove { x, y, visible } => WireServerMsg::CursorMove {
+            x: *x,
+            y: *y,
+            visible: *visible,
+        },
+        GpuDisplayEvent::Disabled => WireServerMsg::Disabled,
+    };
+    let buf = postcard::to_allocvec(&wire).map_err(|e| invalid_data(e.to_string()))?;
+    if buf.len() > MAX_PACKET_BYTES {
+        return Ok(());
     }
+    send_packet(cli_fd, &buf, &fds)
 }
 
 fn run_display_server_loop(
@@ -375,18 +344,20 @@ fn run_display_server_loop(
     input: VirtioInputMux,
     gpu: VirtioGpuHandle,
 ) {
-    let Ok(epoll) = Epoll::new() else {
-        return;
-    };
-    let _ = epoll_add(&epoll, listen_fd.as_raw_fd(), EPOLL_LISTEN);
-    let _ = epoll_add(&epoll, wake_fd.as_raw_fd(), EPOLL_EVENT_WAKE);
-    let _ = epoll_add(&epoll, stop_fd.as_raw_fd(), EPOLL_STOP);
+    let Ok(epoll) = Epoll::new() else { return };
+    for (fd, tok) in [
+        (listen_fd.as_raw_fd(), EPOLL_LISTEN),
+        (wake_fd.as_raw_fd(), EPOLL_EVENT_WAKE),
+        (stop_fd.as_raw_fd(), EPOLL_STOP),
+    ] {
+        let _ = epoll_ctl(&epoll, ControlOperation::Add, fd, tok);
+    }
 
     let mut client: Option<OwnedFd> = None;
     let mut cached_scanout: Option<GpuDisplayEvent> = None;
     let mut cached_cursor: Option<GpuDisplayEvent> = None;
     let mut cached_cursor_pos: Option<GpuDisplayEvent> = None;
-    let mut needs_scanout_resync = false;
+    let mut needs_resync = false;
     let mut scanout_size = initial_size;
     let mut events = [EpollEvent::new(EventSet::empty(), 0); 16];
     let mut recv_buf = [0u8; 256];
@@ -405,18 +376,23 @@ fn run_display_server_loop(
                         accept_with(&listen_fd, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC)
                     {
                         if let Some(old) = client.take() {
-                            let _ = epoll_del(&epoll, old.as_raw_fd());
+                            let _ = epoll_ctl(&epoll, ControlOperation::Delete, old.as_raw_fd(), 0);
                             input.release_source(InputSource::Human);
                         }
-                        if epoll_add(&epoll, new_cli.as_raw_fd(), EPOLL_CLIENT).is_ok() {
-                            needs_scanout_resync = cached_scanout
+                        if epoll_ctl(
+                            &epoll,
+                            ControlOperation::Add,
+                            new_cli.as_raw_fd(),
+                            EPOLL_CLIENT,
+                        )
+                        .is_ok()
+                        {
+                            needs_resync = cached_scanout
                                 .as_ref()
                                 .is_some_and(|sc| send_gpu_event(new_cli.as_fd(), sc).is_err());
-                            if let Some(cur) = &cached_cursor {
-                                let _ = send_gpu_event(new_cli.as_fd(), cur);
-                            }
-                            if let Some(pos) = &cached_cursor_pos {
-                                let _ = send_gpu_event(new_cli.as_fd(), pos);
+                            for cached in [&cached_cursor, &cached_cursor_pos].into_iter().flatten()
+                            {
+                                let _ = send_gpu_event(new_cli.as_fd(), cached);
                             }
                             client = Some(new_cli);
                         }
@@ -432,7 +408,9 @@ fn run_display_server_loop(
                                     break;
                                 }
                                 Ok((len, _)) => {
-                                    if let Some(msg) = decode_client_msg(&recv_buf[..len]) {
+                                    if let Ok(msg) =
+                                        postcard::from_bytes::<DisplayClientMsg>(&recv_buf[..len])
+                                    {
                                         handle_client_msg(msg, scanout_size, &input, &gpu);
                                     }
                                 }
@@ -445,22 +423,18 @@ fn run_display_server_loop(
                         }
                     }
                     if disconnect && let Some(old) = client.take() {
-                        let _ = epoll_del(&epoll, old.as_raw_fd());
+                        let _ = epoll_ctl(&epoll, ControlOperation::Delete, old.as_raw_fd(), 0);
                         input.release_source(InputSource::Human);
                     }
                 }
                 EPOLL_EVENT_WAKE => {
                     let _ = wake_fd.read();
-                    let drained: Vec<GpuDisplayEvent> = queue
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .drain(..)
-                        .collect();
+                    let drained: Vec<_> = queue.lock().drain(..).collect();
                     for gpu_ev in drained {
                         match &gpu_ev {
                             GpuDisplayEvent::ScanoutMemfd { width, height, .. } => {
                                 scanout_size = (*width, *height);
-                                needs_scanout_resync = client
+                                needs_resync = client
                                     .as_ref()
                                     .is_some_and(|c| send_gpu_event(c.as_fd(), &gpu_ev).is_err());
                                 cached_scanout = Some(gpu_ev);
@@ -469,20 +443,21 @@ fn run_display_server_loop(
                                 scanout_size = sc
                                     .crop
                                     .map_or((sc.width, sc.height), |[_, _, cw, ch]| (cw, ch));
-                                needs_scanout_resync = client
+                                needs_resync = client
                                     .as_ref()
                                     .is_some_and(|c| send_gpu_event(c.as_fd(), &gpu_ev).is_err());
                                 cached_scanout = Some(gpu_ev);
                             }
                             GpuDisplayEvent::Damage(_) => {
                                 if let Some(cli) = &client {
-                                    if needs_scanout_resync
-                                        && let Some(sc) = &cached_scanout
-                                        && send_gpu_event(cli.as_fd(), sc).is_ok()
+                                    if needs_resync
+                                        && cached_scanout.as_ref().is_some_and(|sc| {
+                                            send_gpu_event(cli.as_fd(), sc).is_ok()
+                                        })
                                     {
-                                        needs_scanout_resync = false;
+                                        needs_resync = false;
                                     }
-                                    if !needs_scanout_resync {
+                                    if !needs_resync {
                                         let _ = send_gpu_event(cli.as_fd(), &gpu_ev);
                                     }
                                 }
@@ -516,7 +491,7 @@ fn run_display_server_loop(
 
 fn handle_client_msg(
     msg: DisplayClientMsg,
-    scanout_size: (u32, u32),
+    (w, h): (u32, u32),
     input: &VirtioInputMux,
     gpu: &VirtioGpuHandle,
 ) {
@@ -528,8 +503,7 @@ fn handle_client_msg(
             input.mouse_button(InputSource::Human, evdev, pressed);
         }
         DisplayClientMsg::MouseAbs { x, y } => {
-            let _ =
-                input.mouse_abs_pixel_for(InputSource::Human, x, y, scanout_size.0, scanout_size.1);
+            let _ = input.mouse_abs_pixel_for(InputSource::Human, x, y, w, h);
         }
         DisplayClientMsg::MouseRel { dx, dy } => {
             let _ = input.mouse_rel_for(InputSource::Human, dx, dy);
@@ -538,113 +512,6 @@ fn handle_client_msg(
             let _ = input.scroll_120_for(InputSource::Human, h120, v120);
         }
         DisplayClientMsg::SetDisplayInfo { width, height } => gpu.request_resize(width, height),
-    }
-}
-
-fn decode_client_msg(data: &[u8]) -> Option<DisplayClientMsg> {
-    let mut r = PacketReader::new(data);
-    match r.u8().ok()? {
-        TAG_KEY => Some(DisplayClientMsg::Key {
-            evdev: r.u32().ok()?,
-            pressed: r.bool().ok()?,
-        }),
-        TAG_MOUSE_BUTTON => Some(DisplayClientMsg::MouseButton {
-            evdev: r.u32().ok()?,
-            pressed: r.bool().ok()?,
-        }),
-        TAG_MOUSE_ABS => Some(DisplayClientMsg::MouseAbs {
-            x: r.u32().ok()?,
-            y: r.u32().ok()?,
-        }),
-        TAG_MOUSE_REL => Some(DisplayClientMsg::MouseRel {
-            dx: r.i32().ok()?,
-            dy: r.i32().ok()?,
-        }),
-        TAG_SCROLL_120 => Some(DisplayClientMsg::Scroll120 {
-            h120: r.i32().ok()?,
-            v120: r.i32().ok()?,
-        }),
-        TAG_SET_DISPLAY_INFO => Some(DisplayClientMsg::SetDisplayInfo {
-            width: r.u32().ok()?,
-            height: r.u32().ok()?,
-        }),
-        _ => None,
-    }
-}
-
-struct PacketWriter {
-    buf: Vec<u8>,
-}
-
-impl PacketWriter {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap),
-        }
-    }
-    fn u8(&mut self, v: u8) -> &mut Self {
-        self.buf.push(v);
-        self
-    }
-    fn bool(&mut self, v: bool) -> &mut Self {
-        self.u8(u8::from(v))
-    }
-    fn u32(&mut self, v: u32) -> &mut Self {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-        self
-    }
-    fn i32(&mut self, v: i32) -> &mut Self {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-        self
-    }
-    fn u64(&mut self, v: u64) -> &mut Self {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-        self
-    }
-    fn bytes(&mut self, b: &[u8]) -> &mut Self {
-        self.buf.extend_from_slice(b);
-        self
-    }
-}
-
-struct PacketReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> PacketReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-    fn take<const N: usize>(&mut self) -> io::Result<[u8; N]> {
-        if self.pos + N > self.buf.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated display packet",
-            ));
-        }
-        let mut out = [0u8; N];
-        out.copy_from_slice(&self.buf[self.pos..self.pos + N]);
-        self.pos += N;
-        Ok(out)
-    }
-    fn u8(&mut self) -> io::Result<u8> {
-        Ok(self.take::<1>()?[0])
-    }
-    fn bool(&mut self) -> io::Result<bool> {
-        Ok(self.u8()? != 0)
-    }
-    fn u32(&mut self) -> io::Result<u32> {
-        Ok(u32::from_le_bytes(self.take::<4>()?))
-    }
-    fn i32(&mut self) -> io::Result<i32> {
-        Ok(i32::from_le_bytes(self.take::<4>()?))
-    }
-    fn u64(&mut self) -> io::Result<u64> {
-        Ok(u64::from_le_bytes(self.take::<8>()?))
-    }
-    fn rest(&self) -> &'a [u8] {
-        &self.buf[self.pos..]
     }
 }
 
@@ -688,40 +555,32 @@ fn recv_packet(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<(usize, Vec<Own
     let mut anc = RecvAncillaryBuffer::new(&mut cmsg_space);
     let msg = recvmsg(fd, &mut iov, &mut anc, RecvFlags::CMSG_CLOEXEC).map_err(io::Error::from)?;
     if msg.flags.contains(ReturnFlags::CTRUNC) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "SCM_RIGHTS control message truncated",
-        ));
+        return Err(invalid_data("SCM_RIGHTS control message truncated"));
     }
-    let mut received_fds = Vec::new();
-    for item in anc.drain() {
-        if let RecvAncillaryMessage::ScmRights(fds) = item {
-            received_fds.extend(fds);
-        }
+    let fds: Vec<OwnedFd> = anc
+        .drain()
+        .filter_map(|item| match item {
+            RecvAncillaryMessage::ScmRights(fds) => Some(fds),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if fds.len() > MAX_DMABUF_PLANES {
+        return Err(invalid_data(format!(
+            "too many SCM_RIGHTS fds: {}",
+            fds.len()
+        )));
     }
-    if received_fds.len() > MAX_DMABUF_PLANES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("too many SCM_RIGHTS fds: {}", received_fds.len()),
-        ));
-    }
-    Ok((msg.bytes, received_fds))
+    Ok((msg.bytes, fds))
 }
 
-fn epoll_add(epoll: &Epoll, fd: i32, token: u64) -> io::Result<()> {
-    epoll.ctl(
-        ControlOperation::Add,
-        fd,
-        EpollEvent::new(EventSet::IN, token),
-    )
-}
-
-fn epoll_del(epoll: &Epoll, fd: i32) -> io::Result<()> {
-    epoll.ctl(
-        ControlOperation::Delete,
-        fd,
-        EpollEvent::new(EventSet::empty(), 0),
-    )
+fn epoll_ctl(epoll: &Epoll, op: ControlOperation, fd: i32, token: u64) -> io::Result<()> {
+    let events = if matches!(op, ControlOperation::Delete) {
+        EventSet::empty()
+    } else {
+        EventSet::IN
+    };
+    epoll.ctl(op, fd, EpollEvent::new(events, token))
 }
 
 #[cfg(test)]
@@ -732,28 +591,31 @@ mod tests {
     use crate::virtio::input::{VirtioInput, VirtioInputKind};
     use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 
+    fn start_test_server(
+        size: (u32, u32),
+    ) -> (tempfile::TempDir, DisplayServer, GpuEventSink, OwnedFd) {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("display.sock");
+        let (_k, kh) = VirtioInput::new(VirtioInputKind::Keyboard).unwrap();
+        let (_t, th) = VirtioInput::new(VirtioInputKind::Tablet).unwrap();
+        let (_m, mh) = VirtioInput::new(VirtioInputKind::Mouse).unwrap();
+        let mux = VirtioInputMux::new(kh, th, mh);
+        let surface = Arc::new(FrameSurface::new(size.0, size.1));
+        let (_gpu, gpu_h) = VirtioGpu::new_with_handle(size.0, size.1, surface, None);
+        let (srv, sink) = DisplayServer::start(sock.clone(), size, mux, gpu_h).unwrap();
+        let cli = connect_display_socket(&sock).unwrap();
+        (tmp, srv, sink, cli)
+    }
+
     fn test_memfd(name: &std::ffi::CStr) -> OwnedFd {
         memfd_create(name, MemfdFlags::CLOEXEC).expect("memfd_create")
     }
 
     #[test]
     fn display_server_passes_scanout_memfd_and_receives_input() {
-        let tmp = tempfile::tempdir().unwrap();
-        let sock = tmp.path().join("display.sock");
-
-        let (_kbd, kbd_h) = VirtioInput::new(VirtioInputKind::Keyboard).unwrap();
-        let (_tab, tab_h) = VirtioInput::new(VirtioInputKind::Tablet).unwrap();
-        let (_ms, ms_h) = VirtioInput::new(VirtioInputKind::Mouse).unwrap();
-        let mux = VirtioInputMux::new(kbd_h, tab_h, ms_h);
-
-        let surface = Arc::new(FrameSurface::new(640, 480));
-        let (_gpu, gpu_h) = VirtioGpu::new_with_handle(640, 480, surface, None);
-        let (_srv, sink) = DisplayServer::start(sock.clone(), (640, 480), mux, gpu_h).unwrap();
-
-        let cli = connect_display_socket(&sock).unwrap();
+        let (_tmp, _srv, sink, cli) = start_test_server((640, 480));
         let mfd = test_memfd(c"test-fb");
         ftruncate(&mfd, 16).unwrap();
-
         sink(GpuDisplayEvent::ScanoutMemfd {
             generation: 7,
             fd: mfd,
@@ -761,7 +623,6 @@ mod tests {
             height: 2,
             stride: 8,
         });
-
         match recv_server_msg(&cli).unwrap().unwrap() {
             DisplayServerMsg::ScanoutMemfd {
                 generation,
@@ -772,7 +633,6 @@ mod tests {
             } => assert_eq!((generation, width, height, stride), (7, 2, 2, 8)),
             other => panic!("unexpected msg: {other:?}"),
         }
-
         send_client_msg(
             &cli,
             DisplayClientMsg::Key {
@@ -793,22 +653,8 @@ mod tests {
 
     #[test]
     fn display_server_passes_multiplane_dmabuf_with_crop_and_damage() {
-        let tmp = tempfile::tempdir().unwrap();
-        let sock = tmp.path().join("display-3d.sock");
-
-        let (_kbd, kbd_h) = VirtioInput::new(VirtioInputKind::Keyboard).unwrap();
-        let (_tab, tab_h) = VirtioInput::new(VirtioInputKind::Tablet).unwrap();
-        let (_ms, ms_h) = VirtioInput::new(VirtioInputKind::Mouse).unwrap();
-        let mux = VirtioInputMux::new(kbd_h, tab_h, ms_h);
-
-        let surface = Arc::new(FrameSurface::new(1280, 720));
-        let (_gpu, gpu_h) = VirtioGpu::new_with_handle(1280, 720, surface, None);
-        let (_srv, sink) = DisplayServer::start(sock.clone(), (1280, 720), mux, gpu_h).unwrap();
-
-        let cli = connect_display_socket(&sock).unwrap();
-        let fourcc = u32::from_le_bytes(*b"XR24");
-        let modifier = 0x0100_0000_0000_0001u64;
-
+        let (_tmp, _srv, sink, cli) = start_test_server((1280, 720));
+        let (fourcc, modifier) = (u32::from_le_bytes(*b"XR24"), 0x0100_0000_0000_0001u64);
         sink(GpuDisplayEvent::ScanoutDmaBuf(ScanoutDmaBuf {
             generation: 42,
             width: 1920,
@@ -819,53 +665,42 @@ mod tests {
             y0_top: true,
             planes: vec![
                 DmaBufPlane {
-                    fd: test_memfd(c"plane0"),
+                    fd: test_memfd(c"p0"),
                     offset: 64,
                     stride: 7680,
                 },
                 DmaBufPlane {
-                    fd: test_memfd(c"plane1"),
+                    fd: test_memfd(c"p1"),
                     offset: 16384,
                     stride: 1920,
                 },
             ],
         }));
-        sink(GpuDisplayEvent::Damage(DamageRect {
+        let dmg = DamageRect {
             x: 10,
             y: 20,
             width: 300,
             height: 200,
-        }));
+        };
+        sink(GpuDisplayEvent::Damage(dmg));
 
         match recv_server_msg(&cli).unwrap().unwrap() {
             DisplayServerMsg::ScanoutDmaBuf(sc) => {
-                assert_eq!(sc.generation, 42);
-                assert_eq!((sc.width, sc.height), (1920, 1120));
-                assert_eq!(sc.crop, Some([8, 16, 1900, 1080]));
                 assert_eq!(
-                    (sc.fourcc, sc.modifier, sc.y0_top),
-                    (fourcc, modifier, true)
+                    (sc.generation, sc.width, sc.height, sc.crop),
+                    (42, 1920, 1120, Some([8, 16, 1900, 1080]))
                 );
-                assert_eq!(sc.planes.len(), 2);
+                assert_eq!(
+                    (sc.fourcc, sc.modifier, sc.y0_top, sc.planes.len()),
+                    (fourcc, modifier, true, 2)
+                );
                 assert_eq!((sc.planes[0].offset, sc.planes[0].stride), (64, 7680));
                 assert_eq!((sc.planes[1].offset, sc.planes[1].stride), (16384, 1920));
             }
             other => panic!("expected ScanoutDmaBuf, got {other:?}"),
         }
-
-        match recv_server_msg(&cli).unwrap().unwrap() {
-            DisplayServerMsg::Damage(rect) => {
-                assert_eq!(
-                    rect,
-                    DamageRect {
-                        x: 10,
-                        y: 20,
-                        width: 300,
-                        height: 200
-                    }
-                );
-            }
-            other => panic!("expected Damage, got {other:?}"),
-        }
+        assert!(
+            matches!(recv_server_msg(&cli).unwrap().unwrap(), DisplayServerMsg::Damage(r) if r == dmg)
+        );
     }
 }

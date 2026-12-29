@@ -1,9 +1,4 @@
 //! Copy-on-Write (CoW) VM Checkpoint & Rewind engine for deterministic OS-dev profiles.
-//!
-//! Uses KVM dirty-page tracking (`KVM_MEM_LOG_DIRTY_PAGES` + `KVM_GET_DIRTY_LOG`)
-//! combined with `GuestMemory` userspace DMA dirty tracking to record sparse
-//! memory epochs, paired with Linux `FICLONE` reflinks for O(1) disk snapshots
-//! and full platform/PCI/virtqueue/interrupt state capture.
 
 #![allow(
     unsafe_code,
@@ -25,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VmmError};
 use crate::firmware::{AcpiPmSnapshot, CmosSnapshot};
-use crate::kvm::{SmmController, map_kvm_err};
+use crate::kvm::{KvmResultExt, SmmController};
 use crate::memory::GuestMemory;
 use crate::pci::PciDeviceSnapshot;
 use crate::pflash::PflashSnapshot;
@@ -34,36 +29,30 @@ use crate::virtio::blk::DiskCheckpointHandle;
 
 const PAGE_SIZE: usize = 4096;
 
-/// Architectural x86_64 MSRs preserved across checkpoint / rewind.
 const SAVED_MSR_INDICES: &[u32] = &[
-    0x0000_0010, // IA32_TSC
-    0x0000_0174, // IA32_SYSENTER_CS
-    0x0000_0175, // IA32_SYSENTER_ESP
-    0x0000_0176, // IA32_SYSENTER_EIP
-    0x0000_01a0, // IA32_MISC_ENABLE
-    0x0000_0277, // IA32_PAT
-    0xc000_0080, // IA32_EFER
-    0xc000_0081, // IA32_STAR
-    0xc000_0082, // IA32_LSTAR
-    0xc000_0083, // IA32_CSTAR
-    0xc000_0084, // IA32_FMASK
-    0xc000_0100, // IA32_FS_BASE
-    0xc000_0101, // IA32_GS_BASE
-    0xc000_0102, // IA32_KERNEL_GS_BASE
-    0xc000_0103, // IA32_TSC_AUX
+    0x0010,
+    0x0174,
+    0x0175,
+    0x0176,
+    0x01a0,
+    0x0277,
+    0xc000_0080,
+    0xc000_0081,
+    0xc000_0082,
+    0xc000_0083,
+    0xc000_0084,
+    0xc000_0100,
+    0xc000_0101,
+    0xc000_0102,
+    0xc000_0103,
 ];
 
-/// First-class checkpoint/rewind capability classification for every device and subsystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotSupport {
-    /// Complete state is captured and restored deterministically.
     Full,
-    /// Host state can be cleanly reconstructed/reconciled on rewind.
     Reconstructible,
-    /// State lives in an external process (`passt`, `virtiofsd`, `swtpm`, kernel `vhost-vsock`).
     ExternalState,
-    /// Cannot be deterministically reconstructed (e.g., live 3D Vulkan/Virgl GPU contexts).
     Unsupported,
 }
 
@@ -73,7 +62,6 @@ impl SnapshotSupport {
     }
 }
 
-/// Public metadata for a stored VM checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointInfo {
     pub name: String,
@@ -84,7 +72,6 @@ pub struct CheckpointInfo {
     pub elapsed_us: u64,
 }
 
-/// Result returned after rewinding a VM to a named checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewindReport {
     pub name: String,
@@ -93,8 +80,6 @@ pub struct RewindReport {
     pub elapsed_us: u64,
 }
 
-/// Distinguishes pre-mutation validation errors (safe to resume) from post-mutation
-/// failures (VM must transition to `Failed` and never resume partially restored state).
 pub enum RewindError {
     PreMutation(VmmError),
     FatalPartialRestore(VmmError),
@@ -106,13 +91,11 @@ impl RewindError {
             Self::PreMutation(e) | Self::FatalPartialRestore(e) => e,
         }
     }
-
     pub fn is_fatal(&self) -> bool {
         matches!(self, Self::FatalPartialRestore(_))
     }
 }
 
-/// Complete architectural state of a single x86_64 KVM vCPU.
 #[derive(Clone)]
 pub struct VcpuSnapshot {
     pub id: u32,
@@ -129,25 +112,6 @@ pub struct VcpuSnapshot {
 
 impl VcpuSnapshot {
     pub fn capture(vcpu: &VcpuFd, id: u32) -> Result<Self> {
-        let regs = vcpu
-            .get_regs()
-            .map_err(|e| map_kvm_err("KVM_GET_REGS", e))?;
-        let sregs = vcpu
-            .get_sregs()
-            .map_err(|e| map_kvm_err("KVM_GET_SREGS", e))?;
-        let fpu = vcpu.get_fpu().map_err(|e| map_kvm_err("KVM_GET_FPU", e))?;
-        let xsave_region = vcpu.get_xsave().ok().map(|x| Box::new(x.region));
-        let lapic = vcpu
-            .get_lapic()
-            .map_err(|e| map_kvm_err("KVM_GET_LAPIC", e))?;
-        let mp_state = vcpu
-            .get_mp_state()
-            .map_err(|e| map_kvm_err("KVM_GET_MP_STATE", e))?;
-        let vcpu_events = vcpu
-            .get_vcpu_events()
-            .map_err(|e| map_kvm_err("KVM_GET_VCPU_EVENTS", e))?;
-        let xcrs = vcpu.get_xcrs().ok();
-
         let entries: Vec<kvm_msr_entry> = SAVED_MSR_INDICES
             .iter()
             .map(|&index| kvm_msr_entry {
@@ -157,61 +121,47 @@ impl VcpuSnapshot {
             .collect();
         let mut msrs_out = Vec::new();
         if let Ok(mut msrs) = Msrs::from_entries(&entries) {
-            let n = vcpu
-                .get_msrs(&mut msrs)
-                .map_err(|e| map_kvm_err("KVM_GET_MSRS", e))?;
+            let n = vcpu.get_msrs(&mut msrs).kvm("KVM_GET_MSRS")?;
             let slice = msrs.as_slice();
             msrs_out.extend_from_slice(&slice[..n.min(slice.len())]);
         }
-
         Ok(Self {
             id,
-            regs,
-            sregs,
-            fpu,
-            xsave_region,
-            lapic,
-            mp_state,
-            vcpu_events,
-            xcrs,
+            regs: vcpu.get_regs().kvm("KVM_GET_REGS")?,
+            sregs: vcpu.get_sregs().kvm("KVM_GET_SREGS")?,
+            fpu: vcpu.get_fpu().kvm("KVM_GET_FPU")?,
+            xsave_region: vcpu.get_xsave().ok().map(|x| Box::new(x.region)),
+            lapic: vcpu.get_lapic().kvm("KVM_GET_LAPIC")?,
+            mp_state: vcpu.get_mp_state().kvm("KVM_GET_MP_STATE")?,
+            vcpu_events: vcpu.get_vcpu_events().kvm("KVM_GET_VCPU_EVENTS")?,
+            xcrs: vcpu.get_xcrs().ok(),
             msrs: msrs_out,
         })
     }
 
     pub fn restore(&self, vcpu: &VcpuFd) -> Result<()> {
-        vcpu.set_sregs(&self.sregs)
-            .map_err(|e| map_kvm_err("KVM_SET_SREGS", e))?;
-        vcpu.set_regs(&self.regs)
-            .map_err(|e| map_kvm_err("KVM_SET_REGS", e))?;
-        vcpu.set_fpu(&self.fpu)
-            .map_err(|e| map_kvm_err("KVM_SET_FPU", e))?;
+        vcpu.set_sregs(&self.sregs).kvm("KVM_SET_SREGS")?;
+        vcpu.set_regs(&self.regs).kvm("KVM_SET_REGS")?;
+        vcpu.set_fpu(&self.fpu).kvm("KVM_SET_FPU")?;
         if let Some(region) = &self.xsave_region {
             let xsave = kvm_xsave {
                 region: **region,
                 ..Default::default()
             };
             // SAFETY: `xsave` was captured directly from `vcpu.get_xsave()`.
-            unsafe {
-                vcpu.set_xsave(&xsave)
-                    .map_err(|e| map_kvm_err("KVM_SET_XSAVE", e))?;
-            }
+            unsafe { vcpu.set_xsave(&xsave).kvm("KVM_SET_XSAVE")? };
         }
-        vcpu.set_lapic(&self.lapic)
-            .map_err(|e| map_kvm_err("KVM_SET_LAPIC", e))?;
-        vcpu.set_mp_state(self.mp_state)
-            .map_err(|e| map_kvm_err("KVM_SET_MP_STATE", e))?;
+        vcpu.set_lapic(&self.lapic).kvm("KVM_SET_LAPIC")?;
+        vcpu.set_mp_state(self.mp_state).kvm("KVM_SET_MP_STATE")?;
         vcpu.set_vcpu_events(&self.vcpu_events)
-            .map_err(|e| map_kvm_err("KVM_SET_VCPU_EVENTS", e))?;
+            .kvm("KVM_SET_VCPU_EVENTS")?;
         if let Some(xcrs) = &self.xcrs {
-            vcpu.set_xcrs(xcrs)
-                .map_err(|e| map_kvm_err("KVM_SET_XCRS", e))?;
+            vcpu.set_xcrs(xcrs).kvm("KVM_SET_XCRS")?;
         }
         if !self.msrs.is_empty() {
             let msrs = Msrs::from_entries(&self.msrs)
                 .map_err(|_| VmmError::Config("failed to allocate KVM MSRs buffer".into()))?;
-            let written = vcpu
-                .set_msrs(&msrs)
-                .map_err(|e| map_kvm_err("KVM_SET_MSRS", e))?;
+            let written = vcpu.set_msrs(&msrs).kvm("KVM_SET_MSRS")?;
             if written != self.msrs.len() {
                 return Err(VmmError::Config(format!(
                     "KVM_SET_MSRS restored {written}/{} MSRs",
@@ -223,59 +173,49 @@ impl VcpuSnapshot {
     }
 }
 
-/// Snapshot of KVM in-kernel platform devices (PIC, IOAPIC, PIT2, KVM clock).
 #[derive(Clone)]
 pub struct VmDeviceSnapshot {
-    pic_master: Option<kvm_irqchip>,
-    pic_slave: Option<kvm_irqchip>,
-    ioapic: Option<kvm_irqchip>,
+    irqchips: [Option<kvm_irqchip>; 3],
     pit2: Option<kvm_pit_state2>,
     clock: Option<kvm_clock_data>,
 }
 
 impl VmDeviceSnapshot {
     pub fn capture(vm: &VmFd) -> Self {
-        let get_chip = |chip_id: u32| {
+        let ids = [
+            KVM_IRQCHIP_PIC_MASTER,
+            KVM_IRQCHIP_PIC_SLAVE,
+            KVM_IRQCHIP_IOAPIC,
+        ];
+        let irqchips = ids.map(|chip_id| {
             let mut chip = kvm_irqchip {
                 chip_id,
                 ..Default::default()
             };
             vm.get_irqchip(&mut chip).ok().map(|()| chip)
-        };
+        });
         Self {
-            pic_master: get_chip(KVM_IRQCHIP_PIC_MASTER),
-            pic_slave: get_chip(KVM_IRQCHIP_PIC_SLAVE),
-            ioapic: get_chip(KVM_IRQCHIP_IOAPIC),
+            irqchips,
             pit2: vm.get_pit2().ok(),
             clock: vm.get_clock().ok(),
         }
     }
 
     pub fn restore(&self, vm: &VmFd) -> Result<()> {
-        for (chip, name) in [
-            (&self.pic_master, "KVM_SET_IRQCHIP(pic_master)"),
-            (&self.pic_slave, "KVM_SET_IRQCHIP(pic_slave)"),
-            (&self.ioapic, "KVM_SET_IRQCHIP(ioapic)"),
-        ] {
-            if let Some(c) = chip {
-                vm.set_irqchip(c).map_err(|e| map_kvm_err(name, e))?;
-            }
+        for chip in self.irqchips.iter().flatten() {
+            vm.set_irqchip(chip).kvm("KVM_SET_IRQCHIP")?;
         }
         if let Some(pit) = &self.pit2 {
-            vm.set_pit2(pit)
-                .map_err(|e| map_kvm_err("KVM_SET_PIT2", e))?;
+            vm.set_pit2(pit).kvm("KVM_SET_PIT2")?;
         }
-        if let Some(clock) = &self.clock {
-            let mut clk = *clock;
+        if let Some(mut clk) = self.clock {
             clk.flags = 0;
-            vm.set_clock(&clk)
-                .map_err(|e| map_kvm_err("KVM_SET_CLOCK", e))?;
+            vm.set_clock(&clk).kvm("KVM_SET_CLOCK")?;
         }
         Ok(())
     }
 }
 
-/// Snapshot of all userspace platform, PCI, virtqueue, and interrupt state.
 #[derive(Clone)]
 pub struct PlatformStateSnapshot {
     pub serial: SerialSnapshot,
@@ -286,8 +226,6 @@ pub struct PlatformStateSnapshot {
     pub pci_devices: Vec<PciDeviceSnapshot>,
 }
 
-/// Quiesced platform references passed to [`CheckpointEngine`] while all vCPUs and local
-/// device workers are parked.
 pub struct QuiescedVm<'a> {
     pub vm: &'a VmFd,
     pub mem: &'a GuestMemory,
@@ -306,7 +244,6 @@ struct MemoryEpoch {
     disk_snapshots: Vec<(usize, PathBuf)>,
 }
 
-/// Tracks KVM dirty-page epochs, userspace DMA dirty pages, and CoW `FICLONE` disk snapshots.
 pub struct CheckpointEngine {
     snapshot_dir: PathBuf,
     dirty_logging_enabled: bool,
@@ -347,7 +284,6 @@ impl CheckpointEngine {
             .collect()
     }
 
-    /// Creates a named checkpoint while all vCPUs and local device workers are quiesced.
     pub fn create_checkpoint(
         &mut self,
         name: &str,
@@ -367,10 +303,8 @@ impl CheckpointEngine {
             )));
         }
         verify_disks_drained(ctx.disks)?;
-
         let start = Instant::now();
 
-        // 1. Snapshot writable disks FIRST so any disk error leaves memory dirty tracking intact.
         let mut disk_snapshots = Vec::with_capacity(ctx.disks.len());
         if !ctx.disks.is_empty() {
             let cp_dir = self.snapshot_dir.join(name);
@@ -385,10 +319,8 @@ impl CheckpointEngine {
                 disk_snapshots.push((idx, dst));
             }
         }
-
         let kvm_devices = VmDeviceSnapshot::capture(ctx.vm);
 
-        // 2. Snapshot memory using sparse base + KVM & userspace dirty-page incremental deltas.
         let mut delta_pages = HashMap::new();
         let saved_pages = if !self.dirty_logging_enabled {
             if let Err(err) = set_dirty_logging_flags(ctx.vm, ctx.mem, ctx.smm, true) {
@@ -416,10 +348,10 @@ impl CheckpointEngine {
             if let Some(active_idx) = self.active_epoch_idx
                 && active_idx + 1 < self.epochs.len()
             {
-                let mut overridden = HashSet::new();
-                for ep in &self.epochs[active_idx + 1..] {
-                    overridden.extend(ep.delta_pages.keys().copied());
-                }
+                let overridden: HashSet<u64> = self.epochs[active_idx + 1..]
+                    .iter()
+                    .flat_map(|ep| ep.delta_pages.keys().copied())
+                    .collect();
                 for gpa in overridden {
                     if let std::collections::hash_map::Entry::Vacant(e) = delta_pages.entry(gpa) {
                         ctx.mem.read_slice(gpa, &mut page_buf)?;
@@ -434,7 +366,6 @@ impl CheckpointEngine {
         let created_epoch_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
-
         let info = CheckpointInfo {
             name: name.to_owned(),
             created_epoch_ms,
@@ -443,7 +374,6 @@ impl CheckpointEngine {
             disk_snapshots: disk_snapshots.len(),
             elapsed_us,
         };
-
         self.epochs.push(MemoryEpoch {
             name: name.to_owned(),
             created_epoch_ms,
@@ -458,11 +388,6 @@ impl CheckpointEngine {
         Ok(info)
     }
 
-    /// Rewinds guest RAM, disks, platform/PCI devices, and KVM devices back to `name`.
-    ///
-    /// Validates all preconditions before mutating any state. Any failure after mutation
-    /// begins returns [`RewindError::FatalPartialRestore`] so the caller halts the VM
-    /// instead of resuming inconsistent state.
     pub fn rewind_to(
         &mut self,
         name: &str,
@@ -476,10 +401,7 @@ impl CheckpointEngine {
             .ok_or_else(|| {
                 RewindError::PreMutation(VmmError::Config(format!("checkpoint '{name}' not found")))
             })?;
-
         verify_disks_drained(ctx.disks).map_err(RewindError::PreMutation)?;
-
-        // Pre-validate every disk snapshot file exists before mutating anything.
         for &(disk_idx, ref snap_path) in &self.epochs[target_idx].disk_snapshots {
             if ctx.disks.get(disk_idx).is_none() || !snap_path.is_file() {
                 return Err(RewindError::PreMutation(VmmError::Config(format!(
@@ -490,8 +412,6 @@ impl CheckpointEngine {
         }
 
         let start = Instant::now();
-
-        // Collect all pages needing restoration before mutating RAM or disks.
         let mut pages_to_restore: HashSet<u64> = if self.dirty_logging_enabled {
             collect_all_dirty_gpas(ctx.vm, ctx.mem, ctx.smm)
                 .map_err(RewindError::PreMutation)?
@@ -501,22 +421,15 @@ impl CheckpointEngine {
             HashSet::new()
         };
         pages_to_restore.extend(self.pending_reconcile_pages.iter().copied());
-
         let active_idx = self.active_epoch_idx.unwrap_or(self.epochs.len() - 1);
-        let (lo, hi) = if target_idx < active_idx {
-            (target_idx + 1, active_idx)
-        } else if target_idx > active_idx {
-            (active_idx + 1, target_idx)
-        } else {
-            (1, 0)
-        };
+        let (lo, hi) = (target_idx.min(active_idx) + 1, target_idx.max(active_idx));
         if lo <= hi {
             for ep in &self.epochs[lo..=hi] {
                 pages_to_restore.extend(ep.delta_pages.keys().copied());
             }
         }
 
-        // --- Point of no return: mutations begin ---
+        // Point of no return: mutations begin.
         let mut restored_disks = 0usize;
         for &(disk_idx, ref snap_path) in &self.epochs[target_idx].disk_snapshots {
             ctx.disks[disk_idx]
@@ -524,19 +437,17 @@ impl CheckpointEngine {
                 .map_err(RewindError::FatalPartialRestore)?;
             restored_disks += 1;
         }
-
         let zero_page = [0u8; PAGE_SIZE];
         let mut restored_pages = 0usize;
         for gpa in pages_to_restore {
-            let page_data = self
+            let data = self
                 .lookup_page_at_epoch(target_idx, gpa)
                 .unwrap_or(&zero_page);
             ctx.mem
-                .write_slice_untracked(gpa, page_data)
+                .write_slice_untracked(gpa, data)
                 .map_err(RewindError::FatalPartialRestore)?;
             restored_pages += 1;
         }
-
         restore_platform(&self.epochs[target_idx].platform)
             .map_err(RewindError::FatalPartialRestore)?;
         self.epochs[target_idx]
@@ -547,7 +458,6 @@ impl CheckpointEngine {
         self.pending_reconcile_pages.clear();
         let vcpus = self.epochs[target_idx].vcpus.clone();
         self.active_epoch_idx = Some(target_idx);
-
         Ok((
             RewindReport {
                 name: name.to_owned(),
@@ -563,8 +473,9 @@ impl CheckpointEngine {
         let Some(idx) = self.epochs.iter().position(|e| e.name == name) else {
             return Ok(false);
         };
-        if self.epochs.len() == 1 {
-            let ep = self.epochs.remove(0);
+        let removed = self.epochs.remove(idx);
+        cleanup_disk_snapshots(&removed.disk_snapshots);
+        if self.epochs.is_empty() {
             self.base_pages.clear();
             self.pending_reconcile_pages.clear();
             self.active_epoch_idx = None;
@@ -573,46 +484,37 @@ impl CheckpointEngine {
                 ctx.mem.set_userspace_dirty_tracking(false);
                 self.dirty_logging_enabled = false;
             }
-            cleanup_disk_snapshots(&ep.disk_snapshots);
             return Ok(true);
         }
-
-        let removed = self.epochs.remove(idx);
-        cleanup_disk_snapshots(&removed.disk_snapshots);
         if self.active_epoch_idx == Some(idx) {
             self.pending_reconcile_pages
                 .extend(removed.delta_pages.keys().copied());
         }
-
         if idx == 0 {
-            for (gpa, page) in self.epochs[0].delta_pages.drain() {
-                self.base_pages.insert(gpa, page);
-            }
+            self.base_pages.extend(self.epochs[0].delta_pages.drain());
         } else if idx < self.epochs.len() {
-            let next = &mut self.epochs[idx];
             for (gpa, page) in removed.delta_pages {
-                next.delta_pages.entry(gpa).or_insert(page);
+                self.epochs[idx].delta_pages.entry(gpa).or_insert(page);
             }
         }
-        if let Some(active) = self.active_epoch_idx {
-            self.active_epoch_idx = if active == idx {
-                Some(idx.saturating_sub(1).min(self.epochs.len() - 1))
-            } else if active > idx {
-                Some(active - 1)
+        self.active_epoch_idx = self.active_epoch_idx.map(|a| {
+            if a == idx {
+                idx.saturating_sub(1).min(self.epochs.len() - 1)
+            } else if a > idx {
+                a - 1
             } else {
-                Some(active)
-            };
-        }
+                a
+            }
+        });
         Ok(true)
     }
 
     fn lookup_page_at_epoch(&self, epoch_idx: usize, gpa: u64) -> Option<&[u8; PAGE_SIZE]> {
-        for idx in (0..=epoch_idx).rev() {
-            if let Some(page) = self.epochs[idx].delta_pages.get(&gpa) {
-                return Some(page);
-            }
-        }
-        self.base_pages.get(&gpa).map(AsRef::as_ref)
+        (0..=epoch_idx)
+            .rev()
+            .find_map(|i| self.epochs[i].delta_pages.get(&gpa))
+            .or_else(|| self.base_pages.get(&gpa))
+            .map(AsRef::as_ref)
     }
 
     fn capture_sparse_base_ram(&mut self, mem: &GuestMemory) -> Result<()> {
@@ -626,9 +528,8 @@ impl CheckpointEngine {
         );
         let mut page_buf = [0u8; PAGE_SIZE];
         for (range_gpa, range_len) in ranges {
-            let start_gpa = range_gpa & !(PAGE_SIZE as u64 - 1);
+            let mut gpa = range_gpa & !(PAGE_SIZE as u64 - 1);
             let end_gpa = (range_gpa + range_len).div_ceil(PAGE_SIZE as u64) * (PAGE_SIZE as u64);
-            let mut gpa = start_gpa;
             while gpa < end_gpa {
                 mem.read_slice(gpa, &mut page_buf)?;
                 if !is_zero_page(&page_buf) {
@@ -708,7 +609,7 @@ fn set_dirty_logging_flags(
         // SAFETY: Updating flags on an existing guest RAM slot backed by `mem`.
         unsafe {
             vm.set_user_memory_region(region)
-                .map_err(|e| map_kvm_err("KVM_SET_USER_MEMORY_REGION(dirty_log)", e))?;
+                .kvm("KVM_SET_USER_MEMORY_REGION(dirty_log)")?;
         }
     }
     Ok(())
@@ -723,12 +624,13 @@ fn collect_all_dirty_gpas(
     for (slot, region_gpa, region_size, _) in registered_ram_slots(mem, smm) {
         let bitmap = vm
             .get_dirty_log(slot, region_size as usize)
-            .map_err(|e| map_kvm_err("KVM_GET_DIRTY_LOG", e))?;
+            .kvm("KVM_GET_DIRTY_LOG")?;
         for (word_idx, &word) in bitmap.iter().enumerate() {
             let mut bits = word;
             while bits != 0 {
-                let page_idx = word_idx * 64 + bits.trailing_zeros() as usize;
-                let gpa = region_gpa + (page_idx as u64) * (PAGE_SIZE as u64);
+                let gpa = region_gpa
+                    + ((word_idx * 64 + bits.trailing_zeros() as usize) as u64)
+                        * (PAGE_SIZE as u64);
                 if gpa < region_gpa + region_size {
                     dirty.push(gpa);
                 }

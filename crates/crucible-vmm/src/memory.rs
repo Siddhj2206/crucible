@@ -6,9 +6,10 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
+use parking_lot::Mutex;
 use rustix::fs::{MemfdFlags, SeekFrom, ftruncate, memfd_create, seek};
 use vhost::VhostUserMemoryRegionInfo;
 use vm_memory::{
@@ -19,8 +20,38 @@ use vm_memory::{
 use crate::error::{Result, VmmError};
 pub use crate::layout::{HIGH_RAM_START, PCI_MMIO_HOLE_START};
 
+macro_rules! impl_le_rw {
+    ($ty:ty) => {
+        impl $ty {
+            pub fn write_u16(&self, gpa: u64, val: u16) -> Result<()> {
+                self.write_slice(gpa, &val.to_le_bytes())
+            }
+            pub fn write_u32(&self, gpa: u64, val: u32) -> Result<()> {
+                self.write_slice(gpa, &val.to_le_bytes())
+            }
+            pub fn write_u64(&self, gpa: u64, val: u64) -> Result<()> {
+                self.write_slice(gpa, &val.to_le_bytes())
+            }
+            pub fn read_u16(&self, gpa: u64) -> Result<u16> {
+                let mut b = [0u8; 2];
+                self.read_slice(gpa, &mut b)?;
+                Ok(u16::from_le_bytes(b))
+            }
+            pub fn read_u32(&self, gpa: u64) -> Result<u32> {
+                let mut b = [0u8; 4];
+                self.read_slice(gpa, &mut b)?;
+                Ok(u32::from_le_bytes(b))
+            }
+            pub fn read_u64(&self, gpa: u64) -> Result<u64> {
+                let mut b = [0u8; 8];
+                self.read_slice(gpa, &mut b)?;
+                Ok(u64::from_le_bytes(b))
+            }
+        }
+    };
+}
+
 /// `memfd`-backed guest physical RAM wrapped in `rust-vmm`'s `GuestMemoryMmap`.
-///
 /// Above 2 GiB, the backing `memfd` is split into Low RAM (`0..2 GiB`) and High RAM (`4 GiB..`).
 pub struct GuestMemory {
     fd: OwnedFd,
@@ -32,21 +63,19 @@ pub struct GuestMemory {
 }
 
 impl GuestMemory {
-    /// Allocates `size` bytes of page-aligned, zero-initialized guest RAM backed by a `memfd`.
     pub fn new(size: usize) -> Result<Self> {
         if size == 0 || !size.is_multiple_of(4096) {
             return Err(VmmError::Memory(format!(
                 "guest RAM size ({size}) must be a non-zero multiple of 4096"
             )));
         }
-
         let fd = memfd_create(
             c"crucible-guest-ram",
             MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
         )
-        .map_err(|err| VmmError::Memory(format!("memfd_create failed: {err}")))?;
+        .map_err(|e| VmmError::Memory(format!("memfd_create failed: {e}")))?;
         ftruncate(&fd, size as u64)
-            .map_err(|err| VmmError::Memory(format!("ftruncate({size}) failed: {err}")))?;
+            .map_err(|e| VmmError::Memory(format!("ftruncate({size}) failed: {e}")))?;
 
         let low_size = size.min(PCI_MMIO_HOLE_START as usize);
         let high_size = size.saturating_sub(PCI_MMIO_HOLE_START as usize);
@@ -67,19 +96,17 @@ impl GuestMemory {
         }
 
         let mmap = GuestMemoryMmap::from_ranges_with_files(ranges)
-            .map_err(|err| VmmError::Memory(format!("GuestMemoryMmap init failed: {err}")))?;
-
-        for region in mmap.iter() {
-            // SAFETY: `region` describes a valid `mmap` range.
+            .map_err(|e| VmmError::Memory(format!("GuestMemoryMmap init failed: {e}")))?;
+        for r in mmap.iter() {
+            // SAFETY: `r` describes a valid `mmap` range.
             unsafe {
                 let _ = libc::madvise(
-                    region.as_ptr().cast::<libc::c_void>(),
-                    region.len() as usize,
+                    r.as_ptr().cast::<libc::c_void>(),
+                    r.len() as usize,
                     libc::MADV_HUGEPAGE,
                 );
             }
         }
-
         Ok(Self {
             fd,
             mmap: Arc::new(mmap),
@@ -90,23 +117,17 @@ impl GuestMemory {
         })
     }
 
-    /// Sets the protected TSEG SMRAM size at the top of Low RAM (`0` = unprotected).
     pub fn set_protected_tseg_size(&self, tseg_size: u64) {
-        let clamped = tseg_size.min(self.low_ram_size() as u64);
-        self.protected_tseg_size.store(clamped, Ordering::Release);
+        self.protected_tseg_size
+            .store(tseg_size.min(self.low_ram_size() as u64), Ordering::Release);
     }
 
-    /// Returns the currently protected TSEG SMRAM GPA range `[base, end)`, if active.
     pub fn protected_tseg_range(&self) -> Option<(u64, u64)> {
         let sz = self.protected_tseg_size.load(Ordering::Acquire);
-        if sz == 0 {
-            return None;
-        }
         let low = self.low_ram_size() as u64;
-        Some((low.saturating_sub(sz), low))
+        (sz > 0).then(|| (low.saturating_sub(sz), low))
     }
 
-    /// Creates a restricted device-DMA view over this guest RAM.
     pub fn dma_view(self: &Arc<Self>) -> DmaMemory {
         DmaMemory {
             mem: Arc::clone(self),
@@ -116,30 +137,19 @@ impl GuestMemory {
     pub fn set_userspace_dirty_tracking(&self, enabled: bool) {
         self.track_userspace_dirty.store(enabled, Ordering::Release);
         if !enabled {
-            self.userspace_dirty_pages
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
+            self.userspace_dirty_pages.lock().clear();
         }
     }
 
     pub fn take_userspace_dirty_pages(&self) -> Vec<u64> {
-        self.userspace_dirty_pages
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .collect()
+        self.userspace_dirty_pages.lock().drain().collect()
     }
 
     pub(crate) fn mark_dirty_range(&self, gpa: u64, len: usize) {
         if self.track_userspace_dirty.load(Ordering::Acquire) && len > 0 {
-            let start_page = gpa & !0xfff;
+            let mut p = gpa & !0xfff;
             let end_page = gpa.saturating_add(len as u64 - 1) & !0xfff;
-            let mut set = self
-                .userspace_dirty_pages
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut p = start_page;
+            let mut set = self.userspace_dirty_pages.lock();
             loop {
                 set.insert(p);
                 if p >= end_page {
@@ -153,29 +163,31 @@ impl GuestMemory {
     pub fn write_slice_untracked(&self, gpa: u64, data: &[u8]) -> Result<()> {
         self.mmap
             .write_slice(data, GuestAddress(gpa))
-            .map_err(|err| {
-                VmmError::Memory(format!("write_slice({gpa:#x}, {}): {err}", data.len()))
-            })
+            .map_err(|e| VmmError::Memory(format!("write_slice({gpa:#x}, {}): {e}", data.len())))
     }
 
     pub fn mmap(&self) -> &GuestMemoryMmap {
         &self.mmap
     }
-
     pub fn mmap_arc(&self) -> Arc<GuestMemoryMmap> {
         Arc::clone(&self.mmap)
     }
-
     pub fn size(&self) -> usize {
         self.size
     }
-
     pub fn low_ram_size(&self) -> usize {
         self.size.min(PCI_MMIO_HOLE_START as usize)
     }
-
     pub fn high_ram_size(&self) -> usize {
         self.size.saturating_sub(PCI_MMIO_HOLE_START as usize)
+    }
+    pub fn host_addr(&self) -> u64 {
+        self.mmap
+            .find_region(GuestAddress(0))
+            .map_or(0, |r| r.as_ptr() as u64)
+    }
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
     }
 
     pub fn kvm_regions(&self) -> Vec<(u64, u64, u64)> {
@@ -185,31 +197,23 @@ impl GuestMemory {
             .collect()
     }
 
-    /// Returns allocated `(gpa, len)` extents in the backing `memfd` via `SEEK_DATA`/`SEEK_HOLE`.
     pub fn allocated_data_ranges(&self) -> Vec<(u64, u64)> {
-        let low_size = self.low_ram_size() as u64;
-        let total_size = self.size as u64;
-        let mut out = Vec::new();
-        let mut off = 0u64;
-
+        let (low_size, total_size) = (self.low_ram_size() as u64, self.size as u64);
+        let (mut out, mut off) = (Vec::new(), 0u64);
         while off < total_size {
             let data_start = match seek(&self.fd, SeekFrom::Data(off)) {
-                Ok(pos) => pos,
-                Err(rustix::io::Errno::NXIO) => break,
+                Ok(pos) if pos < total_size => pos,
+                Err(rustix::io::Errno::NXIO) | Ok(_) => break,
                 Err(_) => {
                     return self
                         .kvm_regions()
                         .into_iter()
-                        .map(|(gpa, len, _)| (gpa, len))
+                        .map(|(g, l, _)| (g, l))
                         .collect();
                 }
             };
-            if data_start >= total_size {
-                break;
-            }
             let data_end = seek(&self.fd, SeekFrom::Hole(data_start))
-                .map(|pos| pos.min(total_size))
-                .unwrap_or(total_size);
+                .map_or(total_size, |p| p.min(total_size));
             if data_end <= data_start {
                 break;
             }
@@ -217,25 +221,12 @@ impl GuestMemory {
                 out.push((data_start, data_end.min(low_size) - data_start));
             }
             if data_end > low_size {
-                let high_start = data_start.max(low_size);
-                out.push((
-                    HIGH_RAM_START + (high_start - low_size),
-                    data_end - high_start,
-                ));
+                let hs = data_start.max(low_size);
+                out.push((HIGH_RAM_START + (hs - low_size), data_end - hs));
             }
             off = data_end;
         }
         out
-    }
-
-    pub fn host_addr(&self) -> u64 {
-        self.mmap
-            .find_region(GuestAddress(0))
-            .map_or(0, |r| r.as_ptr() as u64)
-    }
-
-    pub fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
     }
 
     pub fn write_slice(&self, gpa: u64, data: &[u8]) -> Result<()> {
@@ -247,34 +238,10 @@ impl GuestMemory {
     pub fn read_slice(&self, gpa: u64, buf: &mut [u8]) -> Result<()> {
         self.mmap
             .read_slice(buf, GuestAddress(gpa))
-            .map_err(|err| VmmError::Memory(format!("read_slice({gpa:#x}, {}): {err}", buf.len())))
-    }
-
-    pub fn write_u16(&self, gpa: u64, val: u16) -> Result<()> {
-        self.write_slice(gpa, &val.to_le_bytes())
-    }
-    pub fn write_u32(&self, gpa: u64, val: u32) -> Result<()> {
-        self.write_slice(gpa, &val.to_le_bytes())
-    }
-    pub fn write_u64(&self, gpa: u64, val: u64) -> Result<()> {
-        self.write_slice(gpa, &val.to_le_bytes())
-    }
-    pub fn read_u16(&self, gpa: u64) -> Result<u16> {
-        let mut b = [0u8; 2];
-        self.read_slice(gpa, &mut b)?;
-        Ok(u16::from_le_bytes(b))
-    }
-    pub fn read_u32(&self, gpa: u64) -> Result<u32> {
-        let mut b = [0u8; 4];
-        self.read_slice(gpa, &mut b)?;
-        Ok(u32::from_le_bytes(b))
-    }
-    pub fn read_u64(&self, gpa: u64) -> Result<u64> {
-        let mut b = [0u8; 8];
-        self.read_slice(gpa, &mut b)?;
-        Ok(u64::from_le_bytes(b))
+            .map_err(|e| VmmError::Memory(format!("read_slice({gpa:#x}, {}): {e}", buf.len())))
     }
 }
+impl_le_rw!(GuestMemory);
 
 /// Restricted device-DMA view over [`GuestMemory`] blocking protected TSEG SMRAM access.
 #[derive(Clone)]
@@ -320,37 +287,12 @@ impl DmaMemory {
         self.mem.write_slice(gpa, data)
     }
 
-    pub fn read_u16(&self, gpa: u64) -> Result<u16> {
-        let mut b = [0u8; 2];
-        self.read_slice(gpa, &mut b)?;
-        Ok(u16::from_le_bytes(b))
-    }
-    pub fn read_u32(&self, gpa: u64) -> Result<u32> {
-        let mut b = [0u8; 4];
-        self.read_slice(gpa, &mut b)?;
-        Ok(u32::from_le_bytes(b))
-    }
-    pub fn read_u64(&self, gpa: u64) -> Result<u64> {
-        let mut b = [0u8; 8];
-        self.read_slice(gpa, &mut b)?;
-        Ok(u64::from_le_bytes(b))
-    }
-    pub fn write_u16(&self, gpa: u64, val: u16) -> Result<()> {
-        self.write_slice(gpa, &val.to_le_bytes())
-    }
-    pub fn write_u32(&self, gpa: u64, val: u32) -> Result<()> {
-        self.write_slice(gpa, &val.to_le_bytes())
-    }
-    pub fn write_u64(&self, gpa: u64, val: u64) -> Result<()> {
-        self.write_slice(gpa, &val.to_le_bytes())
-    }
-
     pub fn get_host_slice(&self, gpa: u64, len: usize) -> Result<VolatileSlice<'_, ()>> {
         self.check_range(gpa, len)?;
         self.mem
             .mmap()
             .get_slice(GuestAddress(gpa), len)
-            .map_err(|err| VmmError::Memory(format!("DMA get_host_slice({gpa:#x}, {len}): {err}")))
+            .map_err(|e| VmmError::Memory(format!("DMA get_host_slice({gpa:#x}, {len}): {e}")))
     }
 
     pub fn get_host_address(&self, gpa: u64, len: usize) -> Result<u64> {
@@ -359,7 +301,7 @@ impl DmaMemory {
             .mmap()
             .get_host_address(GuestAddress(gpa))
             .map(|p| p as u64)
-            .map_err(|err| VmmError::Memory(format!("DMA get_host_address({gpa:#x}): {err}")))
+            .map_err(|e| VmmError::Memory(format!("DMA get_host_address({gpa:#x}): {e}")))
     }
 
     /// Builds `vhost` memory regions excluding any active protected TSEG SMRAM range.
@@ -372,13 +314,11 @@ impl DmaMemory {
             .filter_map(|mut info| {
                 if let Some((tseg_base, tseg_end)) = protected {
                     let start = info.guest_phys_addr;
-                    let end = start.saturating_add(info.memory_size);
-                    if start < tseg_end && end > tseg_base {
-                        let clamped = tseg_base.saturating_sub(start);
-                        if clamped == 0 {
+                    if start < tseg_end && start.saturating_add(info.memory_size) > tseg_base {
+                        info.memory_size = tseg_base.saturating_sub(start);
+                        if info.memory_size == 0 {
                             return None;
                         }
-                        info.memory_size = clamped;
                     }
                 }
                 Some(info)
@@ -389,11 +329,11 @@ impl DmaMemory {
     pub(crate) fn raw_mmap(&self) -> &GuestMemoryMmap {
         self.mem.mmap()
     }
-
     pub(crate) fn mark_dirty_range(&self, gpa: u64, len: usize) {
         self.mem.mark_dirty_range(gpa, len);
     }
 }
+impl_le_rw!(DmaMemory);
 
 #[cfg(test)]
 mod tests {
@@ -403,7 +343,6 @@ mod tests {
     fn dma_memory_blocks_protected_tseg_and_clamps_vhost_regions() {
         let mem = Arc::new(GuestMemory::new(4 * 1024 * 1024).unwrap());
         let dma = mem.dma_view();
-
         assert!(dma.write_u32(0x30_0000, 0xdead_beef).is_ok());
         assert_eq!(dma.read_u32(0x30_0000).unwrap(), 0xdead_beef);
         assert_eq!(dma.vhost_memory_regions()[0].memory_size, 4 * 1024 * 1024);
@@ -417,11 +356,12 @@ mod tests {
 
         assert!(dma.write_u32(0x2f_fff0, 0x42).is_ok());
         assert_eq!(dma.read_u32(0x2f_fff0).unwrap(), 0x42);
-
         let regions = dma.vhost_memory_regions();
         assert_eq!(regions.len(), 1);
-        assert_eq!(regions[0].guest_phys_addr, 0);
-        assert_eq!(regions[0].memory_size, 3 * 1024 * 1024);
+        assert_eq!(
+            (regions[0].guest_phys_addr, regions[0].memory_size),
+            (0, 3 * 1024 * 1024)
+        );
 
         mem.set_protected_tseg_size(0);
         assert_eq!(dma.read_u32(0x30_0000).unwrap(), 0xdead_beef);

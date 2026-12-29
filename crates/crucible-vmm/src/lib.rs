@@ -26,7 +26,7 @@ pub mod virtio;
 pub use checkpoint::{CheckpointInfo, RewindReport, SnapshotSupport};
 pub use cua::{
     ActionBatch, BatchReport, CuaAction, DamageRect, FrameMeta, FrameSurface, InputActuator,
-    MouseButton, PointerCoord, execute_batch,
+    MouseButton, PointerCoord,
 };
 pub use cua_server::{CuaRequest, CuaResponse, CuaServer, ReleaseInputSource};
 pub use error::{Result, VmmError};

@@ -17,11 +17,12 @@ use crate::checkpoint::SnapshotSupport;
 use crate::error::Result;
 use crate::memory::DmaMemory;
 
-pub use queue::{QueueLimits, ValidatedChain, ValidatedDesc, VirtQueue, write_to_descs};
+pub use queue::{
+    QueueLimits, ValidatedChain, ValidatedDesc, VirtQueue, write_slices_to_descs, write_to_descs,
+};
 
 pub const VIRTIO_DEVICE_NET: u32 = 1;
 pub const VIRTIO_DEVICE_BLK: u32 = 2;
-pub const VIRTIO_DEVICE_CONSOLE: u32 = 3;
 pub const VIRTIO_DEVICE_RNG: u32 = 4;
 pub const VIRTIO_DEVICE_SCSI: u32 = 8;
 pub const VIRTIO_DEVICE_GPU: u32 = 16;
@@ -37,12 +38,18 @@ pub const VIRTQ_DESC_F_NEXT: u16 = 1;
 pub const VIRTQ_DESC_F_WRITE: u16 = 2;
 pub const VIRTQ_DESC_F_INDIRECT: u16 = 4;
 
+/// Copies a slice of a device's little-endian config space into `data`, zero-padding OOB reads.
+pub(crate) fn copy_cfg(cfg: &[u8], offset: u64, data: &mut [u8]) {
+    let off = offset as usize;
+    for (i, dst) in data.iter_mut().enumerate() {
+        *dst = cfg.get(off + i).copied().unwrap_or(0);
+    }
+}
+
 /// Signals returned by [`VirtioDevice::poll_host_events`] after handling a host wake.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostEventWake {
-    /// Bitmask of virtqueue indices that need an interrupt (`1 << qidx`).
     pub queue_irqs: u8,
-    /// Set to `true` to bump `config_generation` and fire a config-change IRQ.
     pub config_changed: bool,
 }
 
@@ -89,8 +96,9 @@ pub struct VirtioRng {
 
 impl VirtioRng {
     pub fn new() -> Result<Self> {
-        let urandom = File::open("/dev/urandom")?;
-        Ok(Self { urandom })
+        Ok(Self {
+            urandom: File::open("/dev/urandom")?,
+        })
     }
 }
 
@@ -98,11 +106,9 @@ impl VirtioDevice for VirtioRng {
     fn device_id(&self) -> u32 {
         VIRTIO_DEVICE_RNG
     }
-
     fn queue_max_sizes(&self) -> &[u16] {
         &[64]
     }
-
     fn process_queue(
         &mut self,
         _queue_idx: usize,
@@ -113,8 +119,8 @@ impl VirtioDevice for VirtioRng {
         while let Some(chain) = queue.pop_validated(mem, QueueLimits::CONTROL)? {
             let mut total_written = 0u32;
             for desc in &chain.writable {
-                if desc.len > 0 {
-                    let len = (desc.len as usize).min(4096);
+                let len = (desc.len as usize).min(4096);
+                if len > 0 {
                     let mut buf = vec![0u8; len];
                     self.urandom.read_exact(&mut buf)?;
                     mem.write_slice(desc.addr, &buf)?;

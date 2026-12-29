@@ -1,19 +1,12 @@
 //! Unified modern VirtIO 1.2 PCIe transport (`PciEndpoint`) supporting both
 //! in-process [`VirtioDevice`]s and out-of-process / in-kernel [`VhostBackend`]s.
-//!
-//! Layout inside 64 KiB 64-bit MMIO BAR0 (leaving BAR2 free for 64-bit prefetchable SHM):
-//! - `0x0000..0x1000`: Common Configuration (`VIRTIO_PCI_CAP_COMMON_CFG`)
-//! - `0x1000..0x2000`: Queue Notify (`VIRTIO_PCI_CAP_NOTIFY_CFG`, multiplier = 4)
-//! - `0x2000..0x3000`: ISR Status (`VIRTIO_PCI_CAP_ISR_CFG`)
-//! - `0x3000..0x4000`: Device-Specific Configuration (`VIRTIO_PCI_CAP_DEVICE_CFG`)
-//! - `0x4000..0x5000`: MSI-X Vector Table (16 vectors × 16 bytes)
-//! - `0x5000..0x6000`: MSI-X Pending Bit Array
 
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+use parking_lot::{Condvar, Mutex};
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::EventFd;
 
@@ -22,15 +15,13 @@ use crate::error::Result;
 use crate::kvm::IrqRouter;
 use crate::memory::GuestMemory;
 use crate::pci::{PciDeviceSnapshot, PciEndpoint, PciFunction};
-use crate::virtio::interrupt::{
-    InterruptController, InterruptSnapshot, MSIX_MAX_VECTORS, VIRTIO_MSI_NO_VECTOR,
-};
+use crate::virtio::interrupt::{InterruptController, InterruptSnapshot, MSIX_MAX_VECTORS};
 use crate::virtio::queue::VirtQueueSnapshot;
 use crate::virtio::vhost::VhostBackend;
 use crate::virtio::{VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice};
 
 pub const VIRTIO_PCI_BAR_INDEX: usize = 0;
-pub const VIRTIO_PCI_BAR_SIZE: u64 = 0x10000; // 64 KiB
+pub const VIRTIO_PCI_BAR_SIZE: u64 = 0x10000;
 
 pub(crate) const COMMON_CFG_OFFSET: u32 = 0x0000;
 pub(crate) const COMMON_CFG_LEN: u32 = 0x1000;
@@ -71,14 +62,12 @@ impl VirtioBackend {
             Self::Vhost(v) => v.features(),
         }
     }
-
     fn config_read(&self, offset: u64, data: &mut [u8]) {
         match self {
             Self::Local(d) => d.config_read(offset, data),
             Self::Vhost(v) => v.config_read(offset, data),
         }
     }
-
     fn config_write(&mut self, offset: u64, data: &[u8]) {
         match self {
             Self::Local(d) => d.config_write(offset, data),
@@ -87,15 +76,19 @@ impl VirtioBackend {
     }
 }
 
-/// Serializable snapshot of a [`VirtioPciDevice`]'s transport, queue, and interrupt state.
-#[derive(Clone)]
-pub struct VirtioTransportSnapshot {
+#[derive(Default, Clone)]
+struct CommonCfgRegs {
     device_feature_select: u32,
     driver_feature_select: u32,
     driver_features: u64,
     queue_select: u16,
     device_status: u8,
     config_generation: u8,
+}
+
+#[derive(Clone)]
+pub struct VirtioTransportSnapshot {
+    regs: CommonCfgRegs,
     queues: Vec<VirtQueueSnapshot>,
     intr: InterruptSnapshot,
 }
@@ -104,26 +97,19 @@ struct TransportState {
     backend: VirtioBackend,
     queues: Vec<VirtQueue>,
     intr: InterruptController,
-    device_feature_select: u32,
-    driver_feature_select: u32,
-    driver_features: u64,
-    queue_select: u16,
-    device_status: u8,
-    config_generation: u8,
+    regs: CommonCfgRegs,
     quiesced: bool,
 }
 
 impl TransportState {
     fn features_locked(&self) -> bool {
-        (self.device_status & VIRTIO_STATUS_FEATURES_OK) != 0
+        (self.regs.device_status & VIRTIO_STATUS_FEATURES_OK) != 0
     }
-
     fn driver_ok(&self) -> bool {
-        (self.device_status & VIRTIO_STATUS_DRIVER_OK) != 0
+        (self.regs.device_status & VIRTIO_STATUS_DRIVER_OK) != 0
     }
-
     fn negotiated_features(&self) -> u64 {
-        self.driver_features & self.backend.features()
+        self.regs.driver_features & self.backend.features()
     }
 }
 
@@ -135,7 +121,6 @@ struct RegisteredIoevent {
 struct QueueWorker {
     epoll: Arc<Epoll>,
     stop_evt: EventFd,
-    /// Keeps any vhost fallback `call_fd`s alive and drainable by the worker thread.
     relay_fds: Arc<Mutex<Vec<(usize, EventFd)>>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -149,7 +134,6 @@ impl Drop for QueueWorker {
     }
 }
 
-/// Modern VirtIO 1.2 PCIe endpoint wrapping either a local [`VirtioDevice`] or a [`VhostBackend`].
 pub struct VirtioPciDevice {
     func: PciFunction,
     msix_cap_offset: u8,
@@ -168,15 +152,13 @@ impl Drop for VirtioPciDevice {
         self.resume();
         self.unregister_all_ioevents();
         self.worker = None;
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let VirtioBackend::Vhost(v) = &mut st.backend {
+        if let VirtioBackend::Vhost(v) = &mut self.state.lock().backend {
             v.deactivate(self.irqs.as_ref());
         }
     }
 }
 
 impl VirtioPciDevice {
-    /// Creates a modern VirtIO 1.2 PCIe endpoint for an in-process [`VirtioDevice`].
     pub fn new(
         slot: u8,
         bar_base: u64,
@@ -185,8 +167,7 @@ impl VirtioPciDevice {
         subclass: u8,
         device: Box<dyn VirtioDevice>,
     ) -> Self {
-        let virtio_id = device.device_id() as u16;
-        let sizes = device.queue_max_sizes().to_vec();
+        let (virtio_id, sizes) = (device.device_id() as u16, device.queue_max_sizes().to_vec());
         Self::build(
             slot,
             bar_base,
@@ -199,11 +180,12 @@ impl VirtioPciDevice {
         )
     }
 
-    /// Creates a modern VirtIO 1.2 PCIe endpoint for a [`VhostBackend`].
     pub fn new_vhost(slot: u8, bar_base: u64, irq: u32, backend: VhostBackend) -> Self {
-        let virtio_id = backend.device_id() as u16;
-        let (class, subclass) = backend.pci_class();
-        let sizes = backend.queue_max_sizes().to_vec();
+        let (virtio_id, (class, subclass), sizes) = (
+            backend.device_id() as u16,
+            backend.pci_class(),
+            backend.queue_max_sizes().to_vec(),
+        );
         Self::build(
             slot,
             bar_base,
@@ -218,7 +200,7 @@ impl VirtioPciDevice {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "internal constructor for unified VirtIO PCIe endpoint"
+        reason = "internal unified VirtIO PCIe endpoint constructor"
     )]
     fn build(
         slot: u8,
@@ -234,7 +216,6 @@ impl VirtioPciDevice {
             init_virtio_pci_function(slot, bar_base, irq, class, subclass, virtio_id);
         let queues: Vec<VirtQueue> = queue_sizes.iter().map(|&m| VirtQueue::new(m)).collect();
         let nq = queues.len();
-
         Self {
             func,
             msix_cap_offset,
@@ -244,12 +225,7 @@ impl VirtioPciDevice {
                 backend,
                 queues,
                 intr: InterruptController::new(irq, nq),
-                device_feature_select: 0,
-                driver_feature_select: 0,
-                driver_features: 0,
-                queue_select: 0,
-                device_status: 0,
-                config_generation: 0,
+                regs: CommonCfgRegs::default(),
                 quiesced: false,
             })),
             quiesce_cv: Arc::new(Condvar::new()),
@@ -262,8 +238,6 @@ impl VirtioPciDevice {
         }
     }
 
-    /// Attaches a 64-bit prefetchable Shared Memory BAR (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`)
-    /// and updates `gpa_tracker` whenever the guest/OVMF relocates the BAR.
     pub fn with_shm_bar(
         mut self,
         bar_idx: usize,
@@ -280,7 +254,6 @@ impl VirtioPciDevice {
         self
     }
 
-    /// Returns a lock-free atomic tracker for BAR0's current guest physical base address.
     pub fn bar0_tracker(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.bar0_base)
     }
@@ -289,23 +262,16 @@ impl VirtioPciDevice {
         if self.worker.is_some() {
             return true;
         }
-        let Ok(epoll) = Epoll::new() else {
+        let (Ok(epoll), Ok(stop_evt)) = (Epoll::new(), EventFd::new(libc::EFD_NONBLOCK)) else {
             return false;
         };
         let epoll = Arc::new(epoll);
-        let Ok(stop_evt) = EventFd::new(libc::EFD_NONBLOCK) else {
-            return false;
-        };
         if !epoll_add(&epoll, stop_evt.as_raw_fd(), EPOLL_TOKEN_STOP) {
             return false;
         }
-
-        let (host_wake_fd, extra_poll_fds) = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            match &st.backend {
-                VirtioBackend::Local(d) => (d.host_wake_fd(), d.extra_poll_fds()),
-                VirtioBackend::Vhost(_) => (None, Vec::new()),
-            }
+        let (host_wake_fd, extra_poll_fds) = match &self.state.lock().backend {
+            VirtioBackend::Local(d) => (d.host_wake_fd(), d.extra_poll_fds()),
+            VirtioBackend::Vhost(_) => (None, Vec::new()),
         };
         if let Some(hfd) = host_wake_fd {
             epoll_add(&epoll, hfd, EPOLL_TOKEN_HOST_EVENT);
@@ -314,18 +280,18 @@ impl VirtioPciDevice {
             epoll_add(&epoll, efd, EPOLL_TOKEN_EXTRA_POLL);
         }
 
-        let ep_bg = Arc::clone(&epoll);
-        let state = Arc::clone(&self.state);
-        let quiesce_cv = Arc::clone(&self.quiesce_cv);
-        let ioevents_ref = Arc::clone(&self.ioevents);
+        let (ep_bg, state, quiesce_cv, ioevents_ref, irqs_clone) = (
+            Arc::clone(&epoll),
+            Arc::clone(&self.state),
+            Arc::clone(&self.quiesce_cv),
+            Arc::clone(&self.ioevents),
+            Arc::clone(irqs),
+        );
         let relay_fds = Arc::new(Mutex::new(Vec::<(usize, EventFd)>::new()));
-        let relay_fds_ref = Arc::clone(&relay_fds);
+        let relay_ref = Arc::clone(&relay_fds);
         let dma = mem.dma_view();
-        let irqs_clone = Arc::clone(irqs);
-        let slot = self.func.device;
-
         let handle = thread::Builder::new()
-            .name(format!("virtio-slot-{slot}"))
+            .name(format!("virtio-slot-{}", self.func.device))
             .spawn(move || {
                 let mut events = [EpollEvent::new(EventSet::empty(), 0); 16];
                 loop {
@@ -335,45 +301,40 @@ impl VirtioPciDevice {
                         Err(_) => break,
                     };
                     for ev in &events[..n] {
-                        let token = ev.data();
-                        if token == EPOLL_TOKEN_STOP {
+                        let tok = ev.data();
+                        if tok == EPOLL_TOKEN_STOP {
                             return;
                         }
-                        if (EPOLL_TOKEN_RELAY_BASE..EPOLL_TOKEN_EXTRA_POLL).contains(&token) {
-                            let qidx = (token - EPOLL_TOKEN_RELAY_BASE) as usize;
-                            let drained = {
-                                let guard = relay_fds_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some((_, fd)) = guard.iter().find(|(q, _)| *q == qidx) {
+                        if (EPOLL_TOKEN_RELAY_BASE..EPOLL_TOKEN_EXTRA_POLL).contains(&tok) {
+                            let qidx = (tok - EPOLL_TOKEN_RELAY_BASE) as usize;
+                            let drained = relay_ref
+                                .lock()
+                                .iter()
+                                .find(|(q, _)| *q == qidx)
+                                .is_some_and(|(_, fd)| {
                                     let _ = fd.read();
                                     true
-                                } else {
-                                    false
-                                }
-                            };
+                                });
                             if drained {
-                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.intr.signal_queue(qidx, Some(&irqs_clone));
+                                state.lock().intr.signal_queue(qidx, Some(&irqs_clone));
                             }
                             continue;
                         }
-                        if token == EPOLL_TOKEN_HOST_EVENT || token == EPOLL_TOKEN_EXTRA_POLL {
-                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                            while st.quiesced {
-                                st = quiesce_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                            }
-                            let wake = {
-                                let TransportState {
-                                    backend, queues, ..
-                                } = &mut *st;
-                                match backend {
-                                    VirtioBackend::Local(d) => {
-                                        d.poll_host_events(queues, &dma).unwrap_or_default()
-                                    }
-                                    VirtioBackend::Vhost(_) => continue,
-                                }
+                        let mut st = state.lock();
+                        while st.quiesced {
+                            quiesce_cv.wait(&mut st);
+                        }
+                        if tok == EPOLL_TOKEN_HOST_EVENT || tok == EPOLL_TOKEN_EXTRA_POLL {
+                            let TransportState {
+                                backend, queues, ..
+                            } = &mut *st;
+                            let VirtioBackend::Local(d) = backend else {
+                                continue;
                             };
+                            let wake = d.poll_host_events(queues, &dma).unwrap_or_default();
                             if wake.config_changed {
-                                st.config_generation = st.config_generation.wrapping_add(1);
+                                st.regs.config_generation =
+                                    st.regs.config_generation.wrapping_add(1);
                                 st.intr.signal_config(Some(&irqs_clone));
                             }
                             for qidx in 0..8 {
@@ -381,40 +342,32 @@ impl VirtioPciDevice {
                                     st.intr.signal_queue(qidx, Some(&irqs_clone));
                                 }
                             }
-                            continue;
-                        }
-
-                        let qidx = token as usize;
-                        let still_registered = {
-                            let guard = ioevents_ref.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(Some(reg)) = guard.get(qidx) {
-                                let _ = reg.evt.read();
-                                true
-                            } else {
-                                false
+                        } else {
+                            let qidx = tok as usize;
+                            let active = ioevents_ref
+                                .lock()
+                                .get(qidx)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|reg| {
+                                    let _ = reg.evt.read();
+                                    true
+                                });
+                            if !active {
+                                continue;
                             }
-                        };
-                        if !still_registered {
-                            continue;
-                        }
-                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                        while st.quiesced {
-                            st = quiesce_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                        }
-                        let raised = {
                             let TransportState {
                                 backend, queues, ..
                             } = &mut *st;
-                            match backend {
+                            let raised = match backend {
                                 VirtioBackend::Local(d) => queues
                                     .get_mut(qidx)
                                     .and_then(|q| d.process_queue(qidx, q, &dma).ok())
                                     .unwrap_or(false),
                                 VirtioBackend::Vhost(_) => false,
+                            };
+                            if raised {
+                                st.intr.signal_queue(qidx, Some(&irqs_clone));
                             }
-                        };
-                        if raised {
-                            st.intr.signal_queue(qidx, Some(&irqs_clone));
                         }
                     }
                 }
@@ -436,11 +389,8 @@ impl VirtioPciDevice {
         mem: &Arc<GuestMemory>,
         irqs: &Arc<IrqRouter>,
     ) {
-        {
-            let guard = self.ioevents.lock().unwrap_or_else(|e| e.into_inner());
-            if qidx >= guard.len() || guard[qidx].is_some() {
-                return;
-            }
+        if self.ioevents.lock().get(qidx).is_none_or(Option::is_some) {
+            return;
         }
         let bar_base = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
         if bar_base == 0 || !self.ensure_worker(mem, irqs) {
@@ -462,32 +412,30 @@ impl VirtioPciDevice {
             return;
         }
         self.irqs = Some(Arc::clone(irqs));
-        let mut guard = self.ioevents.lock().unwrap_or_else(|e| e.into_inner());
-        if qidx < guard.len() {
-            guard[qidx] = Some(RegisteredIoevent { mmio_addr, evt });
+        if let Some(slot) = self.ioevents.lock().get_mut(qidx) {
+            *slot = Some(RegisteredIoevent { mmio_addr, evt });
         }
     }
 
     fn register_all_ready_local_ioevents(&mut self, mem: &Arc<GuestMemory>, irqs: &Arc<IrqRouter>) {
-        let ready_indices: Vec<usize> = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ready: Vec<usize> = {
+            let st = self.state.lock();
             if !matches!(st.backend, VirtioBackend::Local(_)) {
                 return;
             }
             st.queues
                 .iter()
                 .enumerate()
-                .filter_map(|(i, q)| q.ready.then_some(i))
+                .filter_map(|(i, q)| q.ready().then_some(i))
                 .collect()
         };
-        for qidx in ready_indices {
+        for qidx in ready {
             self.register_local_ioevent(qidx, mem, irqs);
         }
     }
 
     fn unregister_all_ioevents(&mut self) {
-        let mut guard = self.ioevents.lock().unwrap_or_else(|e| e.into_inner());
-        for slot in guard.iter_mut() {
+        for slot in self.ioevents.lock().iter_mut() {
             if let Some(reg) = slot.take() {
                 if let Some(worker) = &self.worker {
                     let _ = worker.epoll.ctl(
@@ -507,13 +455,13 @@ impl VirtioPciDevice {
         let bar_base = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
         let dma = mem.dma_view();
         let relays = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock();
             let negotiated = st.negotiated_features();
             let TransportState {
                 backend,
                 queues,
                 intr,
-                device_status,
+                regs,
                 ..
             } = &mut *st;
             let VirtioBackend::Vhost(vhost) = backend else {
@@ -529,7 +477,7 @@ impl VirtioPciDevice {
                         "[virtio-pci] slot={} vhost activate failed: {err}",
                         self.func.device
                     );
-                    *device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+                    regs.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
                     return;
                 }
             }
@@ -539,7 +487,7 @@ impl VirtioPciDevice {
             && self.ensure_worker(mem, irqs)
             && let Some(worker) = &mut self.worker
         {
-            let mut guard = worker.relay_fds.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = worker.relay_fds.lock();
             for (qidx, fd) in relays {
                 if epoll_add(
                     &worker.epoll,
@@ -553,46 +501,40 @@ impl VirtioPciDevice {
     }
 
     fn read_common_cfg(st: &TransportState, offset: u64, data: &mut [u8]) {
-        let qidx = usize::from(st.queue_select);
+        let qidx = usize::from(st.regs.queue_select);
         let q = st.queues.get(qidx);
-        let val_u64: u64 = match offset {
-            0x00 => u64::from(st.device_feature_select),
-            0x04 => match st.device_feature_select {
+        let val: u64 = match offset {
+            0x00 => u64::from(st.regs.device_feature_select),
+            0x04 => match st.regs.device_feature_select {
                 0 => st.backend.features() & 0xffff_ffff,
                 1 => st.backend.features() >> 32,
                 _ => 0,
             },
-            0x08 => u64::from(st.driver_feature_select),
-            0x0c => match st.driver_feature_select {
-                0 => st.driver_features & 0xffff_ffff,
-                1 => st.driver_features >> 32,
+            0x08 => u64::from(st.regs.driver_feature_select),
+            0x0c => match st.regs.driver_feature_select {
+                0 => st.regs.driver_features & 0xffff_ffff,
+                1 => st.regs.driver_features >> 32,
                 _ => 0,
             },
-            0x10 => u64::from(st.intr.msix_config_vector),
+            0x10 => u64::from(st.intr.msix_config_vector()),
             0x12 => st.queues.len() as u64,
-            0x14 => u64::from(st.device_status),
-            0x15 => u64::from(st.config_generation),
-            0x16 => u64::from(st.queue_select),
-            0x18 => q.map_or(0, |q| u64::from(q.size)),
-            0x1a => st
-                .intr
-                .queue_msix_vectors
-                .get(qidx)
-                .copied()
-                .map_or(u64::from(VIRTIO_MSI_NO_VECTOR), u64::from),
-            0x1c => q.map_or(0, |q| u64::from(q.ready)),
-            0x1e => u64::from(st.queue_select),
-            0x20 => q.map_or(0, |q| q.desc_addr),
-            0x24 => q.map_or(0, |q| q.desc_addr >> 32),
-            0x28 => q.map_or(0, |q| q.avail_addr),
-            0x2c => q.map_or(0, |q| q.avail_addr >> 32),
-            0x30 => q.map_or(0, |q| q.used_addr),
-            0x34 => q.map_or(0, |q| q.used_addr >> 32),
+            0x14 => u64::from(st.regs.device_status),
+            0x15 => u64::from(st.regs.config_generation),
+            0x16 => u64::from(st.regs.queue_select),
+            0x18 => q.map_or(0, |q| u64::from(q.size())),
+            0x1a => u64::from(st.intr.queue_msix_vector(qidx)),
+            0x1c => q.map_or(0, |q| u64::from(q.ready())),
+            0x1e => u64::from(st.regs.queue_select),
+            0x20 => q.map_or(0, VirtQueue::desc_addr),
+            0x24 => q.map_or(0, |q| q.desc_addr() >> 32),
+            0x28 => q.map_or(0, VirtQueue::avail_addr),
+            0x2c => q.map_or(0, |q| q.avail_addr() >> 32),
+            0x30 => q.map_or(0, VirtQueue::used_addr),
+            0x34 => q.map_or(0, |q| q.used_addr() >> 32),
             _ => 0,
         };
-        let bytes = val_u64.to_le_bytes();
         let n = data.len().min(8);
-        data[..n].copy_from_slice(&bytes[..n]);
+        data[..n].copy_from_slice(&val.to_le_bytes()[..n]);
     }
 
     fn write_common_cfg(
@@ -606,41 +548,33 @@ impl VirtioPciDevice {
         let n = data.len().min(8);
         buf[..n].copy_from_slice(&data[..n]);
         let val = u64::from_le_bytes(buf);
-
-        let mut activated_local_queue = None;
-        let mut became_driver_ok = false;
-        let mut did_reset = false;
+        let (mut activated_local_queue, mut became_driver_ok, mut did_reset) = (None, false, false);
         let is_vhost;
-
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock();
             if let Some(r) = irqs {
                 st.intr.attach_router(r);
             }
             is_vhost = matches!(st.backend, VirtioBackend::Vhost(_));
-            let qidx = usize::from(st.queue_select);
-
+            let qidx = usize::from(st.regs.queue_select);
             match offset {
-                0x00 => st.device_feature_select = val as u32,
-                0x08 => st.driver_feature_select = val as u32,
-                0x0c if !st.features_locked() => match st.driver_feature_select {
-                    0 => {
-                        st.driver_features =
-                            (st.driver_features & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff);
-                    }
-                    1 => {
-                        st.driver_features = (st.driver_features & 0x0000_0000_ffff_ffff)
-                            | ((val & 0xffff_ffff) << 32);
-                    }
-                    _ => {}
-                },
-                0x10 => st.intr.msix_config_vector = val as u16,
+                0x00 => st.regs.device_feature_select = val as u32,
+                0x08 => st.regs.driver_feature_select = val as u32,
+                0x0c if !st.features_locked() && st.regs.driver_feature_select <= 1 => {
+                    st.regs.driver_features = merge_u64_half(
+                        st.regs.driver_features,
+                        val,
+                        st.regs.driver_feature_select == 1,
+                        false,
+                    );
+                }
+                0x10 => st.intr.set_msix_config_vector(val as u16),
                 0x14 => {
                     let mut next = val as u8;
                     if next == 0 {
-                        st.device_status = 0;
-                        st.driver_features = 0;
-                        st.config_generation = 0;
+                        st.regs.device_status = 0;
+                        st.regs.driver_features = 0;
+                        st.regs.config_generation = 0;
                         st.intr.reset();
                         for q in &mut st.queues {
                             q.reset();
@@ -652,38 +586,30 @@ impl VirtioPciDevice {
                         did_reset = true;
                     } else {
                         if (next & VIRTIO_STATUS_FEATURES_OK) != 0
-                            && (st.device_status & VIRTIO_STATUS_FEATURES_OK) == 0
+                            && (st.regs.device_status & VIRTIO_STATUS_FEATURES_OK) == 0
                             && (st.negotiated_features() & VIRTIO_F_VERSION_1) == 0
                         {
-                            // VirtIO 1.2 §2.1.2: reject FEATURES_OK if VERSION_1 wasn't accepted.
                             next &= !VIRTIO_STATUS_FEATURES_OK;
                         }
                         let was_ok = st.driver_ok();
-                        st.device_status = next;
-                        if !was_ok && st.driver_ok() {
-                            became_driver_ok = true;
-                        }
+                        st.regs.device_status = next;
+                        became_driver_ok = !was_ok && st.driver_ok();
                     }
                 }
-                0x16 => st.queue_select = val as u16,
+                0x16 => st.regs.queue_select = val as u16,
                 0x18 if !st.driver_ok() => {
                     if let Some(q) = st.queues.get_mut(qidx)
-                        && !q.ready
+                        && !q.ready()
                     {
                         q.set_size(val as u16);
                     }
                 }
-                0x1a => {
-                    if let Some(v) = st.intr.queue_msix_vectors.get_mut(qidx) {
-                        *v = val as u16;
-                    }
-                }
+                0x1a => st.intr.set_queue_msix_vector(qidx, val as u16),
                 0x1c => {
-                    let ready = (val as u16) != 0;
                     let negotiated = st.negotiated_features();
-                    if ready
+                    if (val as u16) != 0
                         && let Some(q) = st.queues.get_mut(qidx)
-                        && !q.ready
+                        && !q.ready()
                     {
                         q.apply_features(negotiated);
                         q.set_ready(true);
@@ -694,24 +620,13 @@ impl VirtioPciDevice {
                 }
                 0x20 | 0x24 | 0x28 | 0x2c | 0x30 | 0x34 if !st.driver_ok() => {
                     if let Some(q) = st.queues.get_mut(qidx)
-                        && !q.ready
+                        && !q.ready()
                     {
-                        let merge = |cur: u64, hi: bool| -> u64 {
-                            if hi {
-                                (cur & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32)
-                            } else if data.len() == 8 {
-                                val
-                            } else {
-                                (cur & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff)
-                            }
-                        };
-                        match offset {
-                            0x20 => q.set_desc_addr(merge(q.desc_addr, false)),
-                            0x24 => q.set_desc_addr(merge(q.desc_addr, true)),
-                            0x28 => q.set_avail_addr(merge(q.avail_addr, false)),
-                            0x2c => q.set_avail_addr(merge(q.avail_addr, true)),
-                            0x30 => q.set_used_addr(merge(q.used_addr, false)),
-                            0x34 => q.set_used_addr(merge(q.used_addr, true)),
+                        let (hi, full) = ((offset & 4) != 0, data.len() == 8);
+                        match offset & !4 {
+                            0x20 => q.set_desc_addr(merge_u64_half(q.desc_addr(), val, hi, full)),
+                            0x28 => q.set_avail_addr(merge_u64_half(q.avail_addr(), val, hi, full)),
+                            0x30 => q.set_used_addr(merge_u64_half(q.used_addr(), val, hi, full)),
                             _ => {}
                         }
                     }
@@ -719,7 +634,6 @@ impl VirtioPciDevice {
                 _ => {}
             }
         }
-
         if did_reset {
             self.unregister_all_ioevents();
             if is_vhost {
@@ -740,6 +654,20 @@ impl VirtioPciDevice {
     }
 }
 
+fn merge_u64_half(cur: u64, val: u64, hi: bool, full64: bool) -> u64 {
+    if hi {
+        (cur & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32)
+    } else if full64 {
+        val
+    } else {
+        (cur & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff)
+    }
+}
+
+fn is_valid_bar(addr: u64) -> bool {
+    addr != 0 && (addr & 0xffff_0000_0000) != 0xffff_0000_0000
+}
+
 impl PciEndpoint for VirtioPciDevice {
     fn bdf(&self) -> (u8, u8, u8) {
         (self.func.bus, self.func.device, self.func.function)
@@ -753,14 +681,13 @@ impl PciEndpoint for VirtioPciDevice {
         let old_bar = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
         self.func.write_u32(offset, val);
         let new_bar = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
-
         if old_bar != new_bar {
-            let valid_bar = new_bar != 0 && (new_bar & 0xffff_0000_0000) != 0xffff_0000_0000;
+            let valid = is_valid_bar(new_bar);
             self.bar0_base
-                .store(if valid_bar { new_bar } else { 0 }, Ordering::Release);
+                .store(if valid { new_bar } else { 0 }, Ordering::Release);
             self.unregister_all_ioevents();
             let (is_vhost, driver_ok) = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.state.lock();
                 let is_vhost = matches!(st.backend, VirtioBackend::Vhost(_));
                 if let VirtioBackend::Vhost(v) = &mut st.backend {
                     v.deactivate(self.irqs.as_ref());
@@ -770,9 +697,7 @@ impl PciEndpoint for VirtioPciDevice {
             if is_vhost {
                 self.worker = None;
             }
-            // Re-bind ioeventfds / vhost if BAR0 moved to a real (non-probe) address.
-            if valid_bar && let (Some(mem), Some(irqs)) = (self.last_mem.clone(), self.irqs.clone())
-            {
+            if valid && let (Some(mem), Some(irqs)) = (self.last_mem.clone(), self.irqs.clone()) {
                 if is_vhost && driver_ok {
                     self.activate_vhost_if_applicable(&mem, &irqs);
                 } else if !is_vhost {
@@ -780,16 +705,14 @@ impl PciEndpoint for VirtioPciDevice {
                 }
             }
         }
-
         if let Some((shm_idx, tracker)) = &self.shm_bar {
             let shm_addr = self.func.bar64_addr(*shm_idx);
-            if shm_addr != 0 && (shm_addr & 0xffff_0000_0000) != 0xffff_0000_0000 {
+            if is_valid_bar(shm_addr) {
                 tracker.store(shm_addr, Ordering::Release);
             }
         }
-
         let (enabled, func_masked) = self.func.msix_control(self.msix_cap_offset);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock();
         if let Some(irqs) = &self.irqs {
             st.intr.attach_router(irqs);
         }
@@ -802,32 +725,20 @@ impl PciEndpoint for VirtioPciDevice {
             return false;
         }
         let offset = addr - bar_base;
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if offset < u64::from(COMMON_CFG_OFFSET + COMMON_CFG_LEN) {
-            Self::read_common_cfg(&st, offset, data);
-        } else if (u64::from(ISR_CFG_OFFSET)..u64::from(ISR_CFG_OFFSET + ISR_CFG_LEN))
-            .contains(&offset)
-        {
-            data.fill(0);
-            if let Some(first) = data.first_mut() {
-                *first = st.intr.read_isr();
+        let rel = offset & 0xfff;
+        let mut st = self.state.lock();
+        match offset >> 12 {
+            0 => Self::read_common_cfg(&st, rel, data),
+            2 => {
+                data.fill(0);
+                if let Some(first) = data.first_mut() {
+                    *first = st.intr.read_isr();
+                }
             }
-        } else if (u64::from(DEVICE_CFG_OFFSET)..u64::from(DEVICE_CFG_OFFSET + DEVICE_CFG_LEN))
-            .contains(&offset)
-        {
-            st.backend
-                .config_read(offset - u64::from(DEVICE_CFG_OFFSET), data);
-        } else if (u64::from(MSIX_TABLE_OFFSET)..u64::from(MSIX_TABLE_OFFSET + 0x1000))
-            .contains(&offset)
-        {
-            st.intr
-                .read_msix_table(offset - u64::from(MSIX_TABLE_OFFSET), data);
-        } else if (u64::from(MSIX_PBA_OFFSET)..u64::from(MSIX_PBA_OFFSET + 0x1000))
-            .contains(&offset)
-        {
-            st.intr.read_pba(offset - u64::from(MSIX_PBA_OFFSET), data);
-        } else {
-            data.fill(0);
+            3 => st.backend.config_read(rel, data),
+            4 => st.intr.read_msix_table(rel, data),
+            5 => st.intr.read_pba(rel, data),
+            _ => data.fill(0),
         }
         true
     }
@@ -852,62 +763,39 @@ impl PciEndpoint for VirtioPciDevice {
             self.irqs = Some(Arc::clone(r));
         }
         let offset = addr - bar_base;
-        if offset < u64::from(COMMON_CFG_OFFSET + COMMON_CFG_LEN) {
-            self.write_common_cfg(offset, data, mem, irqs);
-            return Ok(true);
-        }
-        if (u64::from(NOTIFY_CFG_OFFSET)..u64::from(NOTIFY_CFG_OFFSET + NOTIFY_CFG_LEN))
-            .contains(&offset)
-        {
-            let rel = offset - u64::from(NOTIFY_CFG_OFFSET);
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let qidx = if data.len() >= 2 {
-                let val = u16::from_le_bytes([data[0], data[1]]) as usize;
-                if val < st.queues.len() {
-                    val
-                } else {
-                    (rel / u64::from(NOTIFY_OFF_MULTIPLIER)) as usize
-                }
-            } else {
-                (rel / u64::from(NOTIFY_OFF_MULTIPLIER)) as usize
-            };
-            let dma = mem.dma_view();
-            let raised = {
+        let rel = offset & 0xfff;
+        match offset >> 12 {
+            0 => self.write_common_cfg(rel, data, mem, irqs),
+            1 => {
+                let mut st = self.state.lock();
+                let qidx = (data.len() >= 2)
+                    .then(|| u16::from_le_bytes([data[0], data[1]]) as usize)
+                    .filter(|&v| v < st.queues.len())
+                    .unwrap_or_else(|| (rel / u64::from(NOTIFY_OFF_MULTIPLIER)) as usize);
+                let dma = mem.dma_view();
                 let TransportState {
                     backend, queues, ..
                 } = &mut *st;
-                match backend {
+                let raised = match backend {
                     VirtioBackend::Local(d) => match queues.get_mut(qidx) {
                         Some(q) => d.process_queue(qidx, q, &dma)?,
                         None => false,
                     },
                     VirtioBackend::Vhost(_) => false,
+                };
+                if raised {
+                    st.intr.signal_queue(qidx, irqs);
                 }
-            };
-            if raised {
-                st.intr.signal_queue(qidx, irqs);
             }
-            return Ok(true);
-        }
-        if (u64::from(DEVICE_CFG_OFFSET)..u64::from(DEVICE_CFG_OFFSET + DEVICE_CFG_LEN))
-            .contains(&offset)
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.backend
-                .config_write(offset - u64::from(DEVICE_CFG_OFFSET), data);
-            return Ok(true);
-        }
-        if (u64::from(MSIX_TABLE_OFFSET)..u64::from(MSIX_TABLE_OFFSET + 0x1000)).contains(&offset) {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.intr
-                .write_msix_table(offset - u64::from(MSIX_TABLE_OFFSET), data, irqs);
+            3 => self.state.lock().backend.config_write(rel, data),
+            4 => self.state.lock().intr.write_msix_table(rel, data, irqs),
+            _ => {}
         }
         Ok(true)
     }
 
     fn snapshot_support(&self) -> (String, SnapshotSupport) {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match &st.backend {
+        match &self.state.lock().backend {
             VirtioBackend::Local(d) => (
                 format!("virtio-id{}-slot{}", d.device_id(), self.func.device),
                 d.snapshot_support(),
@@ -920,28 +808,21 @@ impl PciEndpoint for VirtioPciDevice {
     }
 
     fn quiesce(&mut self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.quiesced = true;
+        self.state.lock().quiesced = true;
     }
 
     fn resume(&mut self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.quiesced = false;
+        self.state.lock().quiesced = false;
         self.quiesce_cv.notify_all();
     }
 
     fn capture_state(&self) -> Option<PciDeviceSnapshot> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock();
         Some(PciDeviceSnapshot {
             bdf: self.bdf(),
             config: self.func.config_snapshot(),
             virtio: Some(VirtioTransportSnapshot {
-                device_feature_select: st.device_feature_select,
-                driver_feature_select: st.driver_feature_select,
-                driver_features: st.driver_features,
-                queue_select: st.queue_select,
-                device_status: st.device_status,
-                config_generation: st.config_generation,
+                regs: st.regs.clone(),
                 queues: st.queues.iter().map(VirtQueue::snapshot).collect(),
                 intr: st.intr.snapshot(),
             }),
@@ -954,29 +835,24 @@ impl PciEndpoint for VirtioPciDevice {
         };
         self.func.restore_config(&snap.config);
         let bar = self.func.bar64_addr(VIRTIO_PCI_BAR_INDEX);
-        let valid_bar = bar != 0 && (bar & 0xffff_0000_0000) != 0xffff_0000_0000;
+        let valid = is_valid_bar(bar);
         self.bar0_base
-            .store(if valid_bar { bar } else { 0 }, Ordering::Release);
+            .store(if valid { bar } else { 0 }, Ordering::Release);
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock();
             if vt.queues.len() != st.queues.len() {
                 return Err(crate::error::VmmError::Config(
                     "virtio queue count mismatch during restore".into(),
                 ));
             }
-            st.device_feature_select = vt.device_feature_select;
-            st.driver_feature_select = vt.driver_feature_select;
-            st.driver_features = vt.driver_features;
-            st.queue_select = vt.queue_select;
-            st.device_status = vt.device_status;
-            st.config_generation = vt.config_generation;
+            st.regs = vt.regs.clone();
             for (q, qsnap) in st.queues.iter_mut().zip(&vt.queues) {
                 q.restore(qsnap)?;
             }
             st.intr.restore(&vt.intr);
         }
         self.unregister_all_ioevents();
-        if valid_bar && let (Some(mem), Some(irqs)) = (self.last_mem.clone(), self.irqs.clone()) {
+        if valid && let (Some(mem), Some(irqs)) = (self.last_mem.clone(), self.irqs.clone()) {
             self.register_all_ready_local_ioevents(&mem, &irqs);
         }
         Ok(())
@@ -1002,9 +878,9 @@ fn init_virtio_pci_function(
     virtio_id: u16,
 ) -> (PciFunction, u8) {
     let mut func = PciFunction::new(0, slot, 0, 0x1af4, 0x1040 + virtio_id);
-    func.set_class(class, subclass, 0x00, 0x01); // Revision 1 = VirtIO 1.0+ modern
+    func.set_class(class, subclass, 0x00, 0x01);
     func.set_subsystem(0x1af4, 0x0040 + virtio_id);
-    func.set_interrupt(irq as u8, 1); // INTA#
+    func.set_interrupt(irq as u8, 1);
     func.set_bar64(VIRTIO_PCI_BAR_INDEX, bar_base, VIRTIO_PCI_BAR_SIZE);
 
     let mut msix_cap = [0u8; 12];
@@ -1017,12 +893,13 @@ fn init_virtio_pci_function(
     let msix_cap_offset = func.add_capability(&msix_cap);
 
     let bar = VIRTIO_PCI_BAR_INDEX as u8;
-    func.add_capability(&build_virtio_cap(
-        VIRTIO_PCI_CAP_COMMON_CFG,
-        bar,
-        COMMON_CFG_OFFSET,
-        COMMON_CFG_LEN,
-    ));
+    for (cfg_type, off, len) in [
+        (VIRTIO_PCI_CAP_COMMON_CFG, COMMON_CFG_OFFSET, COMMON_CFG_LEN),
+        (VIRTIO_PCI_CAP_ISR_CFG, ISR_CFG_OFFSET, ISR_CFG_LEN),
+        (VIRTIO_PCI_CAP_DEVICE_CFG, DEVICE_CFG_OFFSET, DEVICE_CFG_LEN),
+    ] {
+        func.add_capability(&build_virtio_cap(cfg_type, bar, off, len));
+    }
     let mut notify_cap = [0u8; 20];
     notify_cap[..16].copy_from_slice(&build_virtio_cap(
         VIRTIO_PCI_CAP_NOTIFY_CFG,
@@ -1033,28 +910,12 @@ fn init_virtio_pci_function(
     notify_cap[2] = 20;
     notify_cap[16..20].copy_from_slice(&NOTIFY_OFF_MULTIPLIER.to_le_bytes());
     func.add_capability(&notify_cap);
-    func.add_capability(&build_virtio_cap(
-        VIRTIO_PCI_CAP_ISR_CFG,
-        bar,
-        ISR_CFG_OFFSET,
-        ISR_CFG_LEN,
-    ));
-    func.add_capability(&build_virtio_cap(
-        VIRTIO_PCI_CAP_DEVICE_CFG,
-        bar,
-        DEVICE_CFG_OFFSET,
-        DEVICE_CFG_LEN,
-    ));
-
     (func, msix_cap_offset)
 }
 
 fn build_virtio_cap(cfg_type: u8, bar: u8, offset: u32, length: u32) -> [u8; 16] {
     let mut cap = [0u8; 16];
-    cap[0] = 0x09;
-    cap[2] = 16;
-    cap[3] = cfg_type;
-    cap[4] = bar;
+    (cap[0], cap[2], cap[3], cap[4]) = (0x09, 16, cfg_type, bar);
     cap[8..12].copy_from_slice(&offset.to_le_bytes());
     cap[12..16].copy_from_slice(&length.to_le_bytes());
     cap
@@ -1062,11 +923,8 @@ fn build_virtio_cap(cfg_type: u8, bar: u8, offset: u32, length: u32) -> [u8; 16]
 
 fn build_virtio_shm_cap(bar: u8, shmid: u8, offset: u64, length: u64) -> [u8; 24] {
     let mut cap = [0u8; 24];
-    cap[0] = 0x09;
-    cap[2] = 24;
-    cap[3] = VIRTIO_PCI_CAP_SHARED_MEMORY_CFG;
-    cap[4] = bar;
-    cap[5] = shmid;
+    (cap[0], cap[2], cap[3], cap[4], cap[5]) =
+        (0x09, 24, VIRTIO_PCI_CAP_SHARED_MEMORY_CFG, bar, shmid);
     cap[8..12].copy_from_slice(&(offset as u32).to_le_bytes());
     cap[12..16].copy_from_slice(&(length as u32).to_le_bytes());
     cap[16..20].copy_from_slice(&((offset >> 32) as u32).to_le_bytes());
@@ -1080,19 +938,13 @@ mod tests {
     use crate::memory::DmaMemory;
     use crate::virtio::VIRTIO_DEVICE_RNG;
 
-    struct DummyDevice {
-        resets: usize,
-    }
-
+    struct DummyDevice;
     impl VirtioDevice for DummyDevice {
         fn device_id(&self) -> u32 {
             VIRTIO_DEVICE_RNG
         }
         fn queue_max_sizes(&self) -> &[u16] {
             &[64]
-        }
-        fn reset(&mut self) {
-            self.resets += 1;
         }
         fn process_queue(&mut self, _: usize, _: &mut VirtQueue, _: &DmaMemory) -> Result<bool> {
             Ok(false)
@@ -1103,16 +955,13 @@ mod tests {
     fn virtio_1_2_status_machine_enforces_features_and_immutability() {
         let bar = 0x8000_0000;
         let mem = Arc::new(GuestMemory::new(2 * 1024 * 1024).unwrap());
-        let mut dev =
-            VirtioPciDevice::new(3, bar, 10, 0x00, 0xff, Box::new(DummyDevice { resets: 0 }));
-
-        // Setting FEATURES_OK without VIRTIO_F_VERSION_1 must clear FEATURES_OK.
-        dev.mmio_write(bar + 0x14, &[0x0b], &mem, None).unwrap();
+        let mut dev = VirtioPciDevice::new(3, bar, 10, 0x00, 0xff, Box::new(DummyDevice));
         let mut status = [0u8; 1];
+
+        dev.mmio_write(bar + 0x14, &[0x0b], &mem, None).unwrap();
         dev.mmio_read(bar + 0x14, &mut status);
         assert_eq!(status[0] & VIRTIO_STATUS_FEATURES_OK, 0);
 
-        // Negotiate VIRTIO_F_VERSION_1 (bit 32 = word 1, bit 0).
         dev.mmio_write(bar + 0x08, &1u32.to_le_bytes(), &mem, None)
             .unwrap();
         dev.mmio_write(bar + 0x0c, &1u32.to_le_bytes(), &mem, None)
@@ -1121,7 +970,6 @@ mod tests {
         dev.mmio_read(bar + 0x14, &mut status);
         assert_ne!(status[0] & VIRTIO_STATUS_FEATURES_OK, 0);
 
-        // Configure queue 0 and mark ready; subsequent mutations must be ignored.
         dev.mmio_write(bar + 0x18, &32u16.to_le_bytes(), &mem, None)
             .unwrap();
         dev.mmio_write(bar + 0x20, &0x1000u64.to_le_bytes(), &mem, None)
@@ -1137,7 +985,6 @@ mod tests {
         dev.mmio_read(bar + 0x18, &mut qsize);
         assert_eq!(u16::from_le_bytes(qsize), 32);
 
-        // Full reset (status = 0) clears queue & status so device can be reconfigured.
         dev.mmio_write(bar + 0x14, &[0], &mem, None).unwrap();
         dev.mmio_read(bar + 0x18, &mut qsize);
         assert_eq!(u16::from_le_bytes(qsize), 64);

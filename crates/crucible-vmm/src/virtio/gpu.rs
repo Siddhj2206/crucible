@@ -1,39 +1,36 @@
-//! Modern VirtIO 1.2 GPU 2D + 3D device (`virtio-gpu`, device ID 16) with:
-//! - `VIRTIO_GPU_F_VIRGL` + `VIRTIO_GPU_F_RESOURCE_BLOB` + `VIRTIO_GPU_F_CONTEXT_INIT`
-//!   (Virgl2 OpenGL + Vulkan Venus via dynamically loaded `libvirglrenderer.so.1`)
-//! - Dynamic 64-bit PCIe BAR2 `RESOURCE_BLOB` KVM memory slot mapping via `KvmSlotLease`
-//! - Explicit guest↔backend fence ID mapping and asynchronous fence retirement
-//! - `VIRTIO_GPU_F_EDID` dynamic guest display resize (EDID 1.4 DTD + config IRQ)
-//! - Hardware cursor plane (`UPDATE_CURSOR` / `MOVE_CURSOR`, 2D & 3D)
-//! - Versioned multi-plane `DMA-BUF` (3D) and shared-`memfd` (2D) scanout delivery
+//! Modern VirtIO 1.2 GPU 2D + 3D device (`virtio-gpu`, device ID 16) with Virgl2/Venus 3D,
+//! `RESOURCE_BLOB` KVM slot mapping, async fences, EDID 1.4 resize, hardware cursor, and
+//! versioned multi-plane DMA-BUF / memfd scanout delivery.
 
 #![allow(
     unsafe_code,
-    reason = "Audited memfd_create, GuestMemoryMmap iovec translation, and dynamic KVM blob slots"
+    reason = "Audited GuestMemoryMmap iovec translation and dynamic KVM blob slot mapping"
 )]
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
+use parking_lot::Mutex;
 use vmm_sys_util::eventfd::EventFd;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::cua::{DamageRect, FrameSurface, ReadbackResult};
 use crate::error::Result;
 use crate::kvm::{KvmSlotLease, KvmSlotManager};
 use crate::memory::DmaMemory;
 use crate::virtio::virgl::{
-    DmaBufPlane, VirglBox, VirglRenderer, VirglResourceCreateArgs, VirglResourceCreateBlobArgs,
+    DmaBufPlane, RetiredFence, Transfer3dArgs, VirglBox, VirglRenderer, VirglResourceCreateArgs,
+    VirglResourceCreateBlobArgs,
 };
 use crate::virtio::{
     HostEventWake, QueueLimits, VIRTIO_DEVICE_GPU, VIRTIO_F_VERSION_1, ValidatedDesc, VirtQueue,
     VirtioDevice, write_to_descs,
 };
 
-// VirtIO GPU feature & header flags
 const VIRTIO_GPU_F_VIRGL: u64 = 1 << 0;
 const VIRTIO_GPU_F_EDID: u64 = 1 << 1;
 const VIRTIO_GPU_F_RESOURCE_BLOB: u64 = 1 << 3;
@@ -42,7 +39,6 @@ const VIRTIO_GPU_FLAG_FENCE: u32 = 1 << 0;
 const VIRTIO_GPU_FLAG_INFO_RING_IDX: u32 = 1 << 1;
 const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1 << 0;
 
-// VirtIO GPU commands
 const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
 const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
 const CMD_RESOURCE_UNREF: u32 = 0x0102;
@@ -69,7 +65,6 @@ const CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
 const CMD_UPDATE_CURSOR: u32 = 0x0300;
 const CMD_MOVE_CURSOR: u32 = 0x0301;
 
-// VirtIO GPU responses
 const RESP_OK_NODATA: u32 = 0x1100;
 const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 const RESP_OK_CAPSET_INFO: u32 = 0x1102;
@@ -81,7 +76,6 @@ const RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 const RESP_ERR_INVALID_CONTEXT_ID: u32 = 0x1204;
 const RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 
-// Pixel formats & DRM FourCCs
 const FORMAT_B8G8R8A8_UNORM: u32 = 1;
 const FORMAT_B8G8R8X8_UNORM: u32 = 2;
 const FORMAT_A8R8G8B8_UNORM: u32 = 3;
@@ -93,11 +87,118 @@ const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 
-const CTRL_HDR_SIZE: usize = 24;
+const CTRL_HDR_SIZE: usize = std::mem::size_of::<CtrlHdr>();
 const MAX_TOTAL_GPU_RESOURCE_BYTES: usize = 512 * 1024 * 1024;
-
-/// Default 64-bit PCIe Shared Memory BAR2 size for host-visible `RESOURCE_BLOB` mappings (4 GiB).
 pub const GPU_SHM_BAR_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+
+// Wire structs (all little-endian on x86_64)
+#[repr(C)]
+#[derive(Clone, Copy, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
+struct CtrlHdr {
+    cmd_type: u32,
+    flags: u32,
+    fence_id: u64,
+    ctx_id: u32,
+    ring_idx: u8,
+    pad: [u8; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
+struct GpuRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+impl From<GpuRect> for DamageRect {
+    fn from(r: GpuRect) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+struct MemEntry {
+    addr: u64,
+    length: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+struct CmdSetScanoutBlob {
+    r: GpuRect,
+    scanout_id: u32,
+    res_id: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    _pad: u32,
+    strides: [u32; 4],
+    offsets: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+struct CmdTransfer3d {
+    box_: VirglBox,
+    offset: u64,
+    res_id: u32,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+struct CmdCreateBlob {
+    res_id: u32,
+    blob_mem: u32,
+    blob_flags: u32,
+    nr_entries: u32,
+    blob_id: u64,
+    size: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, IntoBytes, Immutable, KnownLayout)]
+struct DisplayOne {
+    r: GpuRect,
+    enabled: u32,
+    flags: u32,
+}
+
+fn parse_body<T: FromBytes>(body: &[u8]) -> std::result::Result<T, u32> {
+    T::read_from_prefix(body)
+        .map(|(v, _)| v)
+        .map_err(|_| RESP_ERR_INVALID_PARAMETER)
+}
+
+fn resp_with<T: IntoBytes + Immutable>(resp_type: u32, payload: &T) -> Vec<u8> {
+    let hdr = CtrlHdr {
+        cmd_type: resp_type,
+        ..Default::default()
+    };
+    let mut out = Vec::with_capacity(CTRL_HDR_SIZE + std::mem::size_of_val(payload));
+    out.extend_from_slice(hdr.as_bytes());
+    out.extend_from_slice(payload.as_bytes());
+    out
+}
+
+fn make_hdr(resp_type: u32) -> Vec<u8> {
+    CtrlHdr {
+        cmd_type: resp_type,
+        ..Default::default()
+    }
+    .as_bytes()
+    .to_vec()
+}
 
 /// Versioned multi-plane DMA-BUF scanout descriptor.
 #[derive(Debug)]
@@ -139,10 +240,8 @@ pub enum GpuDisplayEvent {
     Disabled,
 }
 
-/// Callback sink receiving live scanout/damage/cursor updates from [`VirtioGpu`].
 pub type GpuEventSink = Arc<dyn Fn(GpuDisplayEvent) + Send + Sync>;
 
-/// Configuration for optional 3D acceleration (`Virgl2` + `Venus`) on [`VirtioGpu`].
 pub struct Gpu3dConfig {
     pub kvm_slots: Arc<KvmSlotManager>,
     pub shm_base_gpa: Arc<AtomicU64>,
@@ -195,21 +294,14 @@ impl ScanoutMemfd {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct BackingEntry {
-    addr: u64,
-    length: u32,
-}
-
 struct GpuResource2D {
     width: u32,
     height: u32,
     format: u32,
     pixels: Vec<u8>,
-    backing: Vec<BackingEntry>,
+    backing: Vec<(u64, u32)>,
 }
 
-/// Heap-pinned `libc::iovec` slice pointing into `GuestMemoryMmap` (valid for VM lifetime).
 struct SendIovecs(Box<[libc::iovec]>);
 // SAFETY: Every `iov_base` points into `GuestMemoryMmap` backed by the VM's `memfd`.
 unsafe impl Send for SendIovecs {}
@@ -234,7 +326,6 @@ struct PendingFence {
     per_context: bool,
 }
 
-/// Thread-safe handle allowing the display server to request dynamic guest resizes.
 #[derive(Clone)]
 pub struct VirtioGpuHandle {
     pending_resize: Arc<Mutex<Option<(u32, u32)>>>,
@@ -243,20 +334,14 @@ pub struct VirtioGpuHandle {
 
 impl VirtioGpuHandle {
     pub fn request_resize(&self, width: u32, height: u32) {
-        let w = (width.clamp(64, 7680) / 2) * 2;
-        let h = height.clamp(64, 4320);
-        *self
-            .pending_resize
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((w, h));
+        *self.pending_resize.lock() =
+            Some(((width.clamp(64, 7680) / 2) * 2, height.clamp(64, 4320)));
         let _ = self.wake_fd.write(1);
     }
 }
 
-/// Shared active 3D scanout state `(res_id, width, height, fourcc, crop, generation)`.
 type Active3dScanout = Arc<Mutex<Option<(u32, u32, u32, u32, Option<[u32; 4]>, u64)>>>;
 
-/// VirtIO 1.2 GPU 2D + 3D (Virgl2 + Vulkan Venus) device.
 pub struct VirtioGpu {
     width: u32,
     height: u32,
@@ -294,10 +379,6 @@ impl Drop for VirtioGpu {
 }
 
 impl VirtioGpu {
-    pub fn new(width: u32, height: u32, surface: Arc<FrameSurface>) -> Self {
-        Self::new_with_handle(width, height, surface, None).0
-    }
-
     pub fn new_with_handle(
         width: u32,
         height: u32,
@@ -327,12 +408,9 @@ impl VirtioGpu {
         });
         let active_3d_scanout: Active3dScanout = Arc::new(Mutex::new(None));
         if let Some(v) = &virgl {
-            let rb = v.readback_handle();
-            let active_ref = Arc::clone(&active_3d_scanout);
+            let (rb, active_ref) = (v.readback_handle(), Arc::clone(&active_3d_scanout));
             surface.set_readback(Some(Arc::new(move || {
-                let Some((res_id, w, h, fourcc, crop, generation)) =
-                    *active_ref.lock().unwrap_or_else(|e| e.into_inner())
-                else {
+                let Some((res_id, w, h, fourcc, crop, generation)) = *active_ref.lock() else {
                     return ReadbackResult::No3dActive;
                 };
                 match rb.read_scanout_rgba(res_id, w, h, fourcc, crop) {
@@ -379,13 +457,11 @@ impl VirtioGpu {
     pub fn has_3d(&self) -> bool {
         self.virgl.is_some()
     }
-
     pub fn has_venus(&self) -> bool {
         self.virgl
             .as_ref()
             .is_some_and(VirglRenderer::supports_venus)
     }
-
     pub fn set_event_sink(&mut self, sink: GpuEventSink) {
         self.event_sink = Some(sink);
     }
@@ -405,10 +481,7 @@ impl VirtioGpu {
         self.scanout_resource_id = 0;
         self.scanout_rect = None;
         self.scanout_dmabuf_exported_id = None;
-        *self
-            .active_3d_scanout
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.active_3d_scanout.lock() = None;
         let _ = self.next_scanout_gen();
         self.emit(GpuDisplayEvent::Disabled);
     }
@@ -446,20 +519,17 @@ impl VirtioGpu {
     }
 
     fn visible_scanout_rect(&self, alloc_w: u32, alloc_h: u32) -> (u32, u32, u32, u32) {
-        match self.scanout_rect {
-            Some(sr) => {
-                let x = sr.x.min(alloc_w);
-                let y = sr.y.min(alloc_h);
-                let w = sr.width.min(alloc_w.saturating_sub(x));
-                let h = sr.height.min(alloc_h.saturating_sub(y));
-                if w > 0 && h > 0 {
-                    (x, y, w, h)
-                } else {
-                    (0, 0, alloc_w, alloc_h)
-                }
+        if let Some(sr) = self.scanout_rect {
+            let (x, y) = (sr.x.min(alloc_w), sr.y.min(alloc_h));
+            let (w, h) = (
+                sr.width.min(alloc_w.saturating_sub(x)),
+                sr.height.min(alloc_h.saturating_sub(y)),
+            );
+            if w > 0 && h > 0 {
+                return (x, y, w, h);
             }
-            None => (0, 0, alloc_w, alloc_h),
         }
+        (0, 0, alloc_w, alloc_h)
     }
 
     fn export_and_emit_dmabuf(&mut self, res_id: u32) -> bool {
@@ -491,10 +561,7 @@ impl VirtioGpu {
         self.scanout_memfd = None;
         self.scanout_dmabuf_exported_id = Some(res_id);
         let generation = self.next_scanout_gen();
-        *self
-            .active_3d_scanout
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) =
+        *self.active_3d_scanout.lock() =
             Some((res_id, dma.width, dma.height, dma.fourcc, crop, generation));
         self.emit(GpuDisplayEvent::ScanoutDmaBuf(ScanoutDmaBuf {
             generation,
@@ -511,7 +578,7 @@ impl VirtioGpu {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "scanout crop + dirty-rect memfd sync parameters"
+        reason = "scanout crop + dirty-rect memfd sync"
     )]
     fn sync_scanout_memfd(
         &mut self,
@@ -524,28 +591,42 @@ impl VirtioGpu {
         rect: DamageRect,
     ) {
         self.scanout_dmabuf_exported_id = None;
-        let needs_new = self
+        let is_new = self
             .scanout_memfd
             .as_ref()
             .is_none_or(|m| m.width != scanout_w || m.height != scanout_h);
-        if needs_new {
-            if let Some(memfd) = ScanoutMemfd::new(scanout_w, scanout_h) {
-                let dst_stride = (scanout_w as usize) * 4;
-                let src_stride = (src_stride_px as usize) * 4;
-                if src_origin_x == 0 && src_origin_y == 0 && src_stride == dst_stride {
-                    memfd.write_at(0, &src_pixels[..memfd.len.min(src_pixels.len())]);
-                } else {
-                    for row in 0..(scanout_h as usize) {
-                        let s = ((src_origin_y as usize) + row) * src_stride
-                            + (src_origin_x as usize) * 4;
-                        if s + dst_stride <= src_pixels.len() {
-                            memfd.write_at(row * dst_stride, &src_pixels[s..s + dst_stride]);
-                        }
-                    }
+        if is_new {
+            let Some(memfd) = ScanoutMemfd::new(scanout_w, scanout_h) else {
+                return;
+            };
+            self.scanout_memfd = Some(memfd);
+        }
+        let copy_rect = if is_new {
+            DamageRect {
+                x: 0,
+                y: 0,
+                width: scanout_w,
+                height: scanout_h,
+            }
+        } else {
+            rect
+        };
+        if let Some(memfd) = self.scanout_memfd.as_ref() {
+            let (dst_stride, src_stride) = ((scanout_w as usize) * 4, (src_stride_px as usize) * 4);
+            let copy_h = copy_rect.height.min(scanout_h.saturating_sub(copy_rect.y)) as usize;
+            let row_bytes =
+                (copy_rect.width.min(scanout_w.saturating_sub(copy_rect.x)) as usize) * 4;
+            for row in 0..copy_h {
+                let dy = (copy_rect.y as usize) + row;
+                let s = ((src_origin_y as usize) + dy) * src_stride
+                    + ((src_origin_x + copy_rect.x) as usize) * 4;
+                let d = dy * dst_stride + (copy_rect.x as usize) * 4;
+                if d + row_bytes <= memfd.len && s + row_bytes <= src_pixels.len() {
+                    memfd.write_at(d, &src_pixels[s..s + row_bytes]);
                 }
-                let dup = memfd.duplicate_fd();
-                self.scanout_memfd = Some(memfd);
-                if let Some(fd) = dup {
+            }
+            if is_new {
+                if let Some(fd) = memfd.duplicate_fd() {
                     let generation = self.next_scanout_gen();
                     self.emit(GpuDisplayEvent::ScanoutMemfd {
                         generation,
@@ -555,24 +636,9 @@ impl VirtioGpu {
                         stride: scanout_w.saturating_mul(4),
                     });
                 }
+            } else {
+                self.emit(GpuDisplayEvent::Damage(rect));
             }
-            return;
-        }
-        if let Some(memfd) = self.scanout_memfd.as_ref() {
-            let dst_stride = (scanout_w as usize) * 4;
-            let src_stride = (src_stride_px as usize) * 4;
-            let copy_h = rect.height.min(scanout_h.saturating_sub(rect.y)) as usize;
-            let row_bytes = (rect.width.min(scanout_w.saturating_sub(rect.x)) as usize) * 4;
-            for row in 0..copy_h {
-                let dy = (rect.y as usize) + row;
-                let s = ((src_origin_y as usize) + dy) * src_stride
-                    + ((src_origin_x + rect.x) as usize) * 4;
-                let d = dy * dst_stride + (rect.x as usize) * 4;
-                if d + row_bytes <= memfd.len && s + row_bytes <= src_pixels.len() {
-                    memfd.write_at(d, &src_pixels[s..s + row_bytes]);
-                }
-            }
-            self.emit(GpuDisplayEvent::Damage(rect));
         }
     }
 
@@ -586,16 +652,15 @@ impl VirtioGpu {
             return None;
         }
         let mut iovs = Vec::with_capacity(nr_entries);
-        for i in 0..nr_entries {
-            let off = i * 16;
-            let gpa = read_u64_le(entries_slice, off);
-            let len = read_u32_le(entries_slice, off + 8) as usize;
+        for chunk in entries_slice.as_chunks::<16>().0.iter().take(nr_entries) {
+            let entry = MemEntry::read_from_bytes(chunk).ok()?;
+            let len = entry.length as usize;
             if len == 0 {
                 continue;
             }
-            let slice = mem.get_host_slice(gpa, len).ok()?;
+            let slice = mem.get_host_slice(entry.addr, len).ok()?;
             iovs.push(libc::iovec {
-                iov_base: slice.ptr_guard_mut().as_ptr().cast::<libc::c_void>(),
+                iov_base: slice.ptr_guard_mut().as_ptr().cast(),
                 iov_len: len,
             });
         }
@@ -603,91 +668,116 @@ impl VirtioGpu {
     }
 
     fn handle_ctrl(&mut self, req: &[u8], mem: &DmaMemory) -> (Vec<u8>, bool) {
-        if req.len() < CTRL_HDR_SIZE {
-            return (make_hdr(RESP_ERR_INVALID_PARAMETER, 0), false);
-        }
-        let cmd_type = read_u32_le(req, 0);
-        let flags = read_u32_le(req, 4);
-        let fence_id = read_u64_le(req, 8);
-        let ctx_id = read_u32_le(req, 16);
-        let ring_idx = u32::from(req[20]);
-        let body = &req[CTRL_HDR_SIZE..];
+        let Ok((hdr, body)) = CtrlHdr::read_from_prefix(req) else {
+            return (make_hdr(RESP_ERR_INVALID_PARAMETER), false);
+        };
         let mut is_3d_cmd = false;
+        let mut resp = match self.dispatch_ctrl(hdr, body, mem, &mut is_3d_cmd) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => make_hdr(RESP_OK_NODATA),
+            Err(code) => make_hdr(code),
+        };
 
-        let mut resp = match cmd_type {
+        let fenced = (hdr.flags & VIRTIO_GPU_FLAG_FENCE) != 0;
+        if fenced && resp.len() >= CTRL_HDR_SIZE {
+            let mut rhdr = CtrlHdr::read_from_prefix(&resp)
+                .map(|(h, _)| h)
+                .unwrap_or_default();
+            rhdr.flags = hdr.flags & (VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX);
+            rhdr.fence_id = hdr.fence_id;
+            rhdr.ctx_id = hdr.ctx_id;
+            rhdr.ring_idx = hdr.ring_idx;
+            resp[..CTRL_HDR_SIZE].copy_from_slice(rhdr.as_bytes());
+        }
+        let defer_fence = fenced && is_3d_cmd && self.virgl.is_some();
+        if self.trace_gpu && !matches!(hdr.cmd_type, CMD_RESOURCE_FLUSH | CMD_TRANSFER_TO_HOST_2D) {
+            let rt = u32::read_from_prefix(&resp).map_or(0, |(v, _)| v);
+            eprintln!(
+                "[virtio-gpu] cmd=0x{:04x} flags=0x{:x} ctx={} fence={} -> resp=0x{rt:04x} defer={defer_fence}",
+                hdr.cmd_type, hdr.flags, hdr.ctx_id, hdr.fence_id
+            );
+        }
+        (resp, defer_fence)
+    }
+
+    fn dispatch_ctrl(
+        &mut self,
+        hdr: CtrlHdr,
+        body: &[u8],
+        mem: &DmaMemory,
+        is_3d: &mut bool,
+    ) -> std::result::Result<Option<Vec<u8>>, u32> {
+        match hdr.cmd_type {
             CMD_GET_DISPLAY_INFO => {
-                let mut out = vec![0u8; CTRL_HDR_SIZE + 16 * 24];
-                out[0..4].copy_from_slice(&RESP_OK_DISPLAY_INFO.to_le_bytes());
-                out[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 12]
-                    .copy_from_slice(&self.width.to_le_bytes());
-                out[CTRL_HDR_SIZE + 12..CTRL_HDR_SIZE + 16]
-                    .copy_from_slice(&self.height.to_le_bytes());
-                out[CTRL_HDR_SIZE + 16..CTRL_HDR_SIZE + 20].copy_from_slice(&1u32.to_le_bytes());
-                out
+                let mut pmodes = [DisplayOne::default(); 16];
+                pmodes[0] = DisplayOne {
+                    r: GpuRect {
+                        x: 0,
+                        y: 0,
+                        width: self.width,
+                        height: self.height,
+                    },
+                    enabled: 1,
+                    flags: 0,
+                };
+                Ok(Some(resp_with(RESP_OK_DISPLAY_INFO, &pmodes)))
             }
-            CMD_GET_EDID if body.len() >= 8 => {
-                if read_u32_le(body, 0) != 0 {
-                    make_hdr(RESP_ERR_INVALID_PARAMETER, 0)
-                } else {
-                    let mut out = vec![0u8; CTRL_HDR_SIZE + 8 + 1024];
-                    out[0..4].copy_from_slice(&RESP_OK_EDID.to_le_bytes());
-                    out[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&128u32.to_le_bytes());
-                    out[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 136]
-                        .copy_from_slice(&generate_edid_1_4(self.width, self.height));
-                    out
+            CMD_GET_EDID => {
+                if parse_body::<u32>(body)? != 0 {
+                    return Err(RESP_ERR_INVALID_PARAMETER);
                 }
+                let mut out = resp_with(RESP_OK_EDID, &[128u32, 0u32]);
+                out.extend_from_slice(&generate_edid_1_4(self.width, self.height));
+                out.resize(CTRL_HDR_SIZE + 8 + 1024, 0);
+                Ok(Some(out))
             }
-            CMD_GET_CAPSET_INFO if body.len() >= 4 => {
-                let idx = read_u32_le(body, 0) as usize;
-                if let Some(cap) = self.virgl.as_ref().and_then(|v| v.capsets().get(idx)) {
-                    let mut out = vec![0u8; CTRL_HDR_SIZE + 16];
-                    out[0..4].copy_from_slice(&RESP_OK_CAPSET_INFO.to_le_bytes());
-                    out[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&cap.id.to_le_bytes());
-                    out[CTRL_HDR_SIZE + 4..CTRL_HDR_SIZE + 8]
-                        .copy_from_slice(&cap.max_version.to_le_bytes());
-                    out[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 12]
-                        .copy_from_slice(&cap.max_size.to_le_bytes());
-                    out
-                } else {
-                    make_hdr(RESP_ERR_INVALID_PARAMETER, 0)
+            CMD_GET_CAPSET_INFO => {
+                let idx = parse_body::<u32>(body)? as usize;
+                let cap = self
+                    .virgl
+                    .as_ref()
+                    .and_then(|v| v.capsets().get(idx))
+                    .ok_or(RESP_ERR_INVALID_PARAMETER)?;
+                Ok(Some(resp_with(
+                    RESP_OK_CAPSET_INFO,
+                    &[cap.id, cap.max_version, cap.max_size, 0u32],
+                )))
+            }
+            CMD_GET_CAPSET => {
+                let [cap_id, cap_ver]: [u32; 2] = parse_body(body)?;
+                let virgl = self.virgl.as_ref().ok_or(RESP_ERR_UNSPEC)?;
+                let data = virgl.fill_caps(cap_id, cap_ver);
+                if data.is_empty() {
+                    return Err(RESP_ERR_INVALID_PARAMETER);
                 }
+                let mut out = make_hdr(RESP_OK_CAPSET);
+                out.extend_from_slice(&data);
+                Ok(Some(out))
             }
-            CMD_GET_CAPSET if body.len() >= 8 => {
-                let (cap_id, cap_ver) = (read_u32_le(body, 0), read_u32_le(body, 4));
-                if let Some(virgl) = &self.virgl {
-                    let data = virgl.fill_caps(cap_id, cap_ver);
-                    if data.is_empty() {
-                        make_hdr(RESP_ERR_INVALID_PARAMETER, 0)
-                    } else {
-                        let mut out = vec![0u8; CTRL_HDR_SIZE + data.len()];
-                        out[0..4].copy_from_slice(&RESP_OK_CAPSET.to_le_bytes());
-                        out[CTRL_HDR_SIZE..].copy_from_slice(&data);
-                        out
-                    }
-                } else {
-                    make_hdr(RESP_ERR_UNSPEC, 0)
-                }
+            CMD_RESOURCE_CREATE_2D => {
+                self.cmd_create_2d(parse_body(body)?)?;
+                Ok(None)
             }
-            CMD_RESOURCE_CREATE_2D if body.len() >= 16 => self.cmd_create_2d(body),
-            CMD_RESOURCE_CREATE_3D if body.len() >= 44 => {
-                is_3d_cmd = true;
-                self.cmd_create_3d(body)
+            CMD_RESOURCE_CREATE_3D => {
+                *is_3d = true;
+                self.cmd_create_3d(parse_body(body)?)?;
+                Ok(None)
             }
-            CMD_RESOURCE_CREATE_BLOB if body.len() >= 32 => {
-                is_3d_cmd = true;
-                self.cmd_create_blob(ctx_id, body, mem)
+            CMD_RESOURCE_CREATE_BLOB => {
+                *is_3d = true;
+                self.cmd_create_blob(hdr.ctx_id, body, mem)?;
+                Ok(None)
             }
-            CMD_RESOURCE_UNREF if body.len() >= 4 => {
-                let res_id = read_u32_le(body, 0);
+            CMD_RESOURCE_UNREF => {
+                let res_id: u32 = parse_body(body)?;
                 if let Some(old) = self.resources_2d.remove(&res_id) {
                     self.total_resource_bytes =
                         self.total_resource_bytes.saturating_sub(old.pixels.len());
                 }
                 if self.resources_3d.contains_key(&res_id) {
-                    is_3d_cmd = true;
-                    if self.unmap_blob_resource(res_id).is_err() {
-                        return (make_hdr(RESP_ERR_UNSPEC, 0), false);
-                    }
+                    *is_3d = true;
+                    self.unmap_blob_resource(res_id)
+                        .map_err(|_| RESP_ERR_UNSPEC)?;
                     if let Some(virgl) = &self.virgl {
                         virgl.resource_detach_iov(res_id);
                         virgl.resource_unref(res_id);
@@ -697,47 +787,46 @@ impl VirtioGpu {
                 if self.scanout_resource_id == res_id {
                     self.clear_active_scanout();
                 }
-                make_hdr(RESP_OK_NODATA, 0)
+                Ok(None)
             }
-            CMD_SET_SCANOUT if body.len() >= 24 => {
-                let rect = read_rect(body, 0);
-                let (scanout_id, res_id) = (read_u32_le(body, 16), read_u32_le(body, 20));
+            CMD_SET_SCANOUT => {
+                let [x, y, width, height, scanout_id, res_id]: [u32; 6] = parse_body(body)?;
                 if scanout_id == 0 {
                     if res_id == 0 {
                         self.clear_active_scanout();
                     } else {
                         self.scanout_resource_id = res_id;
-                        self.scanout_rect = (rect.width > 0 && rect.height > 0).then_some(rect);
+                        self.scanout_rect = (width > 0 && height > 0).then_some(DamageRect {
+                            x,
+                            y,
+                            width,
+                            height,
+                        });
                         if self.resources_3d.contains_key(&res_id) {
-                            is_3d_cmd = true;
+                            *is_3d = true;
                             let _ = self.export_and_emit_dmabuf(res_id);
                         }
                     }
                 }
-                make_hdr(RESP_OK_NODATA, 0)
+                Ok(None)
             }
-            CMD_SET_SCANOUT_BLOB if body.len() >= 72 => {
-                is_3d_cmd = true;
-                let rect = read_rect(body, 0);
-                let (scanout_id, res_id) = (read_u32_le(body, 16), read_u32_le(body, 20));
-                let (width, height, format) = (
-                    read_u32_le(body, 24),
-                    read_u32_le(body, 28),
-                    read_u32_le(body, 32),
-                );
-                let (stride0, offset0) = (read_u32_le(body, 40), read_u32_le(body, 56));
-                if scanout_id == 0 {
-                    if res_id == 0 {
+            CMD_SET_SCANOUT_BLOB => {
+                *is_3d = true;
+                let c: CmdSetScanoutBlob = parse_body(body)?;
+                if c.scanout_id == 0 {
+                    if c.res_id == 0 {
                         self.clear_active_scanout();
-                    } else if let Some(res) = self.resources_3d.get_mut(&res_id) {
-                        self.scanout_resource_id = res_id;
-                        self.scanout_rect = (rect.width > 0 && rect.height > 0).then_some(rect);
-                        res.width = width;
-                        res.height = height;
-                        res.fourcc = virtio_format_to_fourcc(format);
-                        res.stride = stride0;
-                        res.offset = offset0;
-                        let (_, _, sw, sh) = self.visible_scanout_rect(width, height);
+                    } else if let Some(res) = self.resources_3d.get_mut(&c.res_id) {
+                        self.scanout_resource_id = c.res_id;
+                        self.scanout_rect = (c.r.width > 0 && c.r.height > 0).then(|| c.r.into());
+                        (res.width, res.height, res.fourcc, res.stride, res.offset) = (
+                            c.width,
+                            c.height,
+                            virtio_format_to_fourcc(c.format),
+                            c.strides[0],
+                            c.offsets[0],
+                        );
+                        let (_, _, sw, sh) = self.visible_scanout_rect(c.width, c.height);
                         self.surface.record_damage(
                             sw,
                             sh,
@@ -748,267 +837,225 @@ impl VirtioGpu {
                                 height: sh,
                             }],
                         );
-                        let _ = self.export_and_emit_dmabuf(res_id);
+                        let _ = self.export_and_emit_dmabuf(c.res_id);
                     }
                 }
-                make_hdr(RESP_OK_NODATA, 0)
+                Ok(None)
             }
-            CMD_RESOURCE_ATTACH_BACKING if body.len() >= 8 => {
-                let (res_id, nr_entries) = (read_u32_le(body, 0), read_u32_le(body, 4) as usize);
-                let entries = &body[8..];
+            CMD_RESOURCE_ATTACH_BACKING => {
+                let [res_id, nr]: [u32; 2] = parse_body(body)?;
+                let (nr_entries, entries) = (nr as usize, &body[8..]);
                 if let Some(res) = self.resources_2d.get_mut(&res_id) {
                     res.backing.clear();
-                    for i in 0..nr_entries.min(entries.len() / 16) {
-                        let off = i * 16;
-                        res.backing.push(BackingEntry {
-                            addr: read_u64_le(entries, off),
-                            length: read_u32_le(entries, off + 8),
-                        });
+                    for chunk in entries.as_chunks::<16>().0.iter().take(nr_entries) {
+                        if let Ok(e) = MemEntry::read_from_bytes(chunk) {
+                            res.backing.push((e.addr, e.length));
+                        }
                     }
-                    make_hdr(RESP_OK_NODATA, 0)
+                    Ok(None)
                 } else if self.resources_3d.contains_key(&res_id) {
-                    is_3d_cmd = true;
-                    if let (Some(virgl), Some(mut iovs)) = (
-                        &self.virgl,
-                        Self::translate_guest_iovecs(entries, nr_entries, mem),
-                    ) {
-                        // SAFETY: `iovs` stays in `GpuResource3D` until detach/unref.
-                        if unsafe {
-                            virgl.resource_attach_iov(res_id, iovs.0.as_mut_ptr(), iovs.0.len())
-                        }
-                        .is_ok()
-                        {
-                            if let Some(r) = self.resources_3d.get_mut(&res_id) {
-                                r._iovecs = Some(iovs);
-                            }
-                            make_hdr(RESP_OK_NODATA, 0)
-                        } else {
-                            make_hdr(RESP_ERR_INVALID_PARAMETER, 0)
-                        }
-                    } else {
-                        make_hdr(RESP_ERR_INVALID_PARAMETER, 0)
+                    *is_3d = true;
+                    let virgl = self.virgl.as_ref().ok_or(RESP_ERR_INVALID_PARAMETER)?;
+                    let mut iovs = Self::translate_guest_iovecs(entries, nr_entries, mem)
+                        .ok_or(RESP_ERR_INVALID_PARAMETER)?;
+                    // SAFETY: `iovs` stays in `GpuResource3D` until detach/unref.
+                    unsafe { virgl.resource_attach_iov(res_id, iovs.0.as_mut_ptr(), iovs.0.len()) }
+                        .map_err(|_| RESP_ERR_INVALID_PARAMETER)?;
+                    if let Some(r) = self.resources_3d.get_mut(&res_id) {
+                        r._iovecs = Some(iovs);
                     }
+                    Ok(None)
                 } else {
-                    make_hdr(RESP_ERR_INVALID_RESOURCE_ID, 0)
+                    Err(RESP_ERR_INVALID_RESOURCE_ID)
                 }
             }
-            CMD_RESOURCE_DETACH_BACKING if body.len() >= 4 => {
-                let res_id = read_u32_le(body, 0);
+            CMD_RESOURCE_DETACH_BACKING => {
+                let res_id: u32 = parse_body(body)?;
                 if let Some(res) = self.resources_2d.get_mut(&res_id) {
                     res.backing.clear();
-                    make_hdr(RESP_OK_NODATA, 0)
                 } else if let Some(res) = self.resources_3d.get_mut(&res_id) {
-                    is_3d_cmd = true;
+                    *is_3d = true;
                     if let Some(virgl) = &self.virgl {
                         virgl.resource_detach_iov(res_id);
                     }
                     res._iovecs = None;
-                    make_hdr(RESP_OK_NODATA, 0)
                 } else {
-                    make_hdr(RESP_ERR_INVALID_RESOURCE_ID, 0)
+                    return Err(RESP_ERR_INVALID_RESOURCE_ID);
                 }
+                Ok(None)
             }
-            CMD_TRANSFER_TO_HOST_2D if body.len() >= 28 => {
-                let r = read_rect(body, 0);
-                let (offset, res_id) = (read_u64_le(body, 16), read_u32_le(body, 24));
+            CMD_TRANSFER_TO_HOST_2D => {
+                let [x, y, width, height, off_lo, off_hi, res_id]: [u32; 7] = parse_body(body)?;
+                let offset = u64::from(off_lo) | (u64::from(off_hi) << 32);
                 if let Some(res) = self.resources_2d.get_mut(&res_id) {
-                    transfer_to_host_2d(res, r.x, r.y, r.width, r.height, offset, mem);
-                    make_hdr(RESP_OK_NODATA, 0)
-                } else if self.resources_3d.contains_key(&res_id) {
-                    is_3d_cmd = true;
-                    if let Some(virgl) = &self.virgl {
-                        let b = VirglBox {
-                            x: r.x,
-                            y: r.y,
-                            z: 0,
-                            w: r.width,
-                            h: r.height,
-                            d: 1,
-                        };
-                        let _ = virgl.transfer_to_host_3d(res_id, ctx_id, 0, 0, 0, b, offset);
-                        make_hdr(RESP_OK_NODATA, 0)
-                    } else {
-                        make_hdr(RESP_ERR_UNSPEC, 0)
-                    }
-                } else {
-                    make_hdr(RESP_ERR_INVALID_RESOURCE_ID, 0)
-                }
-            }
-            CMD_TRANSFER_TO_HOST_3D | CMD_TRANSFER_FROM_HOST_3D if body.len() >= 48 => {
-                is_3d_cmd = true;
-                let box_ = read_virgl_box(body, 0);
-                let (offset, res_id, level, stride, layer_stride) = (
-                    read_u64_le(body, 24),
-                    read_u32_le(body, 32),
-                    read_u32_le(body, 36),
-                    read_u32_le(body, 40),
-                    read_u32_le(body, 44),
-                );
-                if let Some(virgl) = &self.virgl {
-                    let res = if cmd_type == CMD_TRANSFER_TO_HOST_3D {
-                        virgl.transfer_to_host_3d(
-                            res_id,
-                            ctx_id,
-                            level,
-                            stride,
-                            layer_stride,
-                            box_,
-                            offset,
-                        )
-                    } else {
-                        virgl.transfer_from_host_3d(
-                            res_id,
-                            ctx_id,
-                            level,
-                            stride,
-                            layer_stride,
-                            box_,
-                            offset,
-                        )
-                    };
-                    make_hdr(
-                        if res.is_ok() {
-                            RESP_OK_NODATA
-                        } else {
-                            RESP_ERR_INVALID_PARAMETER
+                    transfer_to_host_2d(
+                        res,
+                        GpuRect {
+                            x,
+                            y,
+                            width,
+                            height,
                         },
-                        0,
+                        offset,
+                        mem,
+                    );
+                } else if self.resources_3d.contains_key(&res_id) {
+                    *is_3d = true;
+                    let virgl = self.virgl.as_ref().ok_or(RESP_ERR_UNSPEC)?;
+                    let _ = virgl.transfer_3d(
+                        true,
+                        Transfer3dArgs {
+                            res_id,
+                            ctx_id: hdr.ctx_id,
+                            level: 0,
+                            stride: 0,
+                            layer_stride: 0,
+                            box_: VirglBox {
+                                x,
+                                y,
+                                z: 0,
+                                w: width,
+                                h: height,
+                                d: 1,
+                            },
+                            offset,
+                        },
+                    );
+                } else {
+                    return Err(RESP_ERR_INVALID_RESOURCE_ID);
+                }
+                Ok(None)
+            }
+            CMD_TRANSFER_TO_HOST_3D | CMD_TRANSFER_FROM_HOST_3D => {
+                *is_3d = true;
+                let c: CmdTransfer3d = parse_body(body)?;
+                let virgl = self.virgl.as_ref().ok_or(RESP_ERR_UNSPEC)?;
+                virgl
+                    .transfer_3d(
+                        hdr.cmd_type == CMD_TRANSFER_TO_HOST_3D,
+                        Transfer3dArgs {
+                            res_id: c.res_id,
+                            ctx_id: hdr.ctx_id,
+                            level: c.level,
+                            stride: c.stride,
+                            layer_stride: c.layer_stride,
+                            box_: c.box_,
+                            offset: c.offset,
+                        },
                     )
-                } else {
-                    make_hdr(RESP_ERR_UNSPEC, 0)
-                }
+                    .map_err(|_| RESP_ERR_INVALID_PARAMETER)?;
+                Ok(None)
             }
-            CMD_SUBMIT_3D if body.len() >= 8 => {
-                is_3d_cmd = true;
-                let size = read_u32_le(body, 0) as usize;
-                if let Some(virgl) = &self.virgl
-                    && 8 + size <= body.len()
-                    && virgl.submit_cmd(ctx_id, &body[8..8 + size]).is_ok()
-                {
-                    make_hdr(RESP_OK_NODATA, 0)
-                } else {
-                    make_hdr(RESP_ERR_INVALID_PARAMETER, 0)
-                }
+            CMD_SUBMIT_3D => {
+                *is_3d = true;
+                let size = parse_body::<u32>(body)? as usize;
+                let virgl = self.virgl.as_ref().ok_or(RESP_ERR_INVALID_PARAMETER)?;
+                let slice = body.get(8..8 + size).ok_or(RESP_ERR_INVALID_PARAMETER)?;
+                virgl
+                    .submit_cmd(hdr.ctx_id, slice)
+                    .map_err(|_| RESP_ERR_INVALID_PARAMETER)?;
+                Ok(None)
             }
-            CMD_CTX_CREATE if body.len() >= 8 => {
-                is_3d_cmd = true;
-                let nlen = (read_u32_le(body, 0) as usize).min(64);
-                let context_init = read_u32_le(body, 4);
-                let name = &body[8..(8 + nlen).min(body.len())];
-                match &self.virgl {
-                    Some(v) if v.context_create(ctx_id, context_init, name).is_ok() => {
-                        make_hdr(RESP_OK_NODATA, 0)
-                    }
-                    Some(_) => make_hdr(RESP_ERR_INVALID_CONTEXT_ID, 0),
-                    None => make_hdr(RESP_ERR_UNSPEC, 0),
-                }
+            CMD_CTX_CREATE => {
+                *is_3d = true;
+                let [nlen, ctx_init]: [u32; 2] = parse_body(body)?;
+                let virgl = self.virgl.as_ref().ok_or(RESP_ERR_UNSPEC)?;
+                let name = &body[8..(8 + (nlen as usize).min(64)).min(body.len())];
+                virgl
+                    .context_create(hdr.ctx_id, ctx_init, name)
+                    .map_err(|_| RESP_ERR_INVALID_CONTEXT_ID)?;
+                Ok(None)
             }
             CMD_CTX_DESTROY => {
-                is_3d_cmd = true;
-                if let Some(virgl) = &self.virgl {
-                    virgl.context_destroy(ctx_id);
-                    make_hdr(RESP_OK_NODATA, 0)
+                *is_3d = true;
+                self.virgl
+                    .as_ref()
+                    .ok_or(RESP_ERR_UNSPEC)?
+                    .context_destroy(hdr.ctx_id);
+                Ok(None)
+            }
+            CMD_CTX_ATTACH_RESOURCE | CMD_CTX_DETACH_RESOURCE => {
+                *is_3d = true;
+                let res_id: u32 = parse_body(body)?;
+                let virgl = self.virgl.as_ref().ok_or(RESP_ERR_UNSPEC)?;
+                if hdr.cmd_type == CMD_CTX_ATTACH_RESOURCE {
+                    virgl.ctx_attach_resource(hdr.ctx_id, res_id);
                 } else {
-                    make_hdr(RESP_ERR_UNSPEC, 0)
+                    virgl.ctx_detach_resource(hdr.ctx_id, res_id);
                 }
+                Ok(None)
             }
-            CMD_CTX_ATTACH_RESOURCE | CMD_CTX_DETACH_RESOURCE if body.len() >= 4 => {
-                is_3d_cmd = true;
-                let res_id = read_u32_le(body, 0);
-                if let Some(virgl) = &self.virgl {
-                    if cmd_type == CMD_CTX_ATTACH_RESOURCE {
-                        virgl.ctx_attach_resource(ctx_id, res_id);
-                    } else {
-                        virgl.ctx_detach_resource(ctx_id, res_id);
-                    }
-                    make_hdr(RESP_OK_NODATA, 0)
-                } else {
-                    make_hdr(RESP_ERR_UNSPEC, 0)
-                }
+            CMD_RESOURCE_MAP_BLOB => {
+                *is_3d = true;
+                let [res_id, _, lo, hi]: [u32; 4] = parse_body(body)?;
+                Ok(Some(self.handle_map_blob(
+                    res_id,
+                    u64::from(lo) | (u64::from(hi) << 32),
+                )?))
             }
-            CMD_RESOURCE_MAP_BLOB if body.len() >= 16 => {
-                is_3d_cmd = true;
-                self.handle_map_blob(read_u32_le(body, 0), read_u64_le(body, 8))
-            }
-            CMD_RESOURCE_UNMAP_BLOB if body.len() >= 4 => {
-                is_3d_cmd = true;
-                let res_id = read_u32_le(body, 0);
+            CMD_RESOURCE_UNMAP_BLOB => {
+                *is_3d = true;
+                let res_id: u32 = parse_body(body)?;
                 if !self.resources_3d.contains_key(&res_id) {
-                    make_hdr(RESP_ERR_INVALID_RESOURCE_ID, 0)
-                } else if self.unmap_blob_resource(res_id).is_ok() {
-                    make_hdr(RESP_OK_NODATA, 0)
-                } else {
-                    make_hdr(RESP_ERR_UNSPEC, 0)
+                    return Err(RESP_ERR_INVALID_RESOURCE_ID);
                 }
+                self.unmap_blob_resource(res_id)
+                    .map_err(|_| RESP_ERR_UNSPEC)?;
+                Ok(None)
             }
-            CMD_RESOURCE_FLUSH if body.len() >= 20 => {
-                let (resp, was_3d) = self.cmd_flush(read_rect(body, 0), read_u32_le(body, 16));
-                is_3d_cmd = was_3d;
-                resp
+            CMD_RESOURCE_FLUSH => {
+                let [x, y, width, height, res_id]: [u32; 5] = parse_body(body)?;
+                *is_3d = self.cmd_flush(
+                    DamageRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    res_id,
+                )?;
+                Ok(None)
             }
-            CMD_UPDATE_CURSOR if body.len() >= 32 => self.cmd_update_cursor(body),
-            CMD_MOVE_CURSOR if body.len() >= 16 => {
+            CMD_UPDATE_CURSOR => {
+                self.cmd_update_cursor(parse_body(body)?);
+                Ok(None)
+            }
+            CMD_MOVE_CURSOR => {
+                let [_, x, y, _]: [u32; 4] = parse_body(body)?;
                 self.emit(GpuDisplayEvent::CursorMove {
-                    x: read_u32_le(body, 4) as i32,
-                    y: read_u32_le(body, 8) as i32,
+                    x: x as i32,
+                    y: y as i32,
                     visible: self.cursor_visible,
                 });
-                make_hdr(RESP_OK_NODATA, 0)
+                Ok(None)
             }
-            _ => make_hdr(RESP_ERR_UNSPEC, 0),
-        };
-
-        let fenced = (flags & VIRTIO_GPU_FLAG_FENCE) != 0;
-        if fenced && resp.len() >= CTRL_HDR_SIZE {
-            resp[4..8].copy_from_slice(
-                &(flags & (VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX)).to_le_bytes(),
-            );
-            resp[8..16].copy_from_slice(&fence_id.to_le_bytes());
-            resp[16..20].copy_from_slice(&ctx_id.to_le_bytes());
-            resp[20] = ring_idx as u8;
+            _ => Err(RESP_ERR_UNSPEC),
         }
-        let defer_fence = fenced && is_3d_cmd && self.virgl.is_some();
-        if self.trace_gpu && cmd_type != CMD_RESOURCE_FLUSH && cmd_type != CMD_TRANSFER_TO_HOST_2D {
-            let resp_type = if resp.len() >= 4 {
-                read_u32_le(&resp, 0)
-            } else {
-                0
-            };
-            eprintln!(
-                "[virtio-gpu] cmd=0x{cmd_type:04x} flags=0x{flags:x} ctx={ctx_id} fence={fence_id} -> resp=0x{resp_type:04x} defer={defer_fence}"
-            );
-        }
-        (resp, defer_fence)
     }
 
-    fn cmd_create_2d(&mut self, body: &[u8]) -> Vec<u8> {
-        let (res_id, format, width, height) = (
-            read_u32_le(body, 0),
-            read_u32_le(body, 4),
-            read_u32_le(body, 8),
-            read_u32_le(body, 12),
-        );
+    fn cmd_create_2d(
+        &mut self,
+        [res_id, format, width, height]: [u32; 4],
+    ) -> std::result::Result<(), u32> {
         if res_id == 0 || width == 0 || height == 0 || width > 8192 || height > 8192 {
-            return make_hdr(RESP_ERR_INVALID_PARAMETER, 0);
+            return Err(RESP_ERR_INVALID_PARAMETER);
         }
-        let Some(byte_len) = (width as usize)
+        let byte_len = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
-        else {
-            return make_hdr(RESP_ERR_INVALID_PARAMETER, 0);
-        };
-        let prev_len = self.resources_2d.get(&res_id).map_or(0, |r| r.pixels.len());
+            .ok_or(RESP_ERR_INVALID_PARAMETER)?;
+        let prev = self.resources_2d.get(&res_id).map_or(0, |r| r.pixels.len());
         let next_total = self
             .total_resource_bytes
-            .saturating_sub(prev_len)
+            .saturating_sub(prev)
             .saturating_add(byte_len);
         if next_total > MAX_TOTAL_GPU_RESOURCE_BYTES {
-            return make_hdr(RESP_ERR_UNSPEC, 0);
+            return Err(RESP_ERR_UNSPEC);
         }
         let mut pixels = Vec::new();
-        if pixels.try_reserve_exact(byte_len).is_err() {
-            return make_hdr(RESP_ERR_UNSPEC, 0);
-        }
+        pixels
+            .try_reserve_exact(byte_len)
+            .map_err(|_| RESP_ERR_UNSPEC)?;
         pixels.resize(byte_len, 0);
         self.total_resource_bytes = next_total;
         self.resources_2d.insert(
@@ -1021,61 +1068,43 @@ impl VirtioGpu {
                 backing: Vec::new(),
             },
         );
-        make_hdr(RESP_OK_NODATA, 0)
+        Ok(())
     }
 
-    fn cmd_create_3d(&mut self, body: &[u8]) -> Vec<u8> {
-        let Some(virgl) = &self.virgl else {
-            return make_hdr(RESP_ERR_UNSPEC, 0);
-        };
-        let args = VirglResourceCreateArgs {
-            handle: read_u32_le(body, 0),
-            target: read_u32_le(body, 4),
-            format: read_u32_le(body, 8),
-            bind: read_u32_le(body, 12),
-            width: read_u32_le(body, 16),
-            height: read_u32_le(body, 20),
-            depth: read_u32_le(body, 24),
-            array_size: read_u32_le(body, 28),
-            last_level: read_u32_le(body, 32),
-            nr_samples: read_u32_le(body, 36),
-            flags: read_u32_le(body, 40),
-        };
-        if virgl.resource_create_3d(args).is_ok() {
-            self.resources_3d.insert(
-                args.handle,
-                GpuResource3D {
-                    width: args.width,
-                    height: args.height,
-                    fourcc: virtio_format_to_fourcc(args.format),
-                    stride: args.width.saturating_mul(4),
-                    offset: 0,
-                    _iovecs: None,
-                    mapped_blob: None,
-                },
-            );
-            make_hdr(RESP_OK_NODATA, 0)
-        } else {
-            make_hdr(RESP_ERR_INVALID_PARAMETER, 0)
-        }
-    }
-
-    fn cmd_create_blob(&mut self, ctx_id: u32, body: &[u8], mem: &DmaMemory) -> Vec<u8> {
-        let Some(virgl) = &self.virgl else {
-            return make_hdr(RESP_ERR_UNSPEC, 0);
-        };
-        let (res_id, blob_mem, blob_flags, nr_entries) = (
-            read_u32_le(body, 0),
-            read_u32_le(body, 4),
-            read_u32_le(body, 8),
-            read_u32_le(body, 12) as usize,
+    fn cmd_create_3d(&mut self, args: VirglResourceCreateArgs) -> std::result::Result<(), u32> {
+        let virgl = self.virgl.as_ref().ok_or(RESP_ERR_UNSPEC)?;
+        virgl
+            .resource_create_3d(args)
+            .map_err(|_| RESP_ERR_INVALID_PARAMETER)?;
+        self.resources_3d.insert(
+            args.handle,
+            GpuResource3D {
+                width: args.width,
+                height: args.height,
+                fourcc: virtio_format_to_fourcc(args.format),
+                stride: args.width.saturating_mul(4),
+                offset: 0,
+                _iovecs: None,
+                mapped_blob: None,
+            },
         );
-        let (blob_id, size) = (read_u64_le(body, 16), read_u64_le(body, 24));
-        let iovecs = if nr_entries > 0 {
-            let Some(v) = Self::translate_guest_iovecs(&body[32..], nr_entries, mem) else {
-                return make_hdr(RESP_ERR_INVALID_PARAMETER, 0);
-            };
-            Some(v)
+        Ok(())
+    }
+
+    fn cmd_create_blob(
+        &mut self,
+        ctx_id: u32,
+        body: &[u8],
+        mem: &DmaMemory,
+    ) -> std::result::Result<(), u32> {
+        let virgl = self.virgl.as_ref().ok_or(RESP_ERR_UNSPEC)?;
+        let (c, rest) =
+            CmdCreateBlob::read_from_prefix(body).map_err(|_| RESP_ERR_INVALID_PARAMETER)?;
+        let iovecs = if c.nr_entries > 0 {
+            Some(
+                Self::translate_guest_iovecs(rest, c.nr_entries as usize, mem)
+                    .ok_or(RESP_ERR_INVALID_PARAMETER)?,
+            )
         } else {
             None
         };
@@ -1083,42 +1112,36 @@ impl VirtioGpu {
             .as_ref()
             .map_or((std::ptr::null(), 0), |v| (v.0.as_ptr(), v.0.len() as u32));
         let args = VirglResourceCreateBlobArgs {
-            res_handle: res_id,
+            res_handle: c.res_id,
             ctx_id,
-            blob_mem,
-            blob_flags,
-            blob_id,
-            size,
+            blob_mem: c.blob_mem,
+            blob_flags: c.blob_flags,
+            blob_id: c.blob_id,
+            size: c.size,
             iovecs: iov_ptr,
             num_iovs,
         };
         // SAFETY: `iovecs` is stored inside `GpuResource3D` until unref.
-        if unsafe { virgl.resource_create_blob(&args) }.is_ok() {
-            self.resources_3d.insert(
-                res_id,
-                GpuResource3D {
-                    width: 0,
-                    height: 0,
-                    fourcc: DRM_FORMAT_XRGB8888,
-                    stride: 0,
-                    offset: 0,
-                    _iovecs: iovecs,
-                    mapped_blob: None,
-                },
-            );
-            make_hdr(RESP_OK_NODATA, 0)
-        } else {
-            make_hdr(RESP_ERR_INVALID_PARAMETER, 0)
-        }
+        unsafe { virgl.resource_create_blob(&args) }.map_err(|_| RESP_ERR_INVALID_PARAMETER)?;
+        self.resources_3d.insert(
+            c.res_id,
+            GpuResource3D {
+                width: 0,
+                height: 0,
+                fourcc: DRM_FORMAT_XRGB8888,
+                stride: 0,
+                offset: 0,
+                _iovecs: iovecs,
+                mapped_blob: None,
+            },
+        );
+        Ok(())
     }
 
-    fn cmd_flush(&mut self, r: DamageRect, res_id: u32) -> (Vec<u8>, bool) {
+    fn cmd_flush(&mut self, r: DamageRect, res_id: u32) -> std::result::Result<bool, u32> {
         if let Some(res) = self.resources_2d.get(&res_id) {
             if res_id == self.scanout_resource_id {
-                *self
-                    .active_3d_scanout
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *self.active_3d_scanout.lock() = None;
                 let (sx, sy, sw, sh) = self.visible_scanout_rect(res.width, res.height);
                 if let Some(rect) = clip_damage(r, sx, sy, sw, sh) {
                     let (rw, pixels) = (res.width, res.pixels.clone());
@@ -1127,7 +1150,7 @@ impl VirtioGpu {
                     self.sync_scanout_memfd(sw, sh, &pixels, rw, sx, sy, rect);
                 }
             }
-            return (make_hdr(RESP_OK_NODATA, 0), false);
+            return Ok(false);
         }
         if let Some(res) = self.resources_3d.get(&res_id) {
             if res_id == self.scanout_resource_id {
@@ -1150,15 +1173,13 @@ impl VirtioGpu {
                 }
                 self.emit(GpuDisplayEvent::Damage(rect));
             }
-            return (make_hdr(RESP_OK_NODATA, 0), true);
+            return Ok(true);
         }
-        (make_hdr(RESP_ERR_INVALID_RESOURCE_ID, 0), false)
+        Err(RESP_ERR_INVALID_RESOURCE_ID)
     }
 
-    fn cmd_update_cursor(&mut self, body: &[u8]) -> Vec<u8> {
-        let (x, y) = (read_u32_le(body, 4) as i32, read_u32_le(body, 8) as i32);
-        let res_id = read_u32_le(body, 16);
-        let (hot_x, hot_y) = (read_u32_le(body, 20) as i32, read_u32_le(body, 24) as i32);
+    fn cmd_update_cursor(&mut self, [_, x, y, _, res_id, hot_x, hot_y, _]: [u32; 8]) {
+        let (x, y) = (x as i32, y as i32);
         if res_id == 0 {
             self.cursor_visible = false;
             self.emit(GpuDisplayEvent::CursorMove {
@@ -1166,7 +1187,7 @@ impl VirtioGpu {
                 y,
                 visible: false,
             });
-        } else if let Some((w, h, rgba)) = self
+        } else if let Some((width, height, rgba)) = self
             .resources_2d
             .get(&res_id)
             .map(|r| (r.width, r.height, r.pixels.clone()))
@@ -1174,10 +1195,10 @@ impl VirtioGpu {
         {
             self.cursor_visible = true;
             self.emit(GpuDisplayEvent::CursorDefine {
-                width: w,
-                height: h,
-                hot_x,
-                hot_y,
+                width,
+                height,
+                hot_x: hot_x as i32,
+                hot_y: hot_y as i32,
                 rgba,
             });
             self.emit(GpuDisplayEvent::CursorMove {
@@ -1186,43 +1207,43 @@ impl VirtioGpu {
                 visible: true,
             });
         }
-        make_hdr(RESP_OK_NODATA, 0)
     }
 
-    fn handle_map_blob(&mut self, res_id: u32, offset: u64) -> Vec<u8> {
+    fn handle_map_blob(&mut self, res_id: u32, offset: u64) -> std::result::Result<Vec<u8>, u32> {
         if !self.resources_3d.contains_key(&res_id) {
-            return make_hdr(RESP_ERR_INVALID_RESOURCE_ID, 0);
+            return Err(RESP_ERR_INVALID_RESOURCE_ID);
         }
         if self
             .resources_3d
             .get(&res_id)
             .is_some_and(|r| r.mapped_blob.is_some())
-            && self.unmap_blob_resource(res_id).is_err()
         {
-            return make_hdr(RESP_ERR_UNSPEC, 0);
+            self.unmap_blob_resource(res_id)
+                .map_err(|_| RESP_ERR_UNSPEC)?;
         }
         let (Some(virgl), Some(cfg)) = (&self.virgl, &self.gpu_3d) else {
-            return make_hdr(RESP_ERR_UNSPEC, 0);
+            return Err(RESP_ERR_UNSPEC);
         };
         let shm_base = cfg.shm_base_gpa.load(Ordering::Acquire);
         if shm_base == 0 || (offset & 0xfff) != 0 || offset >= cfg.shm_size {
-            return make_hdr(RESP_ERR_INVALID_PARAMETER, 0);
+            return Err(RESP_ERR_INVALID_PARAMETER);
         }
-        let Ok((host_ptr, size, map_info)) = virgl.resource_map(res_id) else {
-            return make_hdr(RESP_ERR_UNSPEC, 0);
-        };
-        let Some(aligned_size) = size.checked_add(0xfff).map(|s| s & !0xfff) else {
+        let (host_ptr, size, map_info) = virgl.resource_map(res_id).map_err(|_| RESP_ERR_UNSPEC)?;
+        let Some(aligned_size) = size
+            .checked_add(0xfff)
+            .map(|s| s & !0xfff)
+            .filter(|&s| s > 0)
+        else {
             let _ = virgl.resource_unmap(res_id);
-            return make_hdr(RESP_ERR_INVALID_PARAMETER, 0);
+            return Err(RESP_ERR_INVALID_PARAMETER);
         };
-        let Some(gpa) = (aligned_size > 0
-            && offset
-                .checked_add(aligned_size)
-                .is_some_and(|e| e <= cfg.shm_size))
-        .then(|| shm_base.checked_add(offset))
-        .flatten() else {
+        let Some(gpa) = offset
+            .checked_add(aligned_size)
+            .filter(|&e| e <= cfg.shm_size)
+            .and_then(|_| shm_base.checked_add(offset))
+        else {
             let _ = virgl.resource_unmap(res_id);
-            return make_hdr(RESP_ERR_INVALID_PARAMETER, 0);
+            return Err(RESP_ERR_INVALID_PARAMETER);
         };
         // SAFETY: `host_ptr` stays mapped until `unmap_blob_resource` unmaps `lease` from KVM first.
         let Ok(lease) = (unsafe {
@@ -1230,15 +1251,12 @@ impl VirtioGpu {
                 .map_region(gpa, host_ptr as u64, aligned_size, false)
         }) else {
             let _ = virgl.resource_unmap(res_id);
-            return make_hdr(RESP_ERR_UNSPEC, 0);
+            return Err(RESP_ERR_UNSPEC);
         };
         if let Some(res) = self.resources_3d.get_mut(&res_id) {
             res.mapped_blob = Some(lease);
         }
-        let mut out = vec![0u8; CTRL_HDR_SIZE + 8];
-        out[0..4].copy_from_slice(&RESP_OK_MAP_INFO.to_le_bytes());
-        out[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&map_info.to_le_bytes());
-        out
+        Ok(resp_with(RESP_OK_MAP_INFO, &[map_info, 0u32]))
     }
 
     fn allocate_backend_fence(&mut self, per_context: bool) -> u64 {
@@ -1265,7 +1283,7 @@ impl VirtioGpu {
         let mut i = 0;
         while i < self.pending_fences.len() {
             let pf = &self.pending_fences[i];
-            let is_done = retired.iter().any(|r| {
+            if retired.iter().any(|r| {
                 fence_is_retired(
                     pf.per_context,
                     pf.ctx_id,
@@ -1273,13 +1291,10 @@ impl VirtioGpu {
                     pf.backend_fence_id,
                     *r,
                 )
-            });
-            if is_done {
+            }) {
                 let done = self.pending_fences.remove(i);
                 let written = write_to_descs(&done.resp_descs, &done.resp_bytes, mem).unwrap_or(0);
-                if ctrlq.push_used(mem, done.head, written).unwrap_or(false) {
-                    completed_any = true;
-                }
+                completed_any |= ctrlq.push_used(mem, done.head, written).unwrap_or(false);
             } else {
                 i += 1;
             }
@@ -1293,7 +1308,7 @@ fn fence_is_retired(
     ctx_id: u32,
     ring_idx: u32,
     backend_fence_id: u64,
-    r: crate::virtio::virgl::RetiredFence,
+    r: RetiredFence,
 ) -> bool {
     if per_context != r.per_context {
         return false;
@@ -1312,12 +1327,12 @@ impl VirtioDevice for VirtioGpu {
 
     fn features(&self) -> u64 {
         let mut f = VIRTIO_F_VERSION_1 | VIRTIO_GPU_F_EDID;
-        if let Some(virgl) = &self.virgl {
+        if let Some(v) = &self.virgl {
             f |= VIRTIO_GPU_F_VIRGL;
-            if virgl.supports_blob() {
+            if v.supports_blob() {
                 f |= VIRTIO_GPU_F_RESOURCE_BLOB;
             }
-            if virgl.supports_context_init() {
+            if v.supports_context_init() {
                 f |= VIRTIO_GPU_F_CONTEXT_INIT;
             }
         }
@@ -1337,27 +1352,27 @@ impl VirtioDevice for VirtioGpu {
     }
 
     fn config_read(&self, offset: u64, data: &mut [u8]) {
-        let mut cfg = [0u8; 16];
-        cfg[0..4].copy_from_slice(&self.events_read.to_le_bytes());
-        cfg[8..12].copy_from_slice(&1u32.to_le_bytes());
         let num_capsets = self.virgl.as_ref().map_or(0, |v| v.capsets().len() as u32);
-        cfg[12..16].copy_from_slice(&num_capsets.to_le_bytes());
+        let cfg = [self.events_read, 0, 1, num_capsets];
+        let bytes = cfg.as_bytes();
         for (i, dst) in data.iter_mut().enumerate() {
-            *dst = cfg.get(offset as usize + i).copied().unwrap_or(0);
+            *dst = bytes.get(offset as usize + i).copied().unwrap_or(0);
         }
     }
 
     fn config_write(&mut self, offset: u64, data: &[u8]) {
-        if offset == 4 && data.len() >= 4 {
-            self.events_read &= !read_u32_le(data, 0);
+        if offset == 4
+            && let Ok((clear, _)) = u32::read_from_prefix(data)
+        {
+            self.events_read &= !clear;
         }
     }
 
     fn reset(&mut self) {
         if self.unmap_all_blobs().is_ok()
-            && let Some(virgl) = &self.virgl
+            && let Some(v) = &self.virgl
         {
-            virgl.reset();
+            v.reset();
         }
         self.resources_2d.clear();
         self.resources_3d.clear();
@@ -1368,10 +1383,7 @@ impl VirtioDevice for VirtioGpu {
         self.scanout_resource_id = 0;
         self.scanout_rect = None;
         self.scanout_dmabuf_exported_id = None;
-        *self
-            .active_3d_scanout
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.active_3d_scanout.lock() = None;
         self.scanout_memfd = None;
         self.events_read = 0;
         self.cursor_visible = false;
@@ -1401,12 +1413,7 @@ impl VirtioDevice for VirtioGpu {
         {
             wake.queue_irqs |= 1 << 0;
         }
-        let next = self
-            .pending_resize
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some((w, h)) = next
+        if let Some((w, h)) = self.pending_resize.lock().take()
             && (w != self.width || h != self.height)
         {
             self.width = w;
@@ -1429,31 +1436,30 @@ impl VirtioDevice for VirtioGpu {
             let (head, resp_descs) = (chain.head, chain.writable);
             let (mut resp, defer_fence) = self.handle_ctrl(&req_buf, mem);
 
-            if defer_fence && queue_idx == 0 && req_buf.len() >= CTRL_HDR_SIZE {
-                let flags = read_u32_le(&req_buf, 4);
-                let ctx_id = read_u32_le(&req_buf, 16);
-                let ring_idx = ((flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) != 0)
-                    .then_some(u32::from(req_buf[20]));
+            if defer_fence
+                && queue_idx == 0
+                && let Ok((hdr, _)) = CtrlHdr::read_from_prefix(&req_buf)
+            {
+                let ring_idx = ((hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) != 0)
+                    .then_some(u32::from(hdr.ring_idx));
                 let per_context = ring_idx.is_some();
                 let backend_fence_id = self.allocate_backend_fence(per_context);
-                let created = self
-                    .virgl
-                    .as_ref()
-                    .is_some_and(|v| v.create_fence(backend_fence_id, ctx_id, ring_idx).is_ok());
-                if created {
+                if self.virgl.as_ref().is_some_and(|v| {
+                    v.create_fence(backend_fence_id, hdr.ctx_id, ring_idx)
+                        .is_ok()
+                }) {
                     self.pending_fences.push(PendingFence {
                         head,
                         resp_descs,
                         resp_bytes: resp,
-                        ctx_id: if per_context { ctx_id } else { 0 },
+                        ctx_id: if per_context { hdr.ctx_id } else { 0 },
                         ring_idx: ring_idx.unwrap_or(0),
                         backend_fence_id,
                         per_context,
                     });
                     continue;
                 }
-                // Never turn a failed fence creation into an immediate success.
-                resp = make_hdr(RESP_ERR_UNSPEC, 0);
+                resp = make_hdr(RESP_ERR_UNSPEC);
             }
 
             let written = write_to_descs(&resp_descs, &resp, mem).unwrap_or(0);
@@ -1469,10 +1475,11 @@ impl VirtioDevice for VirtioGpu {
 }
 
 fn clip_damage(r: DamageRect, sx: u32, sy: u32, sw: u32, sh: u32) -> Option<DamageRect> {
-    let x0 = r.x.max(sx);
-    let y0 = r.y.max(sy);
-    let x1 = r.x.saturating_add(r.width).min(sx.saturating_add(sw));
-    let y1 = r.y.saturating_add(r.height).min(sy.saturating_add(sh));
+    let (x0, y0) = (r.x.max(sx), r.y.max(sy));
+    let (x1, y1) = (
+        r.x.saturating_add(r.width).min(sx.saturating_add(sw)),
+        r.y.saturating_add(r.height).min(sy.saturating_add(sh)),
+    );
     (x1 > x0 && y1 > y0).then_some(DamageRect {
         x: x0 - sx,
         y: y0 - sy,
@@ -1491,33 +1498,14 @@ fn virtio_format_to_fourcc(format: u32) -> u32 {
     }
 }
 
-fn read_rect(buf: &[u8], off: usize) -> DamageRect {
-    DamageRect {
-        x: read_u32_le(buf, off),
-        y: read_u32_le(buf, off + 4),
-        width: read_u32_le(buf, off + 8),
-        height: read_u32_le(buf, off + 12),
-    }
-}
-
-fn read_virgl_box(buf: &[u8], off: usize) -> VirglBox {
-    VirglBox {
-        x: read_u32_le(buf, off),
-        y: read_u32_le(buf, off + 4),
-        z: read_u32_le(buf, off + 8),
-        w: read_u32_le(buf, off + 12),
-        h: read_u32_le(buf, off + 16),
-        d: read_u32_le(buf, off + 20),
-    }
-}
-
 /// Generates a standards-compliant 128-byte EDID 1.4 block for `(width, height)` at 60 Hz.
 pub fn generate_edid_1_4(width: u32, height: u32) -> [u8; 128] {
     let (w, h) = (width.clamp(64, 4095), height.clamp(64, 4095));
     let mut edid = [0u8; 128];
-    edid[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
-    edid[8..12].copy_from_slice(&[0x0e, 0x43, 0x01, 0x00]);
-    edid[16..25].copy_from_slice(&[
+    edid[0..12].copy_from_slice(&[
+        0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x0e, 0x43, 0x01, 0x00,
+    ]);
+    edid[16..35].copy_from_slice(&[
         1,
         36,
         1,
@@ -1527,13 +1515,21 @@ pub fn generate_edid_1_4(width: u32, height: u32) -> [u8; 128] {
         ((h * 254) / 9600).clamp(1, 255) as u8,
         120,
         0x06,
+        0xee,
+        0x91,
+        0xa3,
+        0x54,
+        0x4c,
+        0x99,
+        0x26,
+        0x0f,
+        0x50,
+        0x54,
     ]);
-    edid[25..35].copy_from_slice(&[0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54]);
-
     let (hblank, vblank) = (160u32, 45u32);
-    let pclk_10khz =
+    let pclk =
         ((u64::from(w + hblank) * u64::from(h + vblank) * 60) / 10_000).clamp(1, 65535) as u16;
-    edid[54..56].copy_from_slice(&pclk_10khz.to_le_bytes());
+    edid[54..56].copy_from_slice(&pclk.to_le_bytes());
     let (w_mm, h_mm) = (((w * 254) / 960).min(4095), ((h * 254) / 960).min(4095));
     edid[56..72].copy_from_slice(&[
         (w & 0xff) as u8,
@@ -1561,43 +1557,32 @@ pub fn generate_edid_1_4(width: u32, height: u32) -> [u8; 128] {
     edid
 }
 
-fn transfer_to_host_2d(
-    res: &mut GpuResource2D,
-    rx: u32,
-    ry: u32,
-    rw: u32,
-    rh: u32,
-    offset: u64,
-    mem: &DmaMemory,
-) {
-    if res.backing.is_empty() || rw == 0 || rh == 0 {
+fn transfer_to_host_2d(res: &mut GpuResource2D, r: GpuRect, offset: u64, mem: &DmaMemory) {
+    if res.backing.is_empty() || r.width == 0 || r.height == 0 {
         return;
     }
     let stride = (res.width as usize) * 4;
-    let copy_h = rh.min(res.height.saturating_sub(ry)) as usize;
-    let row_bytes = (rw.min(res.width.saturating_sub(rx)) as usize) * 4;
+    let copy_h = r.height.min(res.height.saturating_sub(r.y)) as usize;
+    let row_bytes = (r.width.min(res.width.saturating_sub(r.x)) as usize) * 4;
     let mut row_buf = vec![0u8; row_bytes];
     for row in 0..copy_h {
         let mut src_off = (offset as usize) + row * stride;
         let mut dst_pos = 0;
-        for entry in &res.backing {
-            let elen = entry.length as usize;
+        for &(addr, length) in &res.backing {
+            let elen = length as usize;
             if src_off >= elen {
                 src_off -= elen;
                 continue;
             }
             let take = (elen - src_off).min(row_bytes - dst_pos);
-            let _ = mem.read_slice(
-                entry.addr + src_off as u64,
-                &mut row_buf[dst_pos..dst_pos + take],
-            );
+            let _ = mem.read_slice(addr + src_off as u64, &mut row_buf[dst_pos..dst_pos + take]);
             dst_pos += take;
             src_off = 0;
             if dst_pos >= row_bytes {
                 break;
             }
         }
-        let dst_off = ((ry as usize) + row) * stride + (rx as usize) * 4;
+        let dst_off = ((r.y as usize) + row) * stride + (r.x as usize) * 4;
         if dst_off + row_bytes > res.pixels.len() {
             break;
         }
@@ -1612,60 +1597,38 @@ fn transfer_to_host_2d(
 fn convert_row_to_rgba(format: u32, src: &[u8], dst: &mut [u8]) {
     let ((s_px, _), (d_px, _)) = (src.as_chunks::<4>(), dst.as_chunks_mut::<4>());
     match format {
-        FORMAT_R8G8B8A8_UNORM => dst.copy_from_slice(src),
         FORMAT_R8G8B8X8_UNORM => {
-            for (s, d) in s_px.iter().zip(d_px.iter_mut()) {
+            for (s, d) in s_px.iter().zip(d_px) {
                 *d = [s[0], s[1], s[2], 0xff];
             }
         }
         FORMAT_B8G8R8A8_UNORM => {
-            for (s, d) in s_px.iter().zip(d_px.iter_mut()) {
+            for (s, d) in s_px.iter().zip(d_px) {
                 *d = [s[2], s[1], s[0], s[3]];
             }
         }
         FORMAT_B8G8R8X8_UNORM => {
-            for (s, d) in s_px.iter().zip(d_px.iter_mut()) {
+            for (s, d) in s_px.iter().zip(d_px) {
                 *d = [s[2], s[1], s[0], 0xff];
             }
         }
-        FORMAT_A8R8G8B8_UNORM | FORMAT_X8R8G8B8_UNORM => {
-            let opaque = format == FORMAT_X8R8G8B8_UNORM;
-            for (s, d) in s_px.iter().zip(d_px.iter_mut()) {
-                *d = [s[1], s[2], s[3], if opaque { 0xff } else { s[0] }];
+        FORMAT_A8R8G8B8_UNORM => {
+            for (s, d) in s_px.iter().zip(d_px) {
+                *d = [s[1], s[2], s[3], s[0]];
+            }
+        }
+        FORMAT_X8R8G8B8_UNORM => {
+            for (s, d) in s_px.iter().zip(d_px) {
+                *d = [s[1], s[2], s[3], 0xff];
             }
         }
         _ => dst.copy_from_slice(src),
     }
 }
 
-fn make_hdr(resp_type: u32, flags: u32) -> Vec<u8> {
-    let mut out = vec![0u8; CTRL_HDR_SIZE];
-    out[0..4].copy_from_slice(&resp_type.to_le_bytes());
-    out[4..8].copy_from_slice(&flags.to_le_bytes());
-    out
-}
-
-fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-fn read_u64_le(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::virtio::virgl::RetiredFence;
 
     #[test]
     fn edid_1_4_has_valid_header_checksum_and_resolution() {
@@ -1682,7 +1645,6 @@ mod tests {
 
     #[test]
     fn fence_retirement_handles_per_context_and_32bit_wrap() {
-        // Per-context 64-bit fences must match ctx_id, ring_idx, and timeline.
         let r_ctx = RetiredFence {
             ctx_id: 2,
             ring_idx: 1,
@@ -1695,7 +1657,6 @@ mod tests {
         assert!(!fence_is_retired(true, 2, 0, 100, r_ctx));
         assert!(!fence_is_retired(false, 0, 0, 100, r_ctx));
 
-        // Legacy 32-bit wrap-around: backend_id = u32::MAX, retired = 2.
         let r_wrap = RetiredFence {
             ctx_id: 0,
             ring_idx: 0,
@@ -1709,23 +1670,18 @@ mod tests {
     #[test]
     fn translate_guest_iovecs_rejects_oversized_counts_and_tseg() {
         use crate::memory::GuestMemory;
-
         let mem = Arc::new(GuestMemory::new(4 * 1024 * 1024).unwrap());
         mem.set_protected_tseg_size(1024 * 1024);
         let dma = mem.dma_view();
-
         assert!(VirtioGpu::translate_guest_iovecs(&[0u8; 16], 1_000_000, &dma).is_none());
 
-        let mut tseg_entry = [0u8; 16];
-        tseg_entry[0..8].copy_from_slice(&0x30_0000u64.to_le_bytes());
-        tseg_entry[8..12].copy_from_slice(&4096u32.to_le_bytes());
-        assert!(VirtioGpu::translate_guest_iovecs(&tseg_entry, 1, &dma).is_none());
+        let mut entry = [0u8; 16];
+        entry[0..8].copy_from_slice(&0x30_0000u64.to_le_bytes());
+        entry[8..12].copy_from_slice(&4096u32.to_le_bytes());
+        assert!(VirtioGpu::translate_guest_iovecs(&entry, 1, &dma).is_none());
 
-        let mut ok_entry = [0u8; 16];
-        ok_entry[0..8].copy_from_slice(&0x10_0000u64.to_le_bytes());
-        ok_entry[8..12].copy_from_slice(&4096u32.to_le_bytes());
-        let iovs = VirtioGpu::translate_guest_iovecs(&ok_entry, 1, &dma).unwrap();
-        assert_eq!(iovs.0.len(), 1);
-        assert_eq!(iovs.0[0].iov_len, 4096);
+        entry[0..8].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        let iovs = VirtioGpu::translate_guest_iovecs(&entry, 1, &dma).unwrap();
+        assert_eq!((iovs.0.len(), iovs.0[0].iov_len), (1, 4096));
     }
 }

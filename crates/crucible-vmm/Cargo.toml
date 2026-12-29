@@ -11,12 +11,15 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+acpi_tables = "0.2"
 bytemuck = { version = "1.25", features = ["derive"] }
 kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
 kvm-ioctls = "0.25"
 libc.workspace = true
 libloading = "0.9"
+parking_lot = "0.12"
 png.workspace = true
+postcard = { version = "1", features = ["alloc"] }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,7 +27,9 @@ thiserror.workspace = true
 vhost = { version = "0.18", features = ["vhost-user-frontend", "vhost-kern", "vhost-vsock"] }
 virtio-queue = "0.18"
 vm-memory = { version = "0.18", features = ["backend-mmap"] }
+vm-superio = "0.8"
 vmm-sys-util = "0.15"
+zerocopy = { version = "0.8", features = ["derive"] }
 
 [dev-dependencies]
 tempfile.workspace = true

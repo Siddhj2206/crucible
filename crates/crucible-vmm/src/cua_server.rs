@@ -1,13 +1,11 @@
 //! First-class Skydive Computer-Use (`cua.sock`) server and `ScanoutBroker`.
 //!
-//! Zero `unsafe` code: uses `rustix::fs` for sealed `memfd` snapshots and
-//! `vmm_sys_util::epoll::Epoll` for the 0%-idle-CPU accept loop, with bounded
-//! concurrent client slots and cancellation propagation across waits/batches.
+//! Zero `unsafe` code: uses `vmm_sys_util::epoll::Epoll` for the 0%-idle-CPU accept loop,
+//! bounded concurrent client slots, and cancellation propagation across waits/batches.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::FileExt;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +13,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
 use serde::{Deserialize, Serialize};
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::EventFd;
@@ -36,28 +33,7 @@ const MAX_CONCURRENT_CUA_CLIENTS: usize = 16;
 const EPOLL_LISTEN: u64 = 1;
 const EPOLL_STOP: u64 = 2;
 
-fn create_sealed_memfd(rgba: &[u8]) -> Option<OwnedFd> {
-    if rgba.is_empty() {
-        return None;
-    }
-    let fd = memfd_create(
-        c"crucible-cua-cap",
-        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-    )
-    .ok()?;
-    ftruncate(&fd, rgba.len() as u64).ok()?;
-    let file = File::from(fd);
-    file.write_all_at(rgba, 0).ok()?;
-    let fd = OwnedFd::from(file);
-    fcntl_add_seals(
-        &fd,
-        SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
-    )
-    .ok()?;
-    Some(fd)
-}
-
-/// Manages immutable sealed `memfd` snapshots and PNG export over [`FrameSurface`].
+/// Manages PNG export over [`FrameSurface`].
 pub struct ScanoutBroker {
     surface: Arc<FrameSurface>,
 }
@@ -69,16 +45,6 @@ impl ScanoutBroker {
 
     pub fn surface(&self) -> &Arc<FrameSurface> {
         &self.surface
-    }
-
-    pub fn capture_sealed_memfd(&self) -> Option<(u32, u32, u64, OwnedFd)> {
-        let (w, h, generation, pixels) = self.surface.try_snapshot_rgba().ok()?;
-        let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-        if w == 0 || h == 0 || pixels.len() < expected {
-            return None;
-        }
-        let fd = create_sealed_memfd(&pixels[..expected])?;
-        Some((w, h, generation, fd))
     }
 
     pub fn capture_png(&self, dest: &Path) -> Result<(u32, u32, u64)> {
@@ -97,18 +63,15 @@ impl ScanoutBroker {
         {
             fs::create_dir_all(parent)?;
         }
-        let file = File::create(dest)?;
-        let mut encoder = png::Encoder::new(BufWriter::new(file), w, h);
+        let mut encoder = png::Encoder::new(BufWriter::new(File::create(dest)?), w, h);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        let mut png_writer = encoder
+        let mut wtr = encoder
             .write_header()
             .map_err(|e| VmmError::Config(format!("PNG header error: {e}")))?;
-        png_writer
-            .write_image_data(&pixels[..expected])
+        wtr.write_image_data(&pixels[..expected])
             .map_err(|e| VmmError::Config(format!("PNG encode error: {e}")))?;
-        png_writer
-            .finish()
+        wtr.finish()
             .map_err(|e| VmmError::Config(format!("PNG finish error: {e}")))?;
         Ok((w, h, generation))
     }
@@ -168,7 +131,6 @@ pub enum CuaRequest {
 fn default_wait_timeout_ms() -> u64 {
     5_000
 }
-
 fn default_quiet_ms() -> u64 {
     250
 }
@@ -207,7 +169,6 @@ impl CuaResponse {
             ..Self::default()
         }
     }
-
     fn err(msg: impl Into<String>) -> Self {
         Self {
             ok: false,
@@ -221,55 +182,21 @@ fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> std::io::Result<Option<String>> {
-    let mut buf = Vec::new();
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return if buf.is_empty() {
-                Ok(None)
-            } else {
-                String::from_utf8(buf)
-                    .map(Some)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            };
-        }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let need = buf.len() + pos + 1;
-            if need > max_bytes {
-                reader.consume(pos + 1);
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "request line exceeds maximum length",
-                ));
-            }
-            buf.extend_from_slice(&available[..=pos]);
-            reader.consume(pos + 1);
-            return String::from_utf8(buf)
-                .map(Some)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
-        }
-        let len = available.len();
-        if buf.len() + len > max_bytes {
-            reader.consume(len);
-            while let Ok(more) = reader.fill_buf() {
-                if more.is_empty() {
-                    break;
-                }
-                if let Some(pos) = more.iter().position(|&b| b == b'\n') {
-                    reader.consume(pos + 1);
-                    break;
-                }
-                let n = more.len();
-                reader.consume(n);
-            }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "request line exceeds maximum length",
-            ));
-        }
-        buf.extend_from_slice(available);
-        reader.consume(len);
+    let mut line = String::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
     }
+    if n > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request line exceeds maximum length",
+        ));
+    }
+    Ok(Some(line))
 }
 
 pub fn send_cua_request(socket_path: &Path, req: &CuaRequest) -> Result<CuaResponse> {
@@ -300,7 +227,6 @@ pub fn send_cua_request(socket_path: &Path, req: &CuaRequest) -> Result<CuaRespo
 }
 
 struct ClientSlotGuard(Arc<AtomicUsize>);
-
 impl Drop for ClientSlotGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
@@ -369,28 +295,23 @@ fn run_cua_accept_loop(
     broker: Arc<ScanoutBroker>,
     input_mux: Option<VirtioInputMux>,
 ) {
-    let Ok(epoll) = Epoll::new() else {
-        return;
-    };
-    let _ = epoll.ctl(
-        ControlOperation::Add,
-        listener.as_raw_fd(),
-        EpollEvent::new(EventSet::IN, EPOLL_LISTEN),
-    );
-    let _ = epoll.ctl(
-        ControlOperation::Add,
-        stop_fd.as_raw_fd(),
-        EpollEvent::new(EventSet::IN, EPOLL_STOP),
-    );
+    let Ok(epoll) = Epoll::new() else { return };
+    for (fd, tok) in [
+        (listener.as_raw_fd(), EPOLL_LISTEN),
+        (stop_fd.as_raw_fd(), EPOLL_STOP),
+    ] {
+        let _ = epoll.ctl(
+            ControlOperation::Add,
+            fd,
+            EpollEvent::new(EventSet::IN, tok),
+        );
+    }
 
     let active_clients = Arc::new(AtomicUsize::new(0));
     let mut clients: Vec<JoinHandle<()>> = Vec::new();
     let mut events = [EpollEvent::new(EventSet::empty(), 0); 8];
 
-    loop {
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
+    while !stop.load(Ordering::Acquire) {
         let n = match epoll.wait(-1, &mut events) {
             Ok(n) => n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -404,22 +325,22 @@ fn run_cua_accept_loop(
             }
             if ev.data() == EPOLL_LISTEN {
                 while let Ok((mut stream, _)) = listener.accept() {
-                    let prev = active_clients.fetch_add(1, Ordering::AcqRel);
-                    if prev >= MAX_CONCURRENT_CUA_CLIENTS {
+                    if active_clients.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CUA_CLIENTS {
                         active_clients.fetch_sub(1, Ordering::AcqRel);
-                        let resp = CuaResponse::err("too many concurrent CUA clients");
-                        if let Ok(mut encoded) = serde_json::to_string(&resp) {
-                            encoded.push('\n');
-                            let _ = stream.write_all(encoded.as_bytes());
-                        }
+                        send_json_line(
+                            &mut stream,
+                            &CuaResponse::err("too many concurrent CUA clients"),
+                        );
                         continue;
                     }
                     let _ = stream.set_nonblocking(false);
                     let guard = ClientSlotGuard(Arc::clone(&active_clients));
-                    let ctl_c = ctl.clone();
-                    let broker_c = Arc::clone(&broker);
-                    let mux_c = input_mux.clone();
-                    let stop_c = Arc::clone(&stop);
+                    let (ctl_c, broker_c, mux_c, stop_c) = (
+                        ctl.clone(),
+                        Arc::clone(&broker),
+                        input_mux.clone(),
+                        Arc::clone(&stop),
+                    );
                     if let Ok(h) = thread::Builder::new()
                         .name("crucible-cua-cli".into())
                         .spawn(move || {
@@ -463,8 +384,10 @@ fn handle_cua_client(
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut =>
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
             {
                 continue;
             }
@@ -478,7 +401,8 @@ fn handle_cua_client(
             continue;
         }
         let resp = match serde_json::from_str::<CuaRequest>(trimmed) {
-            Ok(req) => dispatch_cua_request(req, stop, ctl, broker, input_mux),
+            Ok(req) => dispatch_cua_request(req, stop, ctl, broker, input_mux)
+                .unwrap_or_else(CuaResponse::err),
             Err(err) => CuaResponse::err(format!("invalid request JSON: {err}")),
         };
         if !send_json_line(&mut writer, &resp) {
@@ -495,26 +419,29 @@ fn send_json_line(writer: &mut UnixStream, resp: &CuaResponse) -> bool {
     writer.write_all(encoded.as_bytes()).is_ok() && writer.flush().is_ok()
 }
 
+fn require_mux(input_mux: Option<&VirtioInputMux>) -> std::result::Result<&VirtioInputMux, String> {
+    input_mux.ok_or_else(|| "VM is headless (no virtio-input device attached)".into())
+}
+
 fn dispatch_cua_request(
     req: CuaRequest,
     stop: &AtomicBool,
     ctl: &VmmControlHandle,
     broker: &ScanoutBroker,
     input_mux: Option<&VirtioInputMux>,
-) -> CuaResponse {
-    match req {
+) -> std::result::Result<CuaResponse, String> {
+    let ok = CuaResponse::ok();
+    Ok(match req {
         CuaRequest::Status => CuaResponse {
             frame: Some(broker.surface().snapshot_meta()),
             input: input_mux.map(VirtioInputMux::arbitration_status),
             paused: Some(ctl.is_paused()),
             checkpoints: Some(ctl.list_checkpoints()),
-            ..CuaResponse::ok()
+            ..ok
         },
         CuaRequest::Batch { actions } => {
-            let Some(mux) = input_mux else {
-                return CuaResponse::err("VM is headless (no virtio-input device attached)");
-            };
-            let _batch_guard = mux.lock_batch();
+            let mux = require_mux(input_mux)?;
+            let _guard = mux.lock_batch();
             let mut actuator = mux.clone();
             let report = execute_batch_with_cancel(
                 &ActionBatch { actions },
@@ -525,7 +452,7 @@ fn dispatch_cua_request(
             CuaResponse {
                 frame: Some(report.frame.clone()),
                 batch: Some(report),
-                ..CuaResponse::ok()
+                ..ok
             }
         }
         CuaRequest::WaitChange {
@@ -540,7 +467,7 @@ fn dispatch_cua_request(
             CuaResponse {
                 changed: Some(updated.is_some()),
                 frame: Some(updated.unwrap_or_else(|| broker.surface().snapshot_meta())),
-                ..CuaResponse::ok()
+                ..ok
             }
         }
         CuaRequest::WaitIdle {
@@ -555,26 +482,25 @@ fn dispatch_cua_request(
             CuaResponse {
                 settled: Some(settled.is_some()),
                 frame: Some(settled.unwrap_or_else(|| broker.surface().snapshot_meta())),
-                ..CuaResponse::ok()
+                ..ok
             }
         }
-        CuaRequest::Capture { path } => match broker.capture_png(&path) {
-            Ok((w, h, generation)) => CuaResponse {
+        CuaRequest::Capture { path } => {
+            let (width, height, generation) =
+                broker.capture_png(&path).map_err(|e| e.to_string())?;
+            CuaResponse {
                 frame: Some(FrameMeta {
                     generation,
-                    width: w,
-                    height: h,
+                    width,
+                    height,
                     dirty_rects: Vec::new(),
                 }),
                 capture_path: Some(path),
-                ..CuaResponse::ok()
-            },
-            Err(err) => CuaResponse::err(err.to_string()),
-        },
+                ..ok
+            }
+        }
         CuaRequest::ReleaseInput { source } => {
-            let Some(mux) = input_mux else {
-                return CuaResponse::err("VM is headless (no virtio-input device attached)");
-            };
+            let mux = require_mux(input_mux)?;
             match source {
                 ReleaseInputSource::Agent => mux.release_source(InputSource::Agent),
                 ReleaseInputSource::Human => mux.release_source(InputSource::Human),
@@ -585,58 +511,51 @@ fn dispatch_cua_request(
             }
             CuaResponse {
                 input: Some(mux.arbitration_status()),
-                ..CuaResponse::ok()
+                ..ok
             }
         }
         CuaRequest::SetInputPolicy { policy } => {
-            let Some(mux) = input_mux else {
-                return CuaResponse::err("VM is headless (no virtio-input device attached)");
-            };
+            let mux = require_mux(input_mux)?;
             mux.set_policy(policy);
             CuaResponse {
                 input: Some(mux.arbitration_status()),
-                ..CuaResponse::ok()
+                ..ok
             }
         }
-        CuaRequest::Checkpoint { name } => match ctl.checkpoint(&name) {
-            Ok(info) => CuaResponse {
-                checkpoint: Some(info),
-                ..CuaResponse::ok()
-            },
-            Err(err) => CuaResponse::err(err.to_string()),
+        CuaRequest::Checkpoint { name } => CuaResponse {
+            checkpoint: Some(ctl.checkpoint(&name).map_err(|e| e.to_string())?),
+            ..ok
         },
-        CuaRequest::Rewind { name } => match ctl.rewind(&name) {
-            Ok(report) => CuaResponse {
-                rewind: Some(report),
-                ..CuaResponse::ok()
-            },
-            Err(err) => CuaResponse::err(err.to_string()),
+        CuaRequest::Rewind { name } => CuaResponse {
+            rewind: Some(ctl.rewind(&name).map_err(|e| e.to_string())?),
+            ..ok
         },
         CuaRequest::ListCheckpoints => CuaResponse {
             checkpoints: Some(ctl.list_checkpoints()),
-            ..CuaResponse::ok()
+            ..ok
         },
-        CuaRequest::DeleteCheckpoint { name } => match ctl.delete_checkpoint(&name) {
-            Ok(true) => CuaResponse {
+        CuaRequest::DeleteCheckpoint { name } => {
+            if !ctl.delete_checkpoint(&name).map_err(|e| e.to_string())? {
+                return Err(format!("checkpoint '{name}' not found"));
+            }
+            CuaResponse {
                 checkpoints: Some(ctl.list_checkpoints()),
-                ..CuaResponse::ok()
-            },
-            Ok(false) => CuaResponse::err(format!("checkpoint '{name}' not found")),
-            Err(err) => CuaResponse::err(err.to_string()),
-        },
-        CuaRequest::Pause => match ctl.pause() {
-            Ok(()) => CuaResponse {
+                ..ok
+            }
+        }
+        CuaRequest::Pause => {
+            ctl.pause().map_err(|e| e.to_string())?;
+            CuaResponse {
                 paused: Some(ctl.is_paused()),
-                ..CuaResponse::ok()
-            },
-            Err(err) => CuaResponse::err(err.to_string()),
-        },
+                ..ok
+            }
+        }
         CuaRequest::Resume => {
             ctl.resume();
             CuaResponse {
                 paused: Some(ctl.is_paused()),
-                ..CuaResponse::ok()
+                ..ok
             }
         }
-    }
+    })
 }

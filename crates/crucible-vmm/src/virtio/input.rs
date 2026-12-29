@@ -1,24 +1,22 @@
 //! Modern VirtIO 1.2 Input devices (`virtio-input`, device ID 18) and
 //! `VirtioInputMux` for concurrent human + CUA agent input with zero stuck keys.
-//!
-//! Uses atomic `SYN_REPORT`-delimited [`InputReport`] queue units:
-//! - Coalesces consecutive pointer-motion reports under queue pressure.
-//! - Preserves key/button transitions and `EV_SYN` boundaries (never drops releases).
-//! - Owns the active in-flight report inside `VirtioInput` to avoid inspect/pop races.
 
 use std::collections::{HashSet, VecDeque};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
+use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use vmm_sys_util::eventfd::EventFd;
+use zerocopy::{Immutable, IntoBytes};
 
 use crate::cua::{InputActuator, MouseButton, VIRTIO_ABS_MAX};
 use crate::error::Result;
 use crate::memory::DmaMemory;
 use crate::virtio::{
     HostEventWake, QueueLimits, VIRTIO_DEVICE_INPUT, VIRTIO_F_VERSION_1, VirtQueue, VirtioDevice,
+    copy_cfg,
 };
 
 const CFG_UNSET: u8 = 0x00;
@@ -50,15 +48,14 @@ pub const ABS_Y: u16 = 0x01;
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
-pub const BTN_SIDE: u16 = 0x113;
 pub const BTN_EXTRA: u16 = 0x114;
 
 const BUS_VIRTUAL: u16 = 0x06;
 const MAX_PENDING_REPORTS: usize = 512;
 const HUMAN_PRIORITY_QUIET_MS: u64 = 1500;
 
-/// A single 8-byte `virtio_input_event` packet (`struct virtio_input_event`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoBytes, Immutable)]
 pub struct VirtioInputEvent {
     pub event_type: u16,
     pub code: u16,
@@ -73,31 +70,18 @@ impl VirtioInputEvent {
             value,
         }
     }
-
     pub const fn syn_report() -> Self {
         Self::new(EV_SYN, SYN_REPORT, 0)
-    }
-
-    pub fn to_le_bytes(self) -> [u8; 8] {
-        let mut out = [0u8; 8];
-        out[0..2].copy_from_slice(&self.event_type.to_le_bytes());
-        out[2..4].copy_from_slice(&self.code.to_le_bytes());
-        out[4..8].copy_from_slice(&self.value.to_le_bytes());
-        out
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReportClass {
-    /// Absolute pointer coordinates (`EV_ABS` + `SYN_REPORT`); safe to replace with newer.
     AbsMove,
-    /// Relative pointer delta (`EV_REL` X/Y + `SYN_REPORT`); safe to accumulate into previous.
     RelMove,
-    /// Key/button transition, scroll, or multi-event release; must never be evicted.
     Critical,
 }
 
-/// Complete `SYN_REPORT`-terminated input report queued as an atomic unit.
 #[derive(Debug, Clone)]
 struct InputReport {
     class: ReportClass,
@@ -106,10 +90,8 @@ struct InputReport {
 
 impl InputReport {
     fn from_slice(events: &[VirtioInputEvent]) -> Self {
-        let mut has_key = false;
-        let mut has_abs = false;
-        let mut has_rel_xy = false;
-        let mut has_other = false;
+        let (mut has_key, mut has_abs, mut has_rel_xy, mut has_other) =
+            (false, false, false, false);
         for ev in events {
             match ev.event_type {
                 EV_SYN => {}
@@ -140,9 +122,8 @@ impl InputReport {
                 true
             }
             (ReportClass::RelMove, ReportClass::RelMove) => {
-                let mut dx = 0i32;
-                let mut dy = 0i32;
-                for ev in self.events.iter().chain(incoming.events.iter()) {
+                let (mut dx, mut dy) = (0i32, 0i32);
+                for ev in self.events.iter().chain(&incoming.events) {
                     if ev.event_type == EV_REL && ev.code == REL_X {
                         dx = dx.saturating_add(ev.value);
                     } else if ev.event_type == EV_REL && ev.code == REL_Y {
@@ -164,7 +145,6 @@ impl InputReport {
     }
 }
 
-/// Which logical VirtIO input device personality this endpoint presents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirtioInputKind {
     Keyboard,
@@ -172,8 +152,6 @@ pub enum VirtioInputKind {
     Mouse,
 }
 
-/// Thread-safe handle allowing host display / CUA threads to inject reports into
-/// a running `VirtioInput` PCI device with zero polling.
 #[derive(Clone)]
 pub struct VirtioInputHandle {
     pending: Arc<Mutex<VecDeque<InputReport>>>,
@@ -181,46 +159,33 @@ pub struct VirtioInputHandle {
 }
 
 impl VirtioInputHandle {
-    /// Queues an atomic `SYN_REPORT`-delimited batch of events and wakes the device worker.
     pub fn push_events(&self, events: &[VirtioInputEvent]) {
         if events.is_empty() {
             return;
         }
         let report = InputReport::from_slice(events);
         {
-            let mut q = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(back) = q.back_mut()
-                && back.try_coalesce_with(&report)
-            {
-                // Coalesced into the trailing motion report.
+            let mut q = self.pending.lock();
+            if q.back_mut().is_some_and(|b| b.try_coalesce_with(&report)) {
+                // Coalesced into trailing motion report.
             } else if q.len() < MAX_PENDING_REPORTS {
                 q.push_back(report);
             } else if report.class == ReportClass::Critical {
-                // Under pressure, evict the oldest non-critical motion report first so
-                // key/button transitions and releases are never dropped.
                 if let Some(pos) = q.iter().position(|r| r.class != ReportClass::Critical) {
                     q.remove(pos);
-                    q.push_back(report);
-                } else {
-                    // Queue is full of critical reports; allow brief overrun rather than
-                    // dropping a key release and leaving a stuck modifier.
-                    q.push_back(report);
                 }
+                q.push_back(report);
             }
-            // Non-critical motion reports when full are safely dropped.
         }
         let _ = self.wake_fd.write(1);
     }
 }
 
-/// VirtIO 1.2 Input device (`VIRTIO_DEVICE_INPUT = 18`).
 pub struct VirtioInput {
     kind: VirtioInputKind,
     select: u8,
     subsel: u8,
     pending: Arc<Mutex<VecDeque<InputReport>>>,
-    /// Events of the currently draining report (owned exclusively by the device worker,
-    /// eliminating any front-inspect / pop lock race).
     in_flight: VecDeque<VirtioInputEvent>,
     wake_fd: Arc<EventFd>,
 }
@@ -259,28 +224,20 @@ impl VirtioInput {
                 VirtioInputKind::Mouse => b"crucible-mouse-0".to_vec(),
             },
             CFG_ID_DEVIDS => {
-                let product: u16 = match self.kind {
-                    VirtioInputKind::Keyboard => 0x0001,
-                    VirtioInputKind::Tablet => 0x0002,
-                    VirtioInputKind::Mouse => 0x0003,
+                let prod = match self.kind {
+                    VirtioInputKind::Keyboard => 1u16,
+                    VirtioInputKind::Tablet => 2,
+                    VirtioInputKind::Mouse => 3,
                 };
-                let mut out = [0u8; 8];
-                out[0..2].copy_from_slice(&BUS_VIRTUAL.to_le_bytes());
-                out[2..4].copy_from_slice(&0x1af4u16.to_le_bytes());
-                out[4..6].copy_from_slice(&product.to_le_bytes());
-                out[6..8].copy_from_slice(&1u16.to_le_bytes());
-                out.to_vec()
+                [BUS_VIRTUAL, 0x1af4, prod, 1].as_bytes().to_vec()
             }
             CFG_PROP_BITS => Vec::new(),
             CFG_EV_BITS => self.build_ev_bits(u16::from(self.subsel)),
-            CFG_ABS_INFO if self.kind == VirtioInputKind::Tablet => {
-                if u16::from(self.subsel) == ABS_X || u16::from(self.subsel) == ABS_Y {
-                    let mut out = [0u8; 20];
-                    out[4..8].copy_from_slice(&VIRTIO_ABS_MAX.to_le_bytes());
-                    out.to_vec()
-                } else {
-                    Vec::new()
-                }
+            CFG_ABS_INFO
+                if self.kind == VirtioInputKind::Tablet
+                    && matches!(u16::from(self.subsel), ABS_X | ABS_Y) =>
+            {
+                [0u32, VIRTIO_ABS_MAX, 0, 0, 0].as_bytes().to_vec()
             }
             _ => Vec::new(),
         }
@@ -296,81 +253,53 @@ impl VirtioInput {
                 max_bit = Some(max_bit.map_or(b, |m| m.max(b)));
             }
         };
-
         match (self.kind, ev_type) {
-            (VirtioInputKind::Keyboard, EV_SYN) => {
-                for b in [EV_SYN, EV_KEY, EV_LED, EV_REP] {
-                    set_bit(b);
-                }
+            (VirtioInputKind::Keyboard, EV_SYN) => [EV_SYN, EV_KEY, EV_LED, EV_REP]
+                .into_iter()
+                .for_each(&mut set_bit),
+            (VirtioInputKind::Keyboard, EV_KEY) => (1..=248u16).for_each(&mut set_bit),
+            (VirtioInputKind::Keyboard, EV_LED) => (0..=4u16).for_each(&mut set_bit),
+            (VirtioInputKind::Tablet, EV_SYN) => [EV_SYN, EV_KEY, EV_REL, EV_ABS]
+                .into_iter()
+                .for_each(&mut set_bit),
+            (VirtioInputKind::Tablet | VirtioInputKind::Mouse, EV_KEY) => {
+                (BTN_LEFT..=BTN_EXTRA).for_each(&mut set_bit)
             }
-            (VirtioInputKind::Keyboard, EV_KEY) => {
-                for code in 1..=248u16 {
-                    set_bit(code);
-                }
-            }
-            (VirtioInputKind::Keyboard, EV_LED) => {
-                for led in 0..=4u16 {
-                    set_bit(led);
-                }
-            }
-            (VirtioInputKind::Tablet, EV_SYN) => {
-                for b in [EV_SYN, EV_KEY, EV_REL, EV_ABS] {
-                    set_bit(b);
-                }
-            }
-            (VirtioInputKind::Tablet, EV_KEY) | (VirtioInputKind::Mouse, EV_KEY) => {
-                for btn in BTN_LEFT..=BTN_EXTRA {
-                    set_bit(btn);
-                }
-            }
-            (VirtioInputKind::Tablet, EV_ABS) => {
-                set_bit(ABS_X);
-                set_bit(ABS_Y);
-            }
+            (VirtioInputKind::Tablet, EV_ABS) => [ABS_X, ABS_Y].into_iter().for_each(&mut set_bit),
             (VirtioInputKind::Tablet, EV_REL) => {
-                for b in [REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES] {
-                    set_bit(b);
-                }
+                [REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES]
+                    .into_iter()
+                    .for_each(&mut set_bit)
             }
             (VirtioInputKind::Mouse, EV_SYN) => {
-                for b in [EV_SYN, EV_KEY, EV_REL] {
-                    set_bit(b);
-                }
+                [EV_SYN, EV_KEY, EV_REL].into_iter().for_each(&mut set_bit)
             }
-            (VirtioInputKind::Mouse, EV_REL) => {
-                for b in [
-                    REL_X,
-                    REL_Y,
-                    REL_HWHEEL,
-                    REL_WHEEL,
-                    REL_WHEEL_HI_RES,
-                    REL_HWHEEL_HI_RES,
-                ] {
-                    set_bit(b);
-                }
-            }
+            (VirtioInputKind::Mouse, EV_REL) => [
+                REL_X,
+                REL_Y,
+                REL_HWHEEL,
+                REL_WHEEL,
+                REL_WHEEL_HI_RES,
+                REL_HWHEEL_HI_RES,
+            ]
+            .into_iter()
+            .for_each(&mut set_bit),
             _ => {}
         }
-
         max_bit.map_or_else(Vec::new, |m| bits[..(m / 8) + 1].to_vec())
     }
 
     fn drain_to_eventq(&mut self, queue: &mut VirtQueue, mem: &DmaMemory) -> Result<bool> {
-        if !queue.ready {
+        if !queue.ready() {
             return Ok(false);
         }
         let mut delivered = false;
         loop {
             if self.in_flight.is_empty() {
-                let next_report = self
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .pop_front();
-                match next_report {
-                    Some(r) => self.in_flight.extend(r.events),
-                    None => break,
-                }
+                let Some(r) = self.pending.lock().pop_front() else {
+                    break;
+                };
+                self.in_flight.extend(r.events);
             }
             let Some(chain) = queue.pop_validated(mem, QueueLimits::CONTROL)? else {
                 break;
@@ -378,18 +307,12 @@ impl VirtioInput {
             let Some(ev) = self.in_flight.pop_front() else {
                 break;
             };
-            let bytes = ev.to_le_bytes();
             let mut written = 0u32;
-            for desc in &chain.writable {
-                if desc.len >= 8 {
-                    mem.write_slice(desc.addr, &bytes)?;
-                    written = 8;
-                    break;
-                }
+            if let Some(d) = chain.writable.iter().find(|d| d.len >= 8) {
+                mem.write_slice(d.addr, ev.as_bytes())?;
+                written = 8;
             }
-            if queue.push_used(mem, chain.head, written)? {
-                delivered = true;
-            }
+            delivered |= queue.push_used(mem, chain.head, written)?;
         }
         Ok(delivered)
     }
@@ -399,15 +322,12 @@ impl VirtioDevice for VirtioInput {
     fn device_id(&self) -> u32 {
         VIRTIO_DEVICE_INPUT
     }
-
     fn features(&self) -> u64 {
         VIRTIO_F_VERSION_1
     }
-
     fn queue_max_sizes(&self) -> &[u16] {
         &[64, 64]
     }
-
     fn snapshot_support(&self) -> crate::checkpoint::SnapshotSupport {
         crate::checkpoint::SnapshotSupport::Reconstructible
     }
@@ -415,16 +335,10 @@ impl VirtioDevice for VirtioInput {
     fn config_read(&self, offset: u64, data: &mut [u8]) {
         let payload = self.build_config_payload();
         let mut cfg = [0u8; 136];
-        cfg[0] = self.select;
-        cfg[1] = self.subsel;
         let copy_len = payload.len().min(128);
-        cfg[2] = copy_len as u8;
+        (cfg[0], cfg[1], cfg[2]) = (self.select, self.subsel, copy_len as u8);
         cfg[8..8 + copy_len].copy_from_slice(&payload[..copy_len]);
-
-        let off = offset as usize;
-        for (i, dst) in data.iter_mut().enumerate() {
-            *dst = cfg.get(off + i).copied().unwrap_or(0);
-        }
+        copy_cfg(&cfg, offset, data);
     }
 
     fn config_write(&mut self, offset: u64, data: &[u8]) {
@@ -441,10 +355,7 @@ impl VirtioDevice for VirtioInput {
         self.select = CFG_UNSET;
         self.subsel = 0;
         self.in_flight.clear();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.pending.lock().clear();
     }
 
     fn host_wake_fd(&self) -> Option<RawFd> {
@@ -477,15 +388,12 @@ impl VirtioDevice for VirtioInput {
         }
         let mut acked = false;
         while let Some(chain) = queue.pop_validated(mem, QueueLimits::CONTROL)? {
-            if queue.push_used(mem, chain.head, 0)? {
-                acked = true;
-            }
+            acked |= queue.push_used(mem, chain.head, 0)?;
         }
         Ok(acked)
     }
 }
 
-/// Identifies whether an input stream originates from the human GUI or a CUA agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputSource {
@@ -493,7 +401,6 @@ pub enum InputSource {
     Agent,
 }
 
-/// Human/agent co-pilot input arbitration policy.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputArbitrationPolicy {
@@ -503,7 +410,6 @@ pub enum InputArbitrationPolicy {
     HumanOnly,
 }
 
-/// Snapshot of live human/agent input arbitration state exposed over `cua.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputArbitrationStatus {
     pub policy: InputArbitrationPolicy,
@@ -516,10 +422,8 @@ pub struct InputArbitrationStatus {
 }
 
 struct HeldState {
-    human_keys: HashSet<u16>,
-    agent_keys: HashSet<u16>,
-    human_buttons: HashSet<u16>,
-    agent_buttons: HashSet<u16>,
+    keys: [HashSet<u16>; 2],
+    buttons: [HashSet<u16>; 2],
     scroll_v_acc: i32,
     scroll_h_acc: i32,
     policy: InputArbitrationPolicy,
@@ -530,10 +434,8 @@ struct HeldState {
 impl Default for HeldState {
     fn default() -> Self {
         Self {
-            human_keys: HashSet::new(),
-            agent_keys: HashSet::new(),
-            human_buttons: HashSet::new(),
-            agent_buttons: HashSet::new(),
+            keys: Default::default(),
+            buttons: Default::default(),
             scroll_v_acc: 0,
             scroll_h_acc: 0,
             policy: InputArbitrationPolicy::CoPilot,
@@ -543,8 +445,6 @@ impl Default for HeldState {
     }
 }
 
-/// Multiplexes human Wayland input and AI agent CUA input onto the three VirtIO
-/// input endpoints while tracking held keys/buttons per source to prevent stuck keys.
 #[derive(Clone)]
 pub struct VirtioInputMux {
     keyboard: VirtioInputHandle,
@@ -569,28 +469,25 @@ impl VirtioInputMux {
         }
     }
 
-    pub fn lock_batch(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.batch_lock.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn lock_batch(&self) -> MutexGuard<'_, ()> {
+        self.batch_lock.lock()
     }
 
     pub fn arbitration_status(&self) -> InputArbitrationStatus {
-        let h = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let h = self.held.lock();
         InputArbitrationStatus {
             policy: h.policy,
             active_owner: h.active_owner,
-            held_human_keys: h.human_keys.len(),
-            held_agent_keys: h.agent_keys.len(),
-            held_human_buttons: h.human_buttons.len(),
-            held_agent_buttons: h.agent_buttons.len(),
+            held_human_keys: h.keys[0].len(),
+            held_agent_keys: h.keys[1].len(),
+            held_human_buttons: h.buttons[0].len(),
+            held_agent_buttons: h.buttons[1].len(),
             last_human_input_ms_ago: h.last_human_input.map(|t| t.elapsed().as_millis() as u64),
         }
     }
 
     pub fn set_policy(&self, policy: InputArbitrationPolicy) {
-        {
-            let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            h.policy = policy;
-        }
+        self.held.lock().policy = policy;
         if policy == InputArbitrationPolicy::HumanOnly {
             self.release_source(InputSource::Agent);
         }
@@ -598,24 +495,21 @@ impl VirtioInputMux {
 
     fn authorize_source(&self, source: InputSource) -> bool {
         let release_agent = {
-            let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let mut h = self.held.lock();
             match source {
                 InputSource::Human => {
                     h.last_human_input = Some(Instant::now());
                     h.active_owner = InputSource::Human;
-                    !h.agent_keys.is_empty() || !h.agent_buttons.is_empty()
+                    !h.keys[1].is_empty() || !h.buttons[1].is_empty()
                 }
                 InputSource::Agent => {
-                    match h.policy {
-                        InputArbitrationPolicy::HumanOnly => return false,
-                        InputArbitrationPolicy::HumanPriority => {
-                            if h.last_human_input.is_some_and(|t| {
+                    if h.policy == InputArbitrationPolicy::HumanOnly
+                        || (h.policy == InputArbitrationPolicy::HumanPriority
+                            && h.last_human_input.is_some_and(|t| {
                                 t.elapsed().as_millis() < u128::from(HUMAN_PRIORITY_QUIET_MS)
-                            }) {
-                                return false;
-                            }
-                        }
-                        InputArbitrationPolicy::CoPilot => {}
+                            }))
+                    {
+                        return false;
                     }
                     h.active_owner = InputSource::Agent;
                     false
@@ -628,7 +522,15 @@ impl VirtioInputMux {
         true
     }
 
-    pub fn key(&self, source: InputSource, evdev: u32, pressed: bool) -> bool {
+    fn with_auth(&self, source: InputSource, f: impl FnOnce()) -> bool {
+        if !self.authorize_source(source) {
+            return false;
+        }
+        f();
+        true
+    }
+
+    fn key_or_btn(&self, source: InputSource, evdev: u32, pressed: bool, is_button: bool) -> bool {
         if !self.authorize_source(source) {
             return false;
         }
@@ -636,10 +538,11 @@ impl VirtioInputMux {
             return false;
         };
         {
-            let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            let set = match source {
-                InputSource::Human => &mut h.human_keys,
-                InputSource::Agent => &mut h.agent_keys,
+            let mut h = self.held.lock();
+            let set = if is_button {
+                &mut h.buttons[source as usize]
+            } else {
+                &mut h.keys[source as usize]
             };
             if pressed {
                 set.insert(code);
@@ -647,53 +550,34 @@ impl VirtioInputMux {
                 set.remove(&code);
             }
         }
-        self.keyboard.push_events(&[
+        let target = if is_button {
+            &self.tablet
+        } else {
+            &self.keyboard
+        };
+        target.push_events(&[
             VirtioInputEvent::new(EV_KEY, code, i32::from(pressed)),
             VirtioInputEvent::syn_report(),
         ]);
         true
+    }
+
+    pub fn key(&self, source: InputSource, evdev: u32, pressed: bool) -> bool {
+        self.key_or_btn(source, evdev, pressed, false)
     }
 
     pub fn mouse_button(&self, source: InputSource, evdev_btn: u32, pressed: bool) -> bool {
-        if !self.authorize_source(source) {
-            return false;
-        }
-        let Ok(code) = u16::try_from(evdev_btn) else {
-            return false;
-        };
-        {
-            let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            let set = match source {
-                InputSource::Human => &mut h.human_buttons,
-                InputSource::Agent => &mut h.agent_buttons,
-            };
-            if pressed {
-                set.insert(code);
-            } else {
-                set.remove(&code);
-            }
-        }
-        self.tablet.push_events(&[
-            VirtioInputEvent::new(EV_KEY, code, i32::from(pressed)),
-            VirtioInputEvent::syn_report(),
-        ]);
-        true
+        self.key_or_btn(source, evdev_btn, pressed, true)
     }
 
     pub fn mouse_abs_for(&self, source: InputSource, abs_x: u32, abs_y: u32) -> bool {
-        if !self.authorize_source(source) {
-            return false;
-        }
-        self.mouse_abs(abs_x, abs_y);
-        true
+        self.with_auth(source, || self.mouse_abs(abs_x, abs_y))
     }
 
     pub fn mouse_abs(&self, abs_x: u32, abs_y: u32) {
-        let x = abs_x.min(VIRTIO_ABS_MAX) as i32;
-        let y = abs_y.min(VIRTIO_ABS_MAX) as i32;
         self.tablet.push_events(&[
-            VirtioInputEvent::new(EV_ABS, ABS_X, x),
-            VirtioInputEvent::new(EV_ABS, ABS_Y, y),
+            VirtioInputEvent::new(EV_ABS, ABS_X, abs_x.min(VIRTIO_ABS_MAX) as i32),
+            VirtioInputEvent::new(EV_ABS, ABS_Y, abs_y.min(VIRTIO_ABS_MAX) as i32),
             VirtioInputEvent::syn_report(),
         ]);
     }
@@ -706,19 +590,15 @@ impl VirtioInputMux {
         width: u32,
         height: u32,
     ) -> bool {
-        if !self.authorize_source(source) {
-            return false;
-        }
-        self.mouse_abs_pixel(x, y, width, height);
-        true
+        self.with_auth(source, || self.mouse_abs_pixel(x, y, width, height))
     }
 
     pub fn mouse_abs_pixel(&self, x: u32, y: u32, width: u32, height: u32) {
-        let scale = |coord: u32, dim: u32| -> u32 {
+        let scale = |c: u32, dim: u32| {
             if dim <= 1 {
                 0
             } else {
-                ((u64::from(coord.min(dim - 1)) * u64::from(VIRTIO_ABS_MAX)) / u64::from(dim - 1))
+                ((u64::from(c.min(dim - 1)) * u64::from(VIRTIO_ABS_MAX)) / u64::from(dim - 1))
                     as u32
             }
         };
@@ -726,11 +606,7 @@ impl VirtioInputMux {
     }
 
     pub fn mouse_rel_for(&self, source: InputSource, dx: i32, dy: i32) -> bool {
-        if !self.authorize_source(source) {
-            return false;
-        }
-        self.mouse_rel(dx, dy);
-        true
+        self.with_auth(source, || self.mouse_rel(dx, dy))
     }
 
     pub fn mouse_rel(&self, dx: i32, dy: i32) {
@@ -754,21 +630,16 @@ impl VirtioInputMux {
         horizontal_120: i32,
         vertical_120: i32,
     ) -> bool {
-        if !self.authorize_source(source) {
-            return false;
-        }
-        self.scroll_120(horizontal_120, vertical_120);
-        true
+        self.with_auth(source, || self.scroll_120(horizontal_120, vertical_120))
     }
 
     pub fn scroll_120(&self, horizontal_120: i32, vertical_120: i32) {
         if horizontal_120 == 0 && vertical_120 == 0 {
             return;
         }
-        let v_hi = -vertical_120;
-        let h_hi = horizontal_120;
-        let (v_detents, h_detents) = {
-            let mut st = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let (v_hi, h_hi) = (-vertical_120, horizontal_120);
+        let (v_det, h_det) = {
+            let mut st = self.held.lock();
             st.scroll_v_acc = st.scroll_v_acc.saturating_add(v_hi);
             let vd = st.scroll_v_acc / 120;
             st.scroll_v_acc %= 120;
@@ -778,52 +649,37 @@ impl VirtioInputMux {
             (vd, hd)
         };
         let mut evs = Vec::with_capacity(5);
-        if v_hi != 0 {
-            evs.push(VirtioInputEvent::new(EV_REL, REL_WHEEL_HI_RES, v_hi));
-        }
-        if v_detents != 0 {
-            evs.push(VirtioInputEvent::new(EV_REL, REL_WHEEL, v_detents));
-        }
-        if h_hi != 0 {
-            evs.push(VirtioInputEvent::new(EV_REL, REL_HWHEEL_HI_RES, h_hi));
-        }
-        if h_detents != 0 {
-            evs.push(VirtioInputEvent::new(EV_REL, REL_HWHEEL, h_detents));
+        for (code, val) in [
+            (REL_WHEEL_HI_RES, v_hi),
+            (REL_WHEEL, v_det),
+            (REL_HWHEEL_HI_RES, h_hi),
+            (REL_HWHEEL, h_det),
+        ] {
+            if val != 0 {
+                evs.push(VirtioInputEvent::new(EV_REL, code, val));
+            }
         }
         evs.push(VirtioInputEvent::syn_report());
         self.tablet.push_events(&evs);
     }
 
-    /// Synthetically releases every key and mouse button currently held by `source`.
     pub fn release_source(&self, source: InputSource) {
         let (keys, buttons): (Vec<u16>, Vec<u16>) = {
-            let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            match source {
-                InputSource::Human => (
-                    h.human_keys.drain().collect(),
-                    h.human_buttons.drain().collect(),
-                ),
-                InputSource::Agent => (
-                    h.agent_keys.drain().collect(),
-                    h.agent_buttons.drain().collect(),
-                ),
-            }
+            let mut h = self.held.lock();
+            (
+                h.keys[source as usize].drain().collect(),
+                h.buttons[source as usize].drain().collect(),
+            )
         };
-        if !keys.is_empty() {
-            let mut evs: Vec<_> = keys
-                .into_iter()
-                .map(|k| VirtioInputEvent::new(EV_KEY, k, 0))
-                .collect();
-            evs.push(VirtioInputEvent::syn_report());
-            self.keyboard.push_events(&evs);
-        }
-        if !buttons.is_empty() {
-            let mut evs: Vec<_> = buttons
-                .into_iter()
-                .map(|b| VirtioInputEvent::new(EV_KEY, b, 0))
-                .collect();
-            evs.push(VirtioInputEvent::syn_report());
-            self.tablet.push_events(&evs);
+        for (codes, target) in [(keys, &self.keyboard), (buttons, &self.tablet)] {
+            if !codes.is_empty() {
+                let mut evs: Vec<_> = codes
+                    .into_iter()
+                    .map(|c| VirtioInputEvent::new(EV_KEY, c, 0))
+                    .collect();
+                evs.push(VirtioInputEvent::syn_report());
+                target.push_events(&evs);
+            }
         }
     }
 }
@@ -894,69 +750,23 @@ impl InputActuator for VirtioInputMux {
     }
 }
 
-const ASCII_UNSHIFTED: &[(char, u16)] = &[
-    ('a', 30),
-    ('b', 48),
-    ('c', 46),
-    ('d', 32),
-    ('e', 18),
-    ('f', 33),
-    ('g', 34),
-    ('h', 35),
-    ('i', 23),
-    ('j', 36),
-    ('k', 37),
-    ('l', 38),
-    ('m', 50),
-    ('n', 49),
-    ('o', 24),
-    ('p', 25),
-    ('q', 16),
-    ('r', 19),
-    ('s', 31),
-    ('t', 20),
-    ('u', 22),
-    ('v', 47),
-    ('w', 17),
-    ('x', 45),
-    ('y', 21),
-    ('z', 44),
-    ('1', 2),
-    ('2', 3),
-    ('3', 4),
-    ('4', 5),
-    ('5', 6),
-    ('6', 7),
-    ('7', 8),
-    ('8', 9),
-    ('9', 10),
-    ('0', 11),
-    (' ', 57),
-    ('\n', 28),
-    ('\t', 15),
-    ('-', 12),
-    ('=', 13),
-    ('[', 26),
-    (']', 27),
-    (';', 39),
-    ('\'', 40),
-    ('`', 41),
-    ('\\', 43),
-    (',', 51),
-    ('.', 52),
-    ('/', 53),
+/// US QWERTY evdev scancode rows: `(starting_evdev_code, contiguous_ascii_bytes)`.
+const QWERTY_ROWS: &[(u16, &[u8])] = &[
+    (2, b"1234567890-="),
+    (15, b"\tqwertyuiop[]\n"),
+    (30, b"asdfghjkl;'`"),
+    (43, b"\\zxcvbnm,./"),
+    (57, b" "),
 ];
 
 fn ascii_to_evdev(ch: char) -> Option<(u16, bool)> {
-    if ch.is_ascii_uppercase() {
-        let lower = ch.to_ascii_lowercase();
-        return ASCII_UNSHIFTED
-            .iter()
-            .find_map(|&(c, code)| (c == lower).then_some((code, true)));
-    }
-    ASCII_UNSHIFTED
-        .iter()
-        .find_map(|&(c, code)| (c == ch).then_some((code, false)))
+    let shift = ch.is_ascii_uppercase();
+    let byte = u8::try_from(ch.to_ascii_lowercase()).ok()?;
+    QWERTY_ROWS.iter().find_map(|&(base, row)| {
+        row.iter()
+            .position(|&b| b == byte)
+            .map(|i| (base + i as u16, shift))
+    })
 }
 
 fn key_name_to_evdev(name: &str) -> Option<u16> {
@@ -988,20 +798,20 @@ mod tests {
 
     #[test]
     fn tablet_reports_abs_axis_info_and_ev_bits() {
-        let (mut tablet, _handle) = VirtioInput::new(VirtioInputKind::Tablet).expect("tablet");
+        let (mut tablet, _) = VirtioInput::new(VirtioInputKind::Tablet).unwrap();
         tablet.config_write(0, &[CFG_ABS_INFO, ABS_X as u8]);
         let mut cfg = [0u8; 28];
         tablet.config_read(0, &mut cfg);
         assert_eq!(cfg[2], 20);
         assert_eq!(
-            u32::from_le_bytes([cfg[12], cfg[13], cfg[14], cfg[15]]),
+            u32::from_le_bytes(cfg[12..16].try_into().unwrap()),
             VIRTIO_ABS_MAX
         );
     }
 
     #[test]
     fn pointer_motion_coalesces_and_preserves_key_releases() {
-        let (tablet, handle) = VirtioInput::new(VirtioInputKind::Tablet).expect("tablet");
+        let (tablet, handle) = VirtioInput::new(VirtioInputKind::Tablet).unwrap();
         handle.push_events(&[
             VirtioInputEvent::new(EV_ABS, ABS_X, 100),
             VirtioInputEvent::new(EV_ABS, ABS_Y, 200),
@@ -1012,33 +822,30 @@ mod tests {
             VirtioInputEvent::new(EV_ABS, ABS_Y, 600),
             VirtioInputEvent::syn_report(),
         ]);
-        let q = tablet.pending.lock().expect("lock");
-        assert_eq!(q.len(), 1);
-        assert_eq!(q[0].events[0].value, 500);
-        assert_eq!(q[0].events[1].value, 600);
+        let q = tablet.pending.lock();
+        assert_eq!(
+            (q.len(), q[0].events[0].value, q[0].events[1].value),
+            (1, 500, 600)
+        );
     }
 
     #[test]
     fn mux_releases_stuck_keys_per_source() {
-        let (kbd, kbd_h) = VirtioInput::new(VirtioInputKind::Keyboard).expect("kbd");
-        let (_tab, tab_h) = VirtioInput::new(VirtioInputKind::Tablet).expect("tab");
-        let (_ms, ms_h) = VirtioInput::new(VirtioInputKind::Mouse).expect("ms");
+        let (kbd, kbd_h) = VirtioInput::new(VirtioInputKind::Keyboard).unwrap();
+        let (_, tab_h) = VirtioInput::new(VirtioInputKind::Tablet).unwrap();
+        let (_, ms_h) = VirtioInput::new(VirtioInputKind::Mouse).unwrap();
         let mux = VirtioInputMux::new(kbd_h, tab_h, ms_h);
-
         mux.key(InputSource::Human, 29, true);
         mux.key(InputSource::Agent, 30, true);
         mux.release_source(InputSource::Human);
-
-        let q = kbd.pending.lock().expect("lock");
-        let all_events: Vec<_> = q.iter().flat_map(|r| r.events.iter().copied()).collect();
+        let q = kbd.pending.lock();
+        let evs: Vec<_> = q.iter().flat_map(|r| r.events.iter().copied()).collect();
         assert!(
-            all_events
-                .iter()
+            evs.iter()
                 .any(|e| e.event_type == EV_KEY && e.code == 29 && e.value == 0)
         );
         assert!(
-            !all_events
-                .iter()
+            !evs.iter()
                 .any(|e| e.event_type == EV_KEY && e.code == 30 && e.value == 0)
         );
     }

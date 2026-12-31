@@ -1,4 +1,4 @@
-//! Process supervision for QEMU, `virtiofsd`, and `passt`.
+//! Process supervision for native `crucible-vmm`, `virtiofsd`, `swtpm`, and `passt`.
 //!
 //! Helper processes are tied to the supervisor lifecycle via
 //! `PR_SET_PDEATHSIG(SIGTERM)` (with immediate parent-PID verification) and
@@ -18,12 +18,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::VmConfig;
 use crate::error::{Error, Result};
+use crate::helpers::{LaunchOptions, build_passt_args, build_swtpm_args, build_virtiofsd_args};
 use crate::paths::RuntimePaths;
 use crate::probe::{GraphicsBackend, HostCapabilities};
-use crate::qemu::{LaunchOptions, build_passt_args, build_qemu_command, build_virtiofsd_args};
-use crate::qmp::QmpClient;
 
-/// Timeout waiting for a helper (`passt`, `virtiofsd`) or QEMU QMP socket.
+/// Timeout waiting for a helper (`passt`, `virtiofsd`) or VMM control socket.
 const SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Graceful ACPI shutdown timeout before escalating to `SIGTERM`.
@@ -105,28 +104,62 @@ impl VmLifecycleLock {
     }
 }
 
-/// Persisted runtime state written to `~/.local/state/crucible/<name>/state.json`.
+/// Structured startup capability handshake reported by `crucible-vmm` over `vmm.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmmHandshake {
+    /// VM boot generation (1 on initial boot, incremented on each guest reset).
+    pub generation: u64,
+    /// Actual graphics backend initialized by `crucible-vmm` (not a host-probe guess).
+    pub graphics_backend: GraphicsBackend,
+    /// Whether zero-copy DMA-BUF export is active.
+    pub dmabuf: bool,
+    /// Whether UEFI Secure Boot / SMM is active.
+    pub secure_boot: bool,
+    /// Whether TPM 2.0 (`swtpm` + CRB) is active.
+    pub tpm: bool,
+    /// Whether vhost-user networking (`passt`) is attached.
+    pub networking: bool,
+    /// Whether host↔guest `vhost-vsock` is attached.
+    pub vsock: bool,
+    /// Any requested features that degraded during initialization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<String>,
+}
+
+/// Persisted runtime state written to `<state_dir>/<name>/state.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeState {
     /// VM name.
     pub vm_name: String,
-    /// Main QEMU process identity (PID + start time).
-    pub qemu: ProcessIdentity,
+    /// Main `crucible-vmm` process identity (PID + start time).
+    pub vmm: ProcessIdentity,
     /// `passt` helper identity, if networking is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passt: Option<ProcessIdentity>,
+    /// `swtpm` TPM 2.0 emulator helper identity, if TPM is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swtpm: Option<ProcessIdentity>,
     /// `virtiofsd` helper identities, one per shared folder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub virtiofsd: Vec<ProcessIdentity>,
     /// Whether this run is ephemeral / throwaway.
     pub ephemeral: bool,
-    /// Whether this run is headless (`-display none`).
+    /// Whether this run is headless (`--headless`).
     pub headless: bool,
-    /// Whether this run uses QEMU's embedded D-Bus display (`-display dbus,p2p=on`).
+    /// Whether this run serves Crucible's embedded zero-copy `display.sock` viewport.
     #[serde(default)]
     pub embedded_display: bool,
-    /// Graphics backend selected for this launch.
+    /// Whether UEFI Secure Boot + SMM is active for this run.
+    #[serde(default)]
+    pub secure_boot: bool,
+    /// Whether TPM 2.0 (`swtpm` + `tpm-crb`) is active for this run.
+    #[serde(default)]
+    pub tpm: bool,
+    /// Actual graphics backend active for this launch.
     pub graphics_backend: GraphicsBackend,
+    /// Structured capability handshake reported by `crucible-vmm` after boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<VmmHandshake>,
 }
 
 impl RuntimeState {
@@ -144,12 +177,11 @@ impl RuntimeState {
         Ok(Some(state))
     }
 
-    /// Save runtime state to `state.json` and `qemu.pid`.
+    /// Save runtime state to `state.json` and `vmm.pid`.
     pub fn save(&self, runtime: &RuntimePaths) -> Result<()> {
         fs::create_dir_all(runtime.dir()).map_err(|e| Error::io(runtime.dir(), e))?;
-        let pid_path = runtime.qemu_pid_file();
-        fs::write(&pid_path, format!("{}\n", self.qemu.pid))
-            .map_err(|e| Error::io(&pid_path, e))?;
+        let pid_path = runtime.vmm_pid_file();
+        fs::write(&pid_path, format!("{}\n", self.vmm.pid)).map_err(|e| Error::io(&pid_path, e))?;
         let state_path = runtime.state_file();
         let json = serde_json::to_string_pretty(self).map_err(|e| Error::Protocol {
             protocol: "state",
@@ -159,11 +191,14 @@ impl RuntimeState {
         Ok(())
     }
 
-    /// Return all helper process identities (`passt` + `virtiofsd`).
+    /// Return all helper process identities (`passt` + `swtpm` + `virtiofsd`).
     pub fn helpers(&self) -> Vec<ProcessIdentity> {
         let mut out = self.virtiofsd.clone();
         if let Some(p) = self.passt {
             out.push(p);
+        }
+        if let Some(t) = self.swtpm {
+            out.push(t);
         }
         out
     }
@@ -174,7 +209,7 @@ impl RuntimeState {
 struct StartupGuard {
     runtime: RuntimePaths,
     helpers: Vec<Child>,
-    qemu: Option<Child>,
+    vmm: Option<Child>,
     disarmed: bool,
 }
 
@@ -183,17 +218,17 @@ impl StartupGuard {
         Self {
             runtime,
             helpers: Vec::new(),
-            qemu: None,
+            vmm: None,
             disarmed: false,
         }
     }
 
     fn disarm(mut self) -> (Option<Child>, Vec<Child>, RuntimePaths) {
         self.disarmed = true;
-        let qemu = self.qemu.take();
+        let vmm = self.vmm.take();
         let helpers = std::mem::take(&mut self.helpers);
         let runtime = self.runtime.clone();
-        (qemu, helpers, runtime)
+        (vmm, helpers, runtime)
     }
 }
 
@@ -202,8 +237,8 @@ impl Drop for StartupGuard {
         if self.disarmed {
             return;
         }
-        if let Some(mut qemu) = self.qemu.take() {
-            let _ = terminate_child(&mut qemu);
+        if let Some(mut vmm) = self.vmm.take() {
+            let _ = terminate_child(&mut vmm);
         }
         terminate_children(&mut self.helpers);
         cleanup_runtime_files(&self.runtime);
@@ -215,7 +250,7 @@ impl Drop for StartupGuard {
 pub struct VmSupervisor {
     vm_name: String,
     runtime: RuntimePaths,
-    qemu: Child,
+    vmm: Child,
     helpers: Vec<Child>,
     state: RuntimeState,
     _lock: VmLifecycleLock,
@@ -223,8 +258,8 @@ pub struct VmSupervisor {
 }
 
 impl VmSupervisor {
-    /// Spawn `virtiofsd` helpers, `passt` (if online), and `qemu-system-x86_64`,
-    /// wait for QEMU's QMP handshake to confirm successful startup, and persist
+    /// Spawn `virtiofsd` helpers, `passt` (if online), and `crucible-vmm`,
+    /// wait for the VMM control socket to confirm startup, and persist
     /// runtime state files.
     ///
     /// Caller must hold [`VmLifecycleLock`] (acquired before preparing firmware
@@ -246,10 +281,18 @@ impl VmSupervisor {
 
         fs::create_dir_all(runtime.dir()).map_err(|e| Error::io(runtime.dir(), e))?;
 
-        let qemu_spec = build_qemu_command(config, caps, &runtime, options)?;
+        let secure_boot = caps.resolve_secure_boot(config.secure_boot)?;
+        let tpm = caps.resolve_tpm(config.tpm)?;
+        let graphics_backend = if options.safe_2d {
+            GraphicsBackend::Safe2d
+        } else {
+            caps.resolve_graphics(config.graphics)
+        };
+
         let mut guard = StartupGuard::new(runtime.clone());
         let mut virtiofsd_ids = Vec::new();
         let mut passt_id = None;
+        let mut swtpm_id = None;
 
         // 1. Spawn virtiofsd per shared folder.
         if !config.shared_folders.is_empty() {
@@ -271,8 +314,8 @@ impl VmSupervisor {
             }
         }
 
-        // 2. Spawn passt when networking is online.
-        if config.network.online {
+        // 2. Spawn passt (`--vhost-user`) when networking is online.
+        if config.network.online && caps.passt_vhost_user {
             let passt_bin = caps.passt.as_ref().ok_or_else(|| {
                 Error::MissingCapability(
                     "passt not found (required for online networking; set network.online = false for offline)"
@@ -282,76 +325,219 @@ impl VmSupervisor {
 
             let sock = runtime.passt_socket();
             let _ = fs::remove_file(&sock);
-            let args = build_passt_args(config, &runtime, caps.passt_vhost_user);
-            let child = spawn_with_pdeathsig(&passt_bin.path, &args, Stdio::null())?;
+            let _ = fs::remove_file(runtime.dir().join("passt.sock.repair"));
+            let args = build_passt_args(config, &runtime);
+            let passt_log_path = runtime.dir().join("passt.log");
+            let mut passt_log = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&passt_log_path)
+                .map_err(|e| Error::io(&passt_log_path, e))?;
+            let passt_stderr = Stdio::from(
+                passt_log
+                    .try_clone()
+                    .map_err(|e| Error::io(&passt_log_path, e))?,
+            );
+            let child = spawn_with_pdeathsig(&passt_bin.path, &args, passt_stderr)?;
+            let id = ProcessIdentity::capture(child.id())?;
+            guard.helpers.push(child);
+            if let Some(last) = guard.helpers.last_mut() {
+                wait_for_path_or_exit(&sock, last, SOCKET_READY_TIMEOUT, Some(&mut passt_log))?;
+            }
+            passt_id = Some(id);
+        } else if config.network.online && !caps.passt_vhost_user {
+            tracing::warn!(
+                vm = %config.name,
+                "host passt lacks --vhost-user support; booting crucible-vmm without networking"
+            );
+        }
+
+        // 2b. Spawn swtpm when TPM 2.0 is active.
+        if tpm {
+            let swtpm_bin = caps.swtpm.as_ref().ok_or_else(|| {
+                Error::MissingCapability("swtpm not found (required for TPM 2.0)".into())
+            })?;
+            let tpm_dir = options
+                .tpm_state_dir
+                .clone()
+                .unwrap_or_else(|| runtime.ephemeral_tpm_dir());
+            fs::create_dir_all(&tpm_dir).map_err(|e| Error::io(&tpm_dir, e))?;
+
+            let sock = runtime.swtpm_socket();
+            let _ = fs::remove_file(&sock);
+            let args = build_swtpm_args(&tpm_dir, &runtime);
+            let child = spawn_with_pdeathsig(&swtpm_bin.path, &args, Stdio::null())?;
             let id = ProcessIdentity::capture(child.id())?;
             guard.helpers.push(child);
             if let Some(last) = guard.helpers.last_mut() {
                 wait_for_path_or_exit(&sock, last, SOCKET_READY_TIMEOUT, None)?;
             }
-            passt_id = Some(id);
+            swtpm_id = Some(id);
         }
 
-        // 3. Spawn QEMU with stderr captured to a private tempfile so startup
-        // failures surface actionable diagnostics.
-        let _ = fs::remove_file(runtime.qmp_socket());
-        let mut stderr_file = tempfile::tempfile().map_err(|e| Error::io(runtime.dir(), e))?;
+        // 3. Spawn Crucible's native `crucible-vmm` (`vmm-worker`).
+        // Persist stderr to `<state_dir>/vmm.log` so post-mortem debugging works even for
+        // detached runs, while still reading it back on immediate startup failure.
+        let vmm_log_path = runtime.dir().join("vmm.log");
+        let mut stderr_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&vmm_log_path)
+            .map_err(|e| Error::io(&vmm_log_path, e))?;
         let stderr_stdio = Stdio::from(
             stderr_file
                 .try_clone()
                 .map_err(|e| Error::io(runtime.dir(), e))?,
         );
-        let qemu_child = spawn_with_pdeathsig(&qemu_spec.program, &qemu_spec.args, stderr_stdio)?;
-        let qemu_id = ProcessIdentity::capture(qemu_child.id())?;
-        guard.qemu = Some(qemu_child);
 
-        // Wait for QEMU to bind `qmp.sock` (or exit with stderr diagnostics).
-        if let Some(ref mut qemu) = guard.qemu {
+        let ovmf = caps.select_ovmf(secure_boot)?;
+        // If the host only ships `OVMF_CODE.secboot.fd` (`-D SMM_REQUIRE=TRUE`),
+        // SMM must be enabled even when `secure_boot = "off"`.
+        let enable_smm = secure_boot || ovmf.secure_boot;
+        let self_exe =
+            std::env::current_exe().map_err(|e| Error::io(PathBuf::from("crucible"), e))?;
+        let _ = fs::remove_file(runtime.display_socket());
+        let _ = fs::remove_file(runtime.vmm_socket());
+        let _ = fs::remove_file(runtime.cua_socket());
+
+        if let Some(disk) = &options.effective_disk
+            && crate::disk::is_qcow2_file(disk)
+        {
+            return Err(Error::Validation(format!(
+                "disk '{}' is in qcow2 format; Crucible requires raw disk images",
+                disk.display()
+            )));
+        }
+
+        let mut args = vec![
+            "vmm-worker".to_owned(),
+            "--supervised".to_owned(),
+            "--vm".to_owned(),
+            config.name.clone(),
+            "--vcpus".to_owned(),
+            config.vcpus.to_string(),
+            "--memory-mib".to_owned(),
+            config.memory_mib.to_string(),
+            "--ovmf-code".to_owned(),
+            ovmf.code.display().to_string(),
+            "--ovmf-vars".to_owned(),
+            options.ovmf_vars.display().to_string(),
+        ];
+        if let Some(iso) = &config.iso {
+            args.push("--iso".to_owned());
+            args.push(iso.display().to_string());
+        }
+        if let Some(disk) = &options.effective_disk {
+            args.push("--disk".to_owned());
+            args.push(disk.display().to_string());
+        }
+        if enable_smm {
+            args.push("--secure-boot".to_owned());
+        }
+        if tpm {
+            args.push("--tpm-sock".to_owned());
+            args.push(runtime.swtpm_socket().display().to_string());
+        }
+        if config.network.online && caps.passt_vhost_user {
+            args.push("--passt-sock".to_owned());
+            args.push(runtime.passt_socket().display().to_string());
+        }
+        for folder in &config.shared_folders {
+            args.push("--share".to_owned());
+            args.push(format!(
+                "{}={}",
+                folder.tag,
+                runtime.virtiofs_socket(&folder.tag).display()
+            ));
+        }
+        if options.headless {
+            args.push("--headless".to_owned());
+        }
+        if std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/vhost-vsock")
+            .is_ok()
+        {
+            args.push("--vsock-cid".to_owned());
+            args.push(crate::guestd::derive_vsock_cid(&config.name).to_string());
+        }
+        if graphics_backend == GraphicsBackend::Safe2d {
+            args.push("--safe-2d".to_owned());
+        } else if graphics_backend == GraphicsBackend::Virgl {
+            args.push("--virgl-only".to_owned());
+        }
+
+        let vmm_child = spawn_with_pdeathsig_env(
+            &self_exe,
+            &args,
+            stderr_stdio,
+            if std::env::var_os("RUST_LOG").is_none() {
+                Some(("RUST_LOG", "crucible_vmm=info,crucible_core=info,warn"))
+            } else {
+                None
+            },
+        )?;
+        let vmm_id = ProcessIdentity::capture(vmm_child.id())?;
+        guard.vmm = Some(vmm_child);
+
+        if let Some(ref mut vmm) = guard.vmm {
             wait_for_path_or_exit(
-                &runtime.qmp_socket(),
-                qemu,
+                &runtime.vmm_socket(),
+                vmm,
                 SOCKET_READY_TIMEOUT,
                 Some(&mut stderr_file),
             )?;
         }
-
-        // Confirm QMP handshake succeeds before publishing running state.
-        if let Err(qmp_err) = QmpClient::connect(&runtime.qmp_socket()) {
-            let stderr_text = read_tempfile_text(&mut stderr_file);
-            let detail = if stderr_text.is_empty() {
-                qmp_err.to_string()
-            } else {
-                format!("{qmp_err}; qemu stderr: {stderr_text}")
-            };
-            return Err(Error::CommandFailed {
-                program: qemu_spec.program.display().to_string(),
-                message: detail,
-            });
+        // Perform structured capability handshake with the live VMM rather than trusting
+        // only socket-path existence and optimistic host probe guesses.
+        let handshake = match vmm_control_command(
+            &runtime.vmm_socket(),
+            "capabilities",
+            SOCKET_READY_TIMEOUT,
+        ) {
+            Ok(raw) => serde_json::from_str::<VmmHandshake>(&raw).ok(),
+            Err(_) => None,
+        };
+        let actual_graphics = handshake
+            .as_ref()
+            .map_or(graphics_backend, |h| h.graphics_backend);
+        if let Some(h) = &handshake {
+            for note in &h.degraded {
+                tracing::warn!(vm = %config.name, degraded = %note, "VMM feature degraded during startup");
+            }
         }
+        let embedded_display = !options.headless;
 
         let state = RuntimeState {
             vm_name: config.name.clone(),
-            qemu: qemu_id,
+            vmm: vmm_id,
             passt: passt_id,
+            swtpm: swtpm_id,
             virtiofsd: virtiofsd_ids,
             ephemeral,
             headless: options.headless,
-            embedded_display: !options.headless
-                && options.embedded_display
-                && caps.graphics.supports_dbus_display(),
-            graphics_backend: qemu_spec.graphics_backend,
+            embedded_display,
+            secure_boot,
+            tpm,
+            graphics_backend: actual_graphics,
+            capabilities: handshake,
         };
         state.save(&runtime)?;
 
-        let (qemu_opt, helpers, runtime) = guard.disarm();
-        let qemu = qemu_opt.ok_or_else(|| Error::VmState {
+        let (vmm_opt, helpers, runtime) = guard.disarm();
+        let vmm = vmm_opt.ok_or_else(|| Error::VmState {
             name: config.name.clone(),
-            message: "internal error: missing QEMU child after startup".into(),
+            message: "internal error: missing VMM child after startup".into(),
         })?;
 
         tracing::info!(
             vm = %config.name,
-            qemu_pid = state.qemu.pid,
+            vmm_pid = state.vmm.pid,
             helpers = helpers.len(),
             "VM supervisor spawned"
         );
@@ -359,7 +545,7 @@ impl VmSupervisor {
         Ok(Self {
             vm_name: config.name.clone(),
             runtime,
-            qemu,
+            vmm,
             helpers,
             state,
             _lock: lock,
@@ -377,25 +563,85 @@ impl VmSupervisor {
         &self.runtime
     }
 
-    /// Wait for the QEMU process to exit, then tear down all helper processes
-    /// and clean up runtime state files.
+    /// Wait for the VMM process to exit while continuously monitoring helper processes
+    /// via `pidfd` + `poll` (0% idle CPU), then tear down all helpers and runtime files.
     pub fn wait(mut self) -> Result<ExitStatus> {
+        let vmm_pidfd = open_pidfd(self.vmm.id()).ok();
+        let mut helper_pidfds: Vec<(usize, Option<OwnedFd>)> = self
+            .helpers
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (i, open_pidfd(h.id()).ok()))
+            .collect();
+
+        if let Some(ref vfd) = vmm_pidfd {
+            loop {
+                let mut pfds = Vec::with_capacity(1 + helper_pidfds.len());
+                pfds.push(libc::pollfd {
+                    fd: vfd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                let mut active_indices = Vec::new();
+                for (idx, hfd) in &helper_pidfds {
+                    if let Some(fd) = hfd {
+                        pfds.push(libc::pollfd {
+                            fd: fd.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        });
+                        active_indices.push(*idx);
+                    }
+                }
+                #[allow(
+                    unsafe_code,
+                    reason = "poll on valid pidfds for zero-CPU VMM and helper monitoring"
+                )]
+                // SAFETY: `pfds` points to a valid slice of `pollfd` structs for open pidfds.
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+                if rc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                for (pfd_idx, &helper_idx) in active_indices.iter().enumerate() {
+                    if (pfds[1 + pfd_idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR))
+                        != 0
+                    {
+                        let pid = self.helpers[helper_idx].id();
+                        let exit = self.helpers[helper_idx].try_wait().ok().flatten();
+                        tracing::warn!(
+                            vm = %self.vm_name,
+                            helper_pid = pid,
+                            exit_status = ?exit,
+                            "VM helper process exited while VM is running"
+                        );
+                        helper_pidfds[helper_idx].1 = None;
+                    }
+                }
+                if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    break;
+                }
+            }
+        }
+
         let status = self
-            .qemu
+            .vmm
             .wait()
-            .map_err(|e| Error::io(self.runtime.qemu_pid_file(), e))?;
+            .map_err(|e| Error::io(self.runtime.vmm_pid_file(), e))?;
         self.teardown();
         Ok(status)
     }
 
-    /// Stop QEMU (`SIGTERM`, escalating to `SIGKILL` after timeout) and tear down
-    /// all helper processes and runtime state files.
+    /// Stop the VMM (`SIGTERM`, escalating to `SIGKILL` after timeout) and tear
+    /// down all helper processes and runtime state files.
     pub fn stop(mut self, force: bool) -> Result<()> {
         if force {
-            let _ = self.qemu.kill();
-            let _ = self.qemu.wait();
+            let _ = self.vmm.kill();
+            let _ = self.vmm.wait();
         } else {
-            terminate_child(&mut self.qemu)?;
+            terminate_child(&mut self.vmm)?;
         }
         self.teardown();
         Ok(())
@@ -406,7 +652,7 @@ impl VmSupervisor {
             return;
         }
         self.cleaned_up = true;
-        let _ = terminate_child(&mut self.qemu);
+        let _ = terminate_child(&mut self.vmm);
         terminate_children(&mut self.helpers);
         cleanup_runtime_files(&self.runtime);
         tracing::debug!(vm = %self.vm_name, "VM supervisor cleaned up");
@@ -419,21 +665,42 @@ impl Drop for VmSupervisor {
     }
 }
 
-/// Check whether a loaded [`RuntimeState`] corresponds to a live QEMU process.
-///
-/// Checks the recorded PID + `/proc/<pid>/stat` start time first. When called
-/// from a separate PID namespace (such as an independent `flatpak run` CLI
-/// invocation), the recorded PID is local to the launching sandbox, so we fall
-/// back to probing the shared `qmp.sock` Unix socket.
-pub fn is_vm_state_alive(state: &RuntimeState, runtime: &RuntimePaths) -> bool {
-    if state.qemu.is_alive() {
-        return true;
+/// Send a single newline-delimited control command (`ping`, `powerdown`,
+/// `reset`, `quit`) to a native `crucible-vmm` `vmm.sock` control socket.
+pub fn vmm_control_command(sock: &Path, cmd: &str, timeout: Duration) -> std::io::Result<String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    writeln!(stream, "{cmd}")?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut resp = String::new();
+    let n = reader.read_line(&mut resp)?;
+    if n == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "vmm control socket closed",
+        ));
     }
-    runtime.qmp_socket().exists()
-        && QmpClient::connect_with_timeout(&runtime.qmp_socket(), Duration::from_secs(2)).is_ok()
+    if let Some(message) = resp.trim().strip_prefix("err ") {
+        return Err(std::io::Error::other(message.to_owned()));
+    }
+    Ok(resp.trim().to_owned())
 }
 
-/// Check whether a VM currently has a live QEMU process matching its persisted
+/// Check whether a loaded [`RuntimeState`] corresponds to a live `crucible-vmm` process.
+pub fn is_vm_state_alive(state: &RuntimeState, runtime: &RuntimePaths) -> bool {
+    if state.vmm.is_alive() {
+        return true;
+    }
+    runtime.vmm_socket().exists()
+        && vmm_control_command(&runtime.vmm_socket(), "ping", Duration::from_secs(2)).is_ok()
+}
+
+/// Check whether a VM currently has a live `crucible-vmm` process matching its persisted
 /// process identity.
 pub fn is_vm_running(runtime: &RuntimePaths) -> bool {
     if let Ok(Some(state)) = RuntimeState::load(runtime) {
@@ -444,31 +711,26 @@ pub fn is_vm_running(runtime: &RuntimePaths) -> bool {
 
 /// Stop an already-running VM cleanly (used by `crucible stop` from a separate
 /// process).
-///
-/// When `force` is `false`:
-/// 1. Sends QMP `system_powerdown` and waits on the verified QEMU `pidfd` for
-///    an orderly guest shutdown.
-/// 2. Escalates to `SIGTERM` -> `SIGKILL` via `pidfd_send_signal` only if QEMU
-///    does not exit within the timeout.
 pub fn stop_running_vm(runtime: &RuntimePaths, force: bool) -> Result<()> {
     let Some(state) = RuntimeState::load(runtime)? else {
+        let _lock = VmLifecycleLock::try_acquire("vm", runtime)?;
         cleanup_runtime_files(runtime);
         return Ok(());
     };
 
-    if let Some(pidfd) = open_verified_pidfd(&state.qemu) {
+    if let Some(pidfd) = open_verified_pidfd(&state.vmm) {
         if force {
             let _ = send_pidfd_signal(&pidfd, libc::SIGKILL);
             if !wait_pidfd_exit(&pidfd, Duration::from_secs(3)) {
                 return Err(Error::Timeout(format!(
-                    "QEMU pid {} to exit after SIGKILL",
-                    state.qemu.pid
+                    "VMM pid {} to exit after SIGKILL",
+                    state.vmm.pid
                 )));
             }
         } else {
-            let acpi_sent = QmpClient::connect(&runtime.qmp_socket())
-                .and_then(|mut qmp| qmp.system_powerdown())
-                .is_ok();
+            let acpi_sent = runtime.vmm_socket().exists()
+                && vmm_control_command(&runtime.vmm_socket(), "powerdown", Duration::from_secs(2))
+                    .is_ok();
 
             let exited = acpi_sent && wait_pidfd_exit(&pidfd, ACPI_SHUTDOWN_TIMEOUT);
             if !exited {
@@ -477,34 +739,53 @@ pub fn stop_running_vm(runtime: &RuntimePaths, force: bool) -> Result<()> {
                     let _ = send_pidfd_signal(&pidfd, libc::SIGKILL);
                     if !wait_pidfd_exit(&pidfd, Duration::from_secs(3)) {
                         return Err(Error::Timeout(format!(
-                            "QEMU pid {} to exit after SIGKILL",
-                            state.qemu.pid
+                            "VMM pid {} to exit after SIGKILL",
+                            state.vmm.pid
                         )));
                     }
                 }
             }
         }
-    } else if runtime.qmp_socket().exists()
-        && let Ok(mut qmp) =
-            QmpClient::connect_with_timeout(&runtime.qmp_socket(), Duration::from_secs(2))
+    } else if runtime.vmm_socket().exists()
+        && vmm_control_command(&runtime.vmm_socket(), "ping", Duration::from_secs(2)).is_ok()
     {
-        // Cross-PID-namespace fallback (e.g. separate `flatpak run` CLI calls):
-        // drive shutdown over the shared QMP socket and wait for EOF.
+        // Cross-PID-namespace fallback for native `crucible-vmm` (e.g. separate `flatpak run`).
         if force {
-            let _ = qmp.quit();
-            if !qmp.wait_for_close(Duration::from_secs(3)) {
-                return Err(Error::Timeout("QEMU to exit after QMP quit".to_owned()));
-            }
+            let _ = vmm_control_command(&runtime.vmm_socket(), "quit", Duration::from_secs(2));
         } else {
-            let exited =
-                qmp.system_powerdown().is_ok() && qmp.wait_for_close(ACPI_SHUTDOWN_TIMEOUT);
-            if !exited {
-                let _ = qmp.quit();
-                if !qmp.wait_for_close(Duration::from_secs(3)) {
-                    return Err(Error::Timeout("QEMU to exit after QMP quit".to_owned()));
-                }
+            let _ = vmm_control_command(&runtime.vmm_socket(), "powerdown", Duration::from_secs(2));
+            let deadline = Instant::now() + ACPI_SHUTDOWN_TIMEOUT;
+            while Instant::now() < deadline
+                && vmm_control_command(&runtime.vmm_socket(), "ping", Duration::from_millis(500))
+                    .is_ok()
+            {
+                crate::guest::wait_timerfd(Duration::from_millis(200));
+            }
+            if vmm_control_command(&runtime.vmm_socket(), "ping", Duration::from_millis(500))
+                .is_ok()
+            {
+                let _ = vmm_control_command(&runtime.vmm_socket(), "quit", Duration::from_secs(2));
             }
         }
+    }
+
+    // A worker may exit before the supervisor finishes teardown. Never unlink
+    // another process's sockets or manifest, even when a control call timed out.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let _lock = loop {
+        match VmLifecycleLock::try_acquire(&state.vm_name, runtime) {
+            Ok(lock) => break lock,
+            Err(Error::VmState { .. }) if Instant::now() < deadline => {
+                crate::guest::wait_timerfd(Duration::from_millis(50))
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    if is_vm_running(runtime) {
+        return Err(Error::Timeout(format!(
+            "{} is still running",
+            state.vm_name
+        )));
     }
 
     for helper in state.helpers() {
@@ -515,7 +796,7 @@ pub fn stop_running_vm(runtime: &RuntimePaths, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Clean up stale runtime state (sockets, PID files, orphaned helpers) if QEMU
+/// Clean up stale runtime state (sockets, PID files, orphaned helpers) if the VMM
 /// is no longer alive.
 ///
 /// Callers should hold [`VmLifecycleLock`] before calling this so an active
@@ -548,13 +829,16 @@ pub fn cleanup_runtime_files(runtime: &RuntimePaths) {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if name_str.ends_with(".sock")
-                || name_str == "qemu.pid"
+                || name_str.ends_with(".sock.repair")
+                || name_str == "vmm.pid"
                 || name_str == "state.json"
                 || name_str == "ovmf_vars.fd"
-                || name_str == "ephemeral-overlay.qcow2"
+                || name_str == "ephemeral-overlay.img"
                 || name_str == "ephemeral.json"
             {
                 let _ = fs::remove_file(path);
+            } else if (name_str == "tpm" || name_str == "checkpoints") && path.is_dir() {
+                let _ = fs::remove_dir_all(path);
             }
         }
     }
@@ -564,6 +848,15 @@ pub fn cleanup_runtime_files(runtime: &RuntimePaths) {
 /// immediate parent-PID verification so it cannot outlive its parent on crash
 /// or `SIGKILL`.
 pub fn spawn_with_pdeathsig(program: &Path, args: &[String], stderr: Stdio) -> Result<Child> {
+    spawn_with_pdeathsig_env(program, args, stderr, None)
+}
+
+fn spawn_with_pdeathsig_env(
+    program: &Path,
+    args: &[String],
+    stderr: Stdio,
+    extra_env: Option<(&str, &str)>,
+) -> Result<Child> {
     #[allow(
         unsafe_code,
         reason = "libc::getpid reads current PID to detect parent death race in pre_exec"
@@ -576,14 +869,17 @@ pub fn spawn_with_pdeathsig(program: &Path, args: &[String], stderr: Stdio) -> R
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
-    apply_nix_host_gl_env(&mut cmd, program);
+    if let Some((k, v)) = extra_env {
+        cmd.env(k, v);
+    }
+    let is_vmm_worker = args.first().is_some_and(|a| a == "vmm-worker");
+    apply_nix_host_gl_env(&mut cmd, is_vmm_worker);
 
     #[allow(
         unsafe_code,
-        reason = "pre_exec requires unsafe to call prctl(PR_SET_PDEATHSIG) and getppid() in the forked child before exec"
+        reason = "pre_exec requires unsafe to call prctl(PR_SET_PDEATHSIG/PR_SET_NO_NEW_PRIVS), setrlimit(RLIMIT_CORE), and getppid() before exec"
     )]
-    // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` and `getppid()` are
-    // async-signal-safe and touch no pointers or heap allocations.
+    // SAFETY: `prctl`, `setrlimit`, and `getppid` are async-signal-safe and touch no heap allocations.
     unsafe {
         cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
@@ -595,6 +891,16 @@ pub fn spawn_with_pdeathsig(program: &Path, args: &[String], stderr: Stdio) -> R
                     "parent process exited before exec",
                 ));
             }
+            // Irrevocably prevent privilege escalation via setuid/file-cap binaries.
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Disable core dumps so guest RAM / TPM secrets are never written to disk on crash.
+            let zero_core = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero_core);
             Ok(())
         });
     }
@@ -606,21 +912,19 @@ pub fn spawn_with_pdeathsig(program: &Path, args: &[String], stderr: Stdio) -> R
 }
 
 /// On non-NixOS Linux hosts (e.g. Fedora/Silverblue) running a Nix-installed
-/// QEMU binary, Nix's Mesa looks for `/run/opengl-driver/lib/gbm` which does
+/// `vmm-worker`, Nix's Mesa looks for `/run/opengl-driver/lib/gbm` which does
 /// not exist outside NixOS, causing `egl: gbm_create_device failed`. Point it
 /// at the host's `/usr/lib64/{gbm,dri}` only when that exact mismatch applies.
-fn apply_nix_host_gl_env(cmd: &mut Command, program: &Path) {
-    let is_qemu = program
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("qemu-system-"));
-    if !is_qemu || std::env::var_os("GBM_BACKENDS_PATH").is_some() {
+fn apply_nix_host_gl_env(cmd: &mut Command, is_vmm_worker: bool) {
+    if !is_vmm_worker
+        || Path::new("/.flatpak-info").exists()
+        || std::env::var_os("GBM_BACKENDS_PATH").is_some()
+    {
         return;
     }
-    let is_nix_binary = fs::canonicalize(program)
-        .map(|p| p.starts_with("/nix/store"))
-        .unwrap_or(false);
-    if !is_nix_binary
+    // Outside Flatpak, `vmm-worker` may dynamically load `/nix/store/*virglrenderer-*`
+    // when the host distro doesn't ship `/usr/lib64/libvirglrenderer.so.1`.
+    if Path::new("/usr/lib64/libvirglrenderer.so.1").exists()
         || Path::new("/run/opengl-driver/lib/gbm").exists()
         || !Path::new("/usr/lib64/gbm").exists()
     {
@@ -630,15 +934,6 @@ fn apply_nix_host_gl_env(cmd: &mut Command, program: &Path) {
     if std::env::var_os("LIBGL_DRIVERS_PATH").is_none() && Path::new("/usr/lib64/dri").exists() {
         cmd.env("LIBGL_DRIVERS_PATH", "/usr/lib64/dri");
     }
-    let ld_path = match std::env::var_os("LD_LIBRARY_PATH") {
-        Some(existing) if !existing.is_empty() => {
-            let mut combined = existing;
-            combined.push(":/usr/lib64");
-            combined
-        }
-        _ => std::ffi::OsString::from("/usr/lib64"),
-    };
-    cmd.env("LD_LIBRARY_PATH", ld_path);
 }
 
 /// Configure `cmd` to start in a new POSIX session (`setsid`) so a detached
@@ -972,9 +1267,26 @@ fn drain_fd(fd: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::CreationMode;
-    use crate::disk::prepare_ovmf_vars;
     use crate::paths::StorageLayout;
+
+    #[test]
+    fn rejected_control_commands_are_not_successes() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("vmm.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut line = [0; 6];
+            client.read_exact(&mut line).unwrap();
+            assert_eq!(&line, b"pause\n");
+            client.write_all(b"err pause failed\n").unwrap();
+        });
+        let error = vmm_control_command(&path, "pause", Duration::from_secs(2)).unwrap_err();
+        assert_eq!(error.to_string(), "pause failed");
+        server.join().unwrap();
+    }
 
     #[test]
     fn wait_for_path_detects_helper_socket_creation_without_polling() {
@@ -1000,7 +1312,7 @@ mod tests {
         let layout = StorageLayout::with_roots(tmp.path().join("data"), tmp.path().join("state"));
         let rt = layout.ensure_runtime_dir("demo").unwrap();
 
-        let mut qemu_fake = spawn_with_pdeathsig(
+        let mut vmm_fake = spawn_with_pdeathsig(
             Path::new("/bin/sh"),
             &["-c".into(), "exec sleep 30".into()],
             Stdio::null(),
@@ -1013,34 +1325,38 @@ mod tests {
         )
         .unwrap();
 
-        let qemu_id = ProcessIdentity::capture(qemu_fake.id()).unwrap();
+        let vmm_id = ProcessIdentity::capture(vmm_fake.id()).unwrap();
         let helper_id = ProcessIdentity::capture(helper_fake.id()).unwrap();
 
         let state = RuntimeState {
             vm_name: "demo".into(),
-            qemu: qemu_id,
+            vmm: vmm_id,
             passt: Some(helper_id),
+            swtpm: None,
             virtiofsd: Vec::new(),
             ephemeral: false,
             headless: true,
             embedded_display: false,
+            secure_boot: false,
+            tpm: false,
             graphics_backend: GraphicsBackend::Safe2d,
+            capabilities: None,
         };
         state.save(&rt).unwrap();
-        fs::write(rt.qmp_socket(), b"").unwrap();
+        fs::write(rt.vmm_socket(), b"").unwrap();
         fs::write(rt.passt_socket(), b"").unwrap();
 
         assert!(is_vm_running(&rt));
         stop_running_vm(&rt, true).unwrap();
 
-        let _ = qemu_fake.wait();
+        let _ = vmm_fake.wait();
         let _ = helper_fake.wait();
 
-        assert!(!qemu_id.is_alive());
+        assert!(!vmm_id.is_alive());
         assert!(!helper_id.is_alive());
-        assert!(!rt.qemu_pid_file().exists());
+        assert!(!rt.vmm_pid_file().exists());
         assert!(!rt.state_file().exists());
-        assert!(!rt.qmp_socket().exists());
+        assert!(!rt.vmm_socket().exists());
         assert!(!rt.passt_socket().exists());
     }
 
@@ -1053,73 +1369,5 @@ mod tests {
         let _lock1 = VmLifecycleLock::try_acquire("locked", &rt).unwrap();
         let err = VmLifecycleLock::try_acquire("locked", &rt).err().unwrap();
         assert!(matches!(err, Error::VmState { .. }));
-    }
-
-    #[test]
-    fn real_qemu_headless_launch_qmp_iso_cycle_and_teardown() {
-        let caps = HostCapabilities::probe();
-        if !caps.is_ready_to_boot() {
-            return;
-        }
-        let ovmf = caps.ovmf.as_ref().unwrap();
-
-        let tmp = tempfile::tempdir().unwrap();
-        let layout = StorageLayout::with_roots(tmp.path().join("data"), tmp.path().join("state"));
-        let rt = layout.ensure_runtime_dir("real-test").unwrap();
-
-        let iso1 = tmp.path().join("a.iso");
-        let iso2 = tmp.path().join("b.iso");
-        fs::write(&iso1, vec![0u8; 4096]).unwrap();
-        fs::write(&iso2, vec![0u8; 4096]).unwrap();
-
-        let mut cfg = VmConfig::new("real-test", CreationMode::LiveIso);
-        cfg.vcpus = 1;
-        cfg.memory_mib = 256;
-        cfg.iso = Some(iso1.clone());
-        cfg.network.online = false;
-        // Start paused (`-S`) so we validate real QEMU args + QMP + screendump + CD-ROM swap fast.
-        cfg.extra_qemu_args = vec!["-S".into()];
-
-        let lock = VmLifecycleLock::try_acquire("real-test", &rt).unwrap();
-        cleanup_stale_runtime(&rt).unwrap();
-        let ovmf_vars = rt.runtime_ovmf_vars_file();
-        prepare_ovmf_vars(&ovmf.vars_template, &ovmf_vars, true).unwrap();
-
-        let opts = LaunchOptions {
-            headless: true,
-            embedded_display: false,
-            safe_2d: true,
-            effective_disk: None,
-            disk_format: None,
-            ovmf_vars,
-        };
-
-        let sup = VmSupervisor::spawn(&cfg, &caps, rt.clone(), &opts, true, lock).unwrap();
-        assert!(is_vm_running(&rt));
-
-        let mut qmp = QmpClient::connect(&rt.qmp_socket()).unwrap();
-        let st = qmp.query_status().unwrap();
-        assert_eq!(st.status, "prelaunch");
-
-        // Verify screendump works and produces a valid PNG with exact dimensions.
-        let shot_path = tmp.path().join("shot.png");
-        let shot = qmp.screendump_png(&shot_path).unwrap();
-        assert!(shot.width > 0 && shot.height > 0);
-        assert!(shot_path.is_file());
-
-        // Verify repeated CD-ROM eject -> insert -> eject -> insert works on real QEMU.
-        qmp.eject_media("cd0").unwrap();
-        qmp.insert_media("cd0", &iso2).unwrap();
-        qmp.eject_media("cd0").unwrap();
-        qmp.insert_media("cd0", &iso1).unwrap();
-
-        // Clean shutdown via QMP quit + supervisor wait.
-        qmp.quit().unwrap();
-        drop(qmp);
-        let exit = sup.wait().unwrap();
-        assert!(exit.success());
-        assert!(!is_vm_running(&rt));
-        assert!(!rt.qmp_socket().exists());
-        assert!(!rt.qemu_pid_file().exists());
     }
 }

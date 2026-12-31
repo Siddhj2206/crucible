@@ -1,7 +1,7 @@
 [package]
 name = "crucible-core"
 version = "0.1.0"
-description = "Direct QEMU VM engine for Crucible: vm.toml, capability probing, process supervision, overlays, QMP, and serial console."
+description = "Native KVM/VirtIO VM orchestration for Crucible: vm.toml, capability probing, process supervision, raw disks, and serial/display transport."
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-base64.workspace = true
+crucible-vmm.workspace = true
 libc.workspace = true
 png.workspace = true
 serde.workspace = true
@@ -19,10 +19,8 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "sync", "macros", "time"] }
 toml.workspace = true
 tracing.workspace = true
-zbus = { workspace = true, features = ["tokio", "p2p", "proxy", "service"] }
 
 [dev-dependencies]
 notify.workspace = true

@@ -14,26 +14,29 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crucible_core::{
-    CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, GraphicsMode, PortForward, PortProtocol,
-    SharedFolder, StorageLayout, VmConfig, validate_vm_name,
+    CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, FeatureMode, GraphicsMode, PortForward,
+    PortProtocol, SharedFolder, StorageLayout, VmConfig, detect_os_profile, validate_vm_name,
 };
 use triton_design::icon::Icon;
+use triton_engine::services::{DesktopEvent, DesktopServices, Notification};
 use triton_engine::{
     AppCommand, BuiltFrame, DesktopApp, DesktopWindow, DragEvent, DragPhase, Element, EventSender,
     FileDialogRequest, FileDropEvent, FileFilter, ImageStore, InputEvent, InputGrab, PointerButton,
     PortalError, RawInputEvent, ViewContext, WindowSpec, spawn_file_dialog,
 };
 use triton_kit::{
-    ConsoleLine, ConsoleView, NavigationStack, StatusTone, TextInputAction, TextInputState, Theme,
-    Toast, ToastQueue,
+    ConsoleLine, ConsoleView, LiveThemeWatcher, NavigationStack, StatusTone, TextInputAction,
+    TextInputState, Toast, ToastQueue,
 };
 
 use super::view;
 use super::viewport::{DisplayScaleMode, ViewportManager};
 use super::watcher::{
     CreateVmParams, FileDialogPurpose, GuiEvent, ScanWorker, SerialStreamHandle, VmSnapshot,
-    scan_vms, spawn_create_vm, spawn_delete_vm, spawn_launch_vm, spawn_mount_shared_folder,
-    spawn_pause_resume, spawn_reset_vm, spawn_set_iso, spawn_stop_vm,
+    scan_vms, spawn_create_vm, spawn_delete_checkpoint, spawn_delete_vm, spawn_launch_vm,
+    spawn_mount_shared_folder, spawn_pause_resume, spawn_release_agent_input, spawn_reset_vm,
+    spawn_rewind_checkpoint, spawn_save_checkpoint, spawn_set_input_policy, spawn_set_iso,
+    spawn_stop_vm, spawn_take_screenshot,
 };
 
 /// Maximum lines retained in memory for the serial console drawer.
@@ -41,7 +44,7 @@ const MAX_SERIAL_BUFFER: usize = 2000;
 /// Error toasts stay visible longer than informational notices.
 const ERROR_TOAST_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Top-level navigation page (two-page Libadwaita Boxes pattern).
+/// The library and guest workspace have separate input routing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ViewPage {
     /// Collection overview of all configured VMs.
@@ -51,19 +54,10 @@ pub enum ViewPage {
     Vm(String),
 }
 
-/// Layout mode for the Library collection view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LibraryLayout {
-    /// 16:10 preview card grid (GNOME Boxes default).
-    #[default]
-    Grid,
-    /// Compact single-column list.
-    List,
-}
-
-/// Active tab inside the Libadwaita-style VM Preferences modal.
+/// Active tab inside the machine settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrefsTab {
+    Session,
     /// CPU, memory, graphics acceleration, disk/ephemeral overlay, danger zone.
     #[default]
     Resources,
@@ -80,24 +74,24 @@ pub const MAX_MEMORY_GIB: u64 = 256;
 pub const MIN_DISK_GIB: u64 = 4;
 pub const MAX_DISK_GIB: u64 = 2048;
 
-/// Modal VM Preferences sheet state (accessible from Library cards or VM header).
+/// Machine settings can be opened from either workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefsDialogState {
     pub vm: String,
     pub tab: PrefsTab,
 }
 
-/// Anchored header/card popover menu currently open.
+/// Anchored toolbar popover menu currently open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveMenu {
     /// Display scaling, auto-resize to window, resolution presets, pointer lock.
     Display,
     /// Send host-intercepted key chords (`Ctrl+Alt+Del`, `Ctrl+Alt+F1..F7`, `Super`).
     SendKeys,
+    /// Top-level guest actions.
+    Machine,
     /// VM power & lifecycle actions (Pause, Shut Down, Reset, Restart Fresh, Safe 2D).
     Power,
-    /// Overflow actions (`⋯`) for a VM card/row in the Library view.
-    CardActions(String),
 }
 
 /// Standard host-intercepted key chords offered in the Send Keys menu.
@@ -147,8 +141,24 @@ impl KeyChordPreset {
 pub enum PendingConfirm {
     /// Permanently delete a VM and its disk images.
     DeleteVm(String),
+    Reset {
+        vm: String,
+        safe_2d: bool,
+    },
+    DeleteCheckpoint {
+        vm: String,
+        name: String,
+    },
     /// Stop and discard a running ephemeral session (fresh restart or Safe 2D reboot).
-    DiscardEphemeral { vm: String, safe_2d: bool },
+    DiscardEphemeral {
+        vm: String,
+        safe_2d: bool,
+    },
+    /// Rewind a running VM to a saved CoW checkpoint (discards unsaved RAM/disk state).
+    RewindCheckpoint {
+        vm: String,
+        name: String,
+    },
 }
 
 /// State of the "New Virtual Machine" modal creation assistant (3 instant flows).
@@ -158,9 +168,12 @@ pub struct CreateDialogState {
     pub name: TextInputState,
     pub name_error: Option<String>,
     pub media_path: Option<PathBuf>,
+    pub detected_os: Option<&'static str>,
     pub vcpus: u32,
     pub memory_mib: u64,
     pub disk_gib: u64,
+    pub secure_boot: FeatureMode,
+    pub tpm: FeatureMode,
     pub ephemeral_overlay: bool,
     pub boot_now: bool,
 }
@@ -172,17 +185,25 @@ impl CreateDialogState {
             .map(derive_vm_name)
             .unwrap_or_default();
         let mem_gib = (DEFAULT_MEMORY_MIB / 1024).max(MIN_MEMORY_GIB);
-        Self {
+        let mut state = Self {
             mode,
             name: TextInputState::new(derived_name),
             name_error: None,
-            media_path,
+            media_path: None,
+            detected_os: None,
             vcpus: DEFAULT_VCPUS,
             memory_mib: mem_gib * 1024,
             disk_gib: 32,
+            secure_boot: FeatureMode::Auto,
+            tpm: FeatureMode::Auto,
             ephemeral_overlay: mode == CreationMode::BootDiskImage,
             boot_now: true,
+        };
+        if let Some(path) = media_path {
+            state.apply_media_profile(&path);
+            state.media_path = Some(path);
         }
+        state
     }
 
     pub fn set_media_path(&mut self, path: PathBuf) {
@@ -190,23 +211,35 @@ impl CreateDialogState {
             self.name = TextInputState::new(derive_vm_name(&path));
             self.name_error = None;
         }
+        self.apply_media_profile(&path);
         self.media_path = Some(path);
+    }
+
+    fn apply_media_profile(&mut self, path: &Path) {
+        let profile = detect_os_profile(path);
+        self.detected_os = Some(profile.display_name);
+        self.vcpus = profile.recommended_vcpus.clamp(MIN_VCPUS, MAX_VCPUS);
+        let mem_gib = (profile.recommended_memory_mib / 1024).clamp(MIN_MEMORY_GIB, MAX_MEMORY_GIB);
+        self.memory_mib = mem_gib * 1024;
+        self.disk_gib = profile
+            .recommended_disk_gib
+            .clamp(MIN_DISK_GIB, MAX_DISK_GIB);
+        self.secure_boot = profile.secure_boot;
+        self.tpm = profile.tpm;
     }
 }
 
 /// UI messages emitted by interactive widgets in [`view`].
 #[derive(Debug, Clone)]
 pub enum Msg {
+    ToggleNotifications,
+    RequestBackground,
+    ToggleSuspend,
     // ── Navigation & Library overview ───────────────────────────────────────
     GoLibrary,
-    /// Open a VM in the Display view. If `auto_start` is true and the VM is
-    /// stopped, starts it immediately (GNOME Boxes click-to-run flow).
-    OpenVm {
-        vm: String,
-        auto_start: bool,
-    },
-    ToggleLibraryLayout,
-    ToggleLibrarySearch,
+    FocusSearch,
+    OpenVm(String),
+    ClearSearch,
     LibrarySearchInput(InputEvent),
 
     // ── Anchored popover menus ──────────────────────────────────────────────
@@ -227,10 +260,25 @@ pub enum Msg {
         safe_2d: bool,
     },
     TogglePauseVm(String),
+    SaveCheckpoint(String),
+    RewindCheckpoint {
+        vm: String,
+        name: String,
+    },
+    DeleteCheckpoint {
+        vm: String,
+        name: String,
+    },
+    SetInputPolicy {
+        vm: String,
+        policy: crucible_vmm::virtio::input::InputArbitrationPolicy,
+    },
+    TakeScreenshot(String),
+    ReleaseAgentInput(String),
     ShutdownVm(String),
     ResetVm {
         vm: String,
-        recreate_ephemeral: bool,
+
         safe_2d: bool,
     },
     RequestDiscardEphemeral {
@@ -254,6 +302,14 @@ pub enum Msg {
         vm: String,
         mode: GraphicsMode,
     },
+    SetSecureBoot {
+        vm: String,
+        mode: FeatureMode,
+    },
+    SetTpm {
+        vm: String,
+        mode: FeatureMode,
+    },
     ToggleEphemeralPref(String),
     PickInsertIso(String),
     EjectIso(String),
@@ -267,6 +323,8 @@ pub enum Msg {
     CreateSetVcpus(u32),
     CreateSetMemory(u64),
     CreateSetDiskGib(u64),
+    CreateSetSecureBoot(FeatureMode),
+    CreateSetTpm(FeatureMode),
     CreateToggleEphemeral,
     CreateToggleBootNow,
     CreateSubmit,
@@ -285,7 +343,7 @@ pub enum Msg {
         tag: String,
         readonly: bool,
     },
-    MountSharedFolderQga {
+    MountSharedFolderGuestd {
         vm: String,
         tag: String,
         readonly: bool,
@@ -305,6 +363,7 @@ pub enum Msg {
 
     // ── Serial console drawer ───────────────────────────────────────────────
     ToggleSerialDrawer,
+    ResizeSerial(f32),
     ClearSerialLog,
     CopySerialLog,
 
@@ -330,16 +389,18 @@ pub enum Msg {
 
 /// Root desktop application state for Crucible.
 pub struct CrucibleApp {
-    pub theme: Theme,
+    pub theme: LiveThemeWatcher,
+    pub desktop: Option<DesktopServices>,
+    pub suspend_requested: bool,
+    pub suspend_pending: bool,
+    pub launch_notifications: bool,
+    pub background: Option<bool>,
+    portal_parent: Option<String>,
     pub layout: StorageLayout,
     pub vms: Vec<VmSnapshot>,
 
     /// Navigation stack (`Library` root → `Vm(name)` display workspace).
     pub nav: NavigationStack<ViewPage>,
-    /// Card Grid vs Compact List in Library view.
-    pub library_layout: LibraryLayout,
-    /// Library filter bar state.
-    pub search_open: bool,
     pub search_input: TextInputState,
 
     /// Per-VM preference for booting `BootDiskImage` VMs with an ephemeral overlay
@@ -367,6 +428,7 @@ pub struct CrucibleApp {
 
     // Serial console bottom drawer state (in VM Display view)
     pub serial_open: bool,
+    pub serial_height: f32,
     pub serial_lines: Vec<ConsoleLine>,
     pub serial_connected: bool,
 
@@ -388,19 +450,28 @@ impl CrucibleApp {
         events: Option<EventSender<GuiEvent>>,
         scanner: Option<ScanWorker>,
     ) -> Self {
-        let theme = Theme::load_system();
-        let vms = scan_vms(&layout);
+        let theme = LiveThemeWatcher::new();
+        let vms = if scanner.is_some() {
+            Vec::new()
+        } else {
+            scan_vms(&layout)
+        };
 
         let mut viewports = ViewportManager::new();
         viewports.sync_running_vms(&vms, &layout, events.as_ref());
 
         Self {
             theme,
+            desktop: None,
+            suspend_requested: false,
+            suspend_pending: false,
+            launch_notifications: false,
+            background: None,
+            portal_parent: None,
             layout,
             vms,
             nav: NavigationStack::new(ViewPage::Library),
-            library_layout: LibraryLayout::Grid,
-            search_open: false,
+
             search_input: TextInputState::default(),
             ephemeral_prefs: HashMap::new(),
             launching_vms: HashSet::new(),
@@ -415,6 +486,7 @@ impl CrucibleApp {
             port_input: TextInputState::default(),
             port_input_error: None,
             serial_open: false,
+            serial_height: 240.,
             serial_lines: Vec::new(),
             serial_connected: false,
             viewports,
@@ -486,6 +558,59 @@ impl CrucibleApp {
     ) -> Vec<AppCommand<DesktopWindow, ()>> {
         let mut cmds = vec![AppCommand::Redraw(DesktopWindow)];
         match event {
+            GuiEvent::Desktop(event) => match event {
+                DesktopEvent::Activate { token, action, .. } => {
+                    if let Some(token) = token {
+                        cmds.push(AppCommand::ActivateSurface {
+                            id: DesktopWindow,
+                            token,
+                        });
+                    }
+                    if action.as_deref() == Some("library") {
+                        self.return_to_library(&mut cmds);
+                    }
+                }
+                DesktopEvent::Background(result) => {
+                    self.background = match result {
+                        Ok(true) => {
+                            self.push_toast("Background access granted", None, false, now);
+                            Some(true)
+                        }
+                        Ok(false) => {
+                            self.push_toast("Background access declined", None, false, now);
+                            None
+                        }
+                        Err(err) => {
+                            self.push_toast("Background access unavailable", Some(&err), true, now);
+                            None
+                        }
+                    };
+                }
+                DesktopEvent::Inhibited(result) => {
+                    self.suspend_pending = false;
+                    let acquired = matches!(result, Ok(true));
+                    match result {
+                        Ok(active) => self.suspend_requested = active,
+                        Err(err) => self.push_toast(
+                            "Could not change suspend setting",
+                            Some(&err),
+                            true,
+                            now,
+                        ),
+                    }
+                    if acquired
+                        && !self
+                            .vms
+                            .iter()
+                            .any(|v| matches!(v.status.state.as_str(), "running" | "paused"))
+                    {
+                        return self.update(Msg::ToggleSuspend, now);
+                    }
+                }
+                DesktopEvent::NotificationError(err) => {
+                    tracing::debug!(%err,"desktop notification unavailable")
+                }
+            },
             GuiEvent::VmsReloaded(vms) => {
                 self.apply_vm_list(vms, &mut cmds);
                 let vp_out =
@@ -496,6 +621,7 @@ impl CrucibleApp {
                 }
                 self.sync_serial_stream();
             }
+            GuiEvent::FrameReady => {}
             GuiEvent::Display { vm, event } => {
                 let disconnected =
                     matches!(event, crucible_core::DisplayEvent::Disconnected { .. });
@@ -510,8 +636,12 @@ impl CrucibleApp {
                     scanner.request();
                 }
             }
-            GuiEvent::ThemeChanged(theme) => {
-                self.theme = *theme;
+            GuiEvent::ThemeChanged => {
+                if self.theme.poll() {
+                    cmds.push(AppCommand::SetReduceMotion(self.theme.reduce_motion()));
+                } else {
+                    cmds.clear();
+                }
             }
             GuiEvent::SerialBatch { vm, lines, reset } => {
                 if self.active_vm_name() == Some(vm.as_str()) {
@@ -562,9 +692,25 @@ impl CrucibleApp {
                 is_error,
                 refresh_vms,
             } => {
+                if self.launch_notifications
+                    && let Some(service) = &self.desktop
+                {
+                    service.notify(
+                        format!("launch-{vm}"),
+                        Notification {
+                            title: title.clone(),
+                            default_action: Some("show".into()),
+                            buttons: vec![("Show library".into(), "library".into())],
+                            ..Default::default()
+                        },
+                    );
+                }
                 if is_error {
                     self.launching_vms.remove(&vm);
                     self.launch_awaiting_scan.remove(&vm);
+                    if self.active_vm_name() == Some(vm.as_str()) {
+                        self.return_to_library(&mut cmds);
+                    }
                 } else {
                     self.launch_awaiting_scan.insert(vm);
                 }
@@ -632,6 +778,17 @@ impl CrucibleApp {
         cmds: &mut Vec<AppCommand<DesktopWindow, ()>>,
     ) {
         self.vms = vms;
+        if self.suspend_requested
+            && !self.suspend_pending
+            && !self
+                .vms
+                .iter()
+                .any(|v| matches!(v.status.state.as_str(), "running" | "paused"))
+            && let Some(service) = &self.desktop
+        {
+            self.suspend_pending = true;
+            service.inhibit_suspend("", None);
+        }
         for done in self.launch_awaiting_scan.drain() {
             self.launching_vms.remove(&done);
         }
@@ -650,10 +807,8 @@ impl CrucibleApp {
         {
             self.prefs_dialog = None;
         }
-        if let Some(ActiveMenu::CardActions(ref name)) = self.active_menu
-            && !self.vms.iter().any(|v| v.config.name == *name)
-        {
-            self.active_menu = None;
+        if self.vms.is_empty() {
+            self.search_input.clear();
         }
     }
 
@@ -713,6 +868,9 @@ impl CrucibleApp {
             FileDialogPurpose::NewVmMedia => {
                 if let Some(dialog) = self.create_dialog.as_mut() {
                     dialog.set_media_path(path);
+                    if dialog.mode != CreationMode::LiveIso {
+                        return vec![AppCommand::Focus(DesktopWindow, view::create_name_key())];
+                    }
                 }
                 Vec::new()
             }
@@ -780,10 +938,11 @@ impl CrucibleApp {
         Vec::new()
     }
 
-    fn open_file_picker(&mut self, purpose: FileDialogPurpose, request: FileDialogRequest) {
+    fn open_file_picker(&mut self, purpose: FileDialogPurpose, mut request: FileDialogRequest) {
         let Some(tx) = self.events.clone() else {
             return;
         };
+        request.parent_window.clone_from(&self.portal_parent);
         spawn_file_dialog(request, tx, move |result| GuiEvent::FileDialogResult {
             purpose,
             result,
@@ -804,11 +963,11 @@ impl CrucibleApp {
             .map(str::to_ascii_lowercase);
         let mode = match ext.as_deref() {
             Some("iso") => CreationMode::InstallFromIso,
-            Some("img" | "qcow2" | "qcow" | "raw") => CreationMode::BootDiskImage,
+            Some("img" | "raw") => CreationMode::BootDiskImage,
             _ => {
                 self.push_toast(
                     "Unsupported file type",
-                    Some("Drop an .iso, .img, or .qcow2 file to create a VM."),
+                    Some("Drop an .iso, .img, or .raw file to create a VM."),
                     true,
                     now,
                 );
@@ -818,13 +977,23 @@ impl CrucibleApp {
         self.active_menu = None;
         self.prefs_dialog = None;
         self.create_dialog = Some(CreateDialogState::new(mode, Some(path)));
-        vec![AppCommand::Focus(DesktopWindow, view::create_name_key())]
+        let mut cmds = vec![AppCommand::Focus(DesktopWindow, view::create_name_key())];
+        self.release_grab_if_active(&mut cmds);
+        cmds
     }
 }
 
 impl DesktopApp for CrucibleApp {
     type Message = Msg;
     type Timer = ();
+
+    fn on_start(&mut self, _now: Instant) -> Vec<AppCommand<DesktopWindow, ()>> {
+        vec![AppCommand::SetReduceMotion(self.theme.reduce_motion())]
+    }
+
+    fn on_portal_parent(&mut self, _: DesktopWindow, handle: String) {
+        self.portal_parent = Some(handle);
+    }
 
     fn window(&self) -> (WindowSpec, (u32, u32)) {
         (
@@ -848,50 +1017,65 @@ impl DesktopApp for CrucibleApp {
     ) -> Vec<AppCommand<DesktopWindow, Self::Timer>> {
         let mut cmds = vec![AppCommand::Redraw(DesktopWindow)];
         match msg {
+            Msg::ToggleNotifications => {
+                self.launch_notifications = !self.launch_notifications;
+                if !self.launch_notifications
+                    && let Some(service) = &self.desktop
+                {
+                    for vm in &self.launching_vms {
+                        service.withdraw(format!("launch-{vm}"));
+                    }
+                }
+            }
+            Msg::RequestBackground => {
+                if let Some(service) = &self.desktop
+                    && self.background.is_none()
+                {
+                    self.background = Some(false);
+                    service.request_background(
+                        self.portal_parent.as_deref().unwrap_or_default(),
+                        "Keep virtual machines running after closing Crucible",
+                    );
+                }
+            }
+            Msg::ToggleSuspend => {
+                if let Some(service) = &self.desktop
+                    && !self.suspend_pending
+                {
+                    self.suspend_pending = true;
+                    service.inhibit_suspend(
+                        self.portal_parent.as_deref().unwrap_or_default(),
+                        (!self.suspend_requested)
+                            .then_some("Keep the host awake while virtual machines run"),
+                    );
+                }
+            }
             // ── Navigation & Library ────────────────────────────────────────
             Msg::GoLibrary => {
                 self.return_to_library(&mut cmds);
             }
-            Msg::OpenVm { vm, auto_start } => {
+            Msg::FocusSearch => {
+                cmds.push(AppCommand::Focus(DesktopWindow, view::library_search_key()))
+            }
+            Msg::OpenVm(vm) => {
+                self.prefs_dialog = None;
                 self.release_grab_if_active(&mut cmds);
                 self.active_menu = None;
-                let should_start = auto_start
-                    && !self.launching_vms.contains(&vm)
-                    && self
-                        .vm_by_name(&vm)
-                        .is_some_and(|s| s.status.state == "stopped");
-                let ephemeral = self
-                    .vm_by_name(&vm)
-                    .is_some_and(|s| self.ephemeral_enabled(s));
-                self.navigate_to_vm(vm.clone());
+                self.navigate_to_vm(vm);
+                self.serial_open = self.active_vm().is_some_and(|v| {
+                    v.status.headless || (v.status.state == "running" && !v.status.embedded_display)
+                });
                 self.serial_lines.clear();
                 self.serial_connected = false;
                 self.sync_serial_stream();
-                if should_start && let Some(tx) = self.events.clone() {
-                    self.launching_vms.insert(vm.clone());
-                    spawn_launch_vm(vm.clone(), vm, ephemeral, false, tx);
-                }
             }
-            Msg::ToggleLibraryLayout => {
-                self.active_menu = None;
-                self.library_layout = match self.library_layout {
-                    LibraryLayout::Grid => LibraryLayout::List,
-                    LibraryLayout::List => LibraryLayout::Grid,
-                };
-            }
-            Msg::ToggleLibrarySearch => {
-                self.active_menu = None;
-                self.search_open = !self.search_open;
-                if self.search_open {
-                    cmds.push(AppCommand::Focus(DesktopWindow, view::library_search_key()));
-                } else {
-                    self.search_input.clear();
-                }
+            Msg::ClearSearch => {
+                self.search_input.clear();
+                cmds.push(AppCommand::Focus(DesktopWindow, view::library_search_key()));
             }
             Msg::LibrarySearchInput(event) => match self.search_input.apply_key(&event) {
                 Some(TextInputAction::Escape) => {
                     self.search_input.clear();
-                    self.search_open = false;
                 }
                 Some(TextInputAction::Copy(s) | TextInputAction::Cut(s)) => {
                     cmds.push(AppCommand::CopyClipboard(s));
@@ -915,7 +1099,7 @@ impl DesktopApp for CrucibleApp {
                 self.active_menu = None;
             }
 
-            // ── Preferences modal ───────────────────────────────────────────
+            // ── Machine properties ───────────────────────────────────────────
             Msg::OpenPrefs { vm, tab } => {
                 self.release_grab_if_active(&mut cmds);
                 self.active_menu = None;
@@ -937,6 +1121,7 @@ impl DesktopApp for CrucibleApp {
 
             // ── VM lifecycle ────────────────────────────────────────────────
             Msg::StartVm { vm, safe_2d } => {
+                self.prefs_dialog = None;
                 self.active_menu = None;
                 let ephemeral = self
                     .vm_by_name(&vm)
@@ -949,6 +1134,18 @@ impl DesktopApp for CrucibleApp {
                         .vm_by_name(&vm)
                         .is_some_and(|v| v.status.state == "stopped");
                 if can_start && let Some(tx) = self.events.clone() {
+                    if self.launch_notifications
+                        && let Some(service) = &self.desktop
+                    {
+                        service.notify(
+                            format!("launch-{vm}"),
+                            Notification {
+                                title: format!("Starting {vm}"),
+                                default_action: Some("show".into()),
+                                ..Default::default()
+                            },
+                        );
+                    }
                     self.launching_vms.insert(vm.clone());
                     spawn_launch_vm(vm.clone(), vm, ephemeral, safe_2d, tx);
                 }
@@ -962,21 +1159,57 @@ impl DesktopApp for CrucibleApp {
                     spawn_pause_resume(vm, !is_paused, self.layout.clone(), tx);
                 }
             }
+            Msg::SaveCheckpoint(vm) => {
+                self.active_menu = None;
+                let existing: HashSet<String> = self
+                    .vm_by_name(&vm)
+                    .map(|v| v.checkpoints.iter().map(|c| c.name.clone()).collect())
+                    .unwrap_or_default();
+                let mut idx = existing.len() + 1;
+                let mut name = format!("cp-{idx}");
+                while existing.contains(&name) {
+                    idx += 1;
+                    name = format!("cp-{idx}");
+                }
+                if let Some(tx) = self.events.clone() {
+                    spawn_save_checkpoint(vm, name, self.layout.clone(), tx);
+                }
+            }
+            Msg::RewindCheckpoint { vm, name } => {
+                self.active_menu = None;
+                self.pending_confirm = Some(PendingConfirm::RewindCheckpoint { vm, name });
+            }
+            Msg::DeleteCheckpoint { vm, name } => {
+                self.active_menu = None;
+                self.pending_confirm = Some(PendingConfirm::DeleteCheckpoint { vm, name });
+            }
+            Msg::SetInputPolicy { vm, policy } => {
+                self.active_menu = None;
+                if let Some(tx) = self.events.clone() {
+                    spawn_set_input_policy(vm, policy, self.layout.clone(), tx);
+                }
+            }
+            Msg::TakeScreenshot(vm) => {
+                self.active_menu = None;
+                if let Some(tx) = self.events.clone() {
+                    spawn_take_screenshot(vm, self.layout.clone(), tx);
+                }
+            }
+            Msg::ReleaseAgentInput(vm) => {
+                self.active_menu = None;
+                if let Some(tx) = self.events.clone() {
+                    spawn_release_agent_input(vm, self.layout.clone(), tx);
+                }
+            }
             Msg::ShutdownVm(vm) => {
                 self.active_menu = None;
                 if let Some(tx) = self.events.clone() {
                     spawn_stop_vm(vm, false, self.layout.clone(), tx);
                 }
             }
-            Msg::ResetVm {
-                vm,
-                recreate_ephemeral,
-                safe_2d,
-            } => {
+            Msg::ResetVm { vm, safe_2d } => {
                 self.active_menu = None;
-                if let Some(tx) = self.events.clone() {
-                    spawn_reset_vm(vm, recreate_ephemeral, safe_2d, self.layout.clone(), tx);
-                }
+                self.pending_confirm = Some(PendingConfirm::Reset { vm, safe_2d });
             }
             Msg::RequestDiscardEphemeral { vm, safe_2d } => {
                 self.active_menu = None;
@@ -994,6 +1227,12 @@ impl DesktopApp for CrucibleApp {
                     && let Some(tx) = self.events.clone()
                 {
                     match action {
+                        PendingConfirm::Reset { vm, safe_2d } => {
+                            spawn_reset_vm(vm, false, safe_2d, self.layout.clone(), tx)
+                        }
+                        PendingConfirm::DeleteCheckpoint { vm, name } => {
+                            spawn_delete_checkpoint(vm, name, self.layout.clone(), tx)
+                        }
                         PendingConfirm::DeleteVm(vm) => {
                             if self.prefs_dialog.as_ref().is_some_and(|p| p.vm == vm) {
                                 self.prefs_dialog = None;
@@ -1005,6 +1244,9 @@ impl DesktopApp for CrucibleApp {
                         }
                         PendingConfirm::DiscardEphemeral { vm, safe_2d } => {
                             spawn_reset_vm(vm, true, safe_2d, self.layout.clone(), tx);
+                        }
+                        PendingConfirm::RewindCheckpoint { vm, name } => {
+                            spawn_rewind_checkpoint(vm, name, self.layout.clone(), tx);
                         }
                     }
                 }
@@ -1038,6 +1280,22 @@ impl DesktopApp for CrucibleApp {
                     self.push_toast("Failed to update graphics", Some(&err), true, now);
                 }
             }
+            Msg::SetSecureBoot { vm, mode } => {
+                if let Err(err) = self.mutate_vm_config(&vm, |cfg| {
+                    cfg.secure_boot = mode;
+                    Ok(())
+                }) {
+                    self.push_toast("Failed to update Secure Boot", Some(&err), true, now);
+                }
+            }
+            Msg::SetTpm { vm, mode } => {
+                if let Err(err) = self.mutate_vm_config(&vm, |cfg| {
+                    cfg.tpm = mode;
+                    Ok(())
+                }) {
+                    self.push_toast("Failed to update TPM 2.0", Some(&err), true, now);
+                }
+            }
             Msg::ToggleEphemeralPref(vm) => {
                 let current = self.ephemeral_prefs.get(&vm).copied().unwrap_or(true);
                 self.ephemeral_prefs.insert(vm, !current);
@@ -1059,13 +1317,24 @@ impl DesktopApp for CrucibleApp {
                 self.active_menu = None;
                 self.prefs_dialog = None;
                 self.create_dialog = Some(CreateDialogState::new(mode, None));
-                cmds.push(AppCommand::Focus(DesktopWindow, view::create_name_key()));
+                cmds.push(AppCommand::Focus(
+                    DesktopWindow,
+                    triton_engine::NodeKey::named("create-pick-media"),
+                ));
             }
             Msg::CloseCreateDialog => {
                 self.create_dialog = None;
             }
             Msg::CreateSetMode(mode) => {
                 if let Some(dialog) = self.create_dialog.as_mut() {
+                    if dialog.mode == mode {
+                        return cmds;
+                    }
+                    if mode == CreationMode::BootDiskImage
+                        || dialog.mode == CreationMode::BootDiskImage
+                    {
+                        *dialog = CreateDialogState::new(mode, None);
+                    }
                     dialog.mode = mode;
                     dialog.ephemeral_overlay = mode == CreationMode::BootDiskImage;
                 }
@@ -1107,10 +1376,7 @@ impl DesktopApp for CrucibleApp {
                     CreationMode::BootDiskImage => {
                         FileDialogRequest::open_file("Select disk image")
                             .accept_label("Select")
-                            .filter(FileFilter::new(
-                                "Disk images",
-                                ["*.img", "*.qcow2", "*.qcow", "*.raw"],
-                            ))
+                            .filter(FileFilter::new("Disk images", ["*.img", "*.raw"]))
                     }
                 };
                 self.open_file_picker(FileDialogPurpose::NewVmMedia, req);
@@ -1129,6 +1395,16 @@ impl DesktopApp for CrucibleApp {
             Msg::CreateSetDiskGib(disk_gib) => {
                 if let Some(dialog) = self.create_dialog.as_mut() {
                     dialog.disk_gib = disk_gib.clamp(MIN_DISK_GIB, MAX_DISK_GIB);
+                }
+            }
+            Msg::CreateSetSecureBoot(mode) => {
+                if let Some(dialog) = self.create_dialog.as_mut() {
+                    dialog.secure_boot = mode;
+                }
+            }
+            Msg::CreateSetTpm(mode) => {
+                if let Some(dialog) = self.create_dialog.as_mut() {
+                    dialog.tpm = mode;
                 }
             }
             Msg::CreateToggleEphemeral => {
@@ -1176,7 +1452,7 @@ impl DesktopApp for CrucibleApp {
                 cmds.push(AppCommand::CopyClipboard(cmd.clone()));
                 self.push_toast(&format!("Copied mount command for {tag}"), None, false, now);
             }
-            Msg::MountSharedFolderQga { vm, tag, readonly } => {
+            Msg::MountSharedFolderGuestd { vm, tag, readonly } => {
                 if let Some(tx) = self.events.clone() {
                     spawn_mount_shared_folder(vm, tag, readonly, self.layout.clone(), tx);
                 }
@@ -1267,6 +1543,7 @@ impl DesktopApp for CrucibleApp {
             }
 
             // ── Serial console drawer ───────────────────────────────────────
+            Msg::ResizeSerial(height) => self.serial_height = height,
             Msg::ToggleSerialDrawer => {
                 self.active_menu = None;
                 self.serial_open = !self.serial_open;
@@ -1395,6 +1672,7 @@ impl DesktopApp for CrucibleApp {
         _now: Instant,
     ) -> Vec<AppCommand<DesktopWindow, Self::Timer>> {
         let active_vm = match self.nav.current() {
+            _ if self.create_dialog.is_some() || self.prefs_dialog.is_some() => None,
             ViewPage::Vm(name) => Some(name.as_str()),
             ViewPage::Library => None,
         };
@@ -1412,6 +1690,10 @@ impl DesktopApp for CrucibleApp {
     }
 
     fn sync_images(&mut self, images: &mut ImageStore) {
+        self.viewports.remove_images(images);
+    }
+
+    fn sync_frame_images(&mut self, images: &mut ImageStore) {
         self.viewports.sync_images(images);
     }
 
@@ -1457,6 +1739,12 @@ impl CrucibleApp {
             dialog.name_error = Some(err.to_string());
             return Vec::new();
         }
+        if dialog.mode != CreationMode::LiveIso
+            && self.layout.vm_paths(&name).is_ok_and(|p| p.dir().exists())
+        {
+            dialog.name_error = Some("Name already in use. Choose another name.".into());
+            return Vec::new();
+        }
         let Some(media_path) = dialog.media_path.clone() else {
             dialog.name_error = Some("Choose an ISO or disk image first.".into());
             return Vec::new();
@@ -1477,6 +1765,8 @@ impl CrucibleApp {
             vcpus,
             memory_mib: mem_gib * 1024,
             disk_gib,
+            secure_boot: dialog.secure_boot,
+            tpm: dialog.tpm,
             ephemeral_overlay: dialog.ephemeral_overlay,
             boot_now: dialog.boot_now,
         };

@@ -1,21 +1,19 @@
 //! High-level VM lifecycle operations shared between the Crucible CLI and GUI.
 //!
-//! Centralizing creation, deletion, ISO hot-swap, and QGA shared-folder mount
+//! Centralizing creation, deletion, ISO hot-swap, and shared-folder mount
 //! here keeps CLI and GUI behavior identical and prevents drift.
 
 use std::fs;
 use std::path::PathBuf;
 
 use crate::config::{CreationMode, VmConfig};
-use crate::disk::{attach_iso, create_sparse_qcow2, eject_iso};
+use crate::disk::{attach_iso, create_sparse_raw, eject_iso};
 use crate::error::{Error, Result};
 use crate::guest::exec_in_guest;
 use crate::paths::{StorageLayout, VmPaths};
-use crate::probe::HostCapabilities;
-use crate::qmp::QmpClient;
 use crate::supervisor::{VmLifecycleLock, is_vm_running, stop_running_vm};
 
-/// Atomically create a VM directory, optional sparse `disk.qcow2` (for
+/// Atomically create a VM directory, optional sparse `disk.img` (for
 /// [`CreationMode::InstallFromIso`]), and `vm.toml` for `cfg`.
 ///
 /// Refuses to overwrite any existing VM directory or orphaned disk, and cleans
@@ -27,6 +25,10 @@ pub fn create_vm(
 ) -> Result<(VmConfig, VmPaths)> {
     let vm_paths = layout.vm_paths(&cfg.name)?;
     fs::create_dir_all(layout.vms_dir()).map_err(|e| Error::io(layout.vms_dir(), e))?;
+
+    // A detached session may own the runtime name without a saved config.
+    let runtime = layout.runtime_paths(&cfg.name)?;
+    let _lock = VmLifecycleLock::try_acquire(&cfg.name, &runtime)?;
 
     // Atomically reserve the VM directory so concurrent creation or an orphaned
     // disk directory can never be overwritten.
@@ -41,18 +43,13 @@ pub fn create_vm(
     let setup_res = (|| -> Result<()> {
         match cfg.mode {
             CreationMode::InstallFromIso => {
-                let disk_path = vm_paths.disk_file();
+                let disk_path = vm_paths.raw_disk_file();
                 if disk_path.exists() {
                     return Err(Error::VmAlreadyExists(cfg.name.clone()));
                 }
                 cfg.disk = Some(disk_path.clone());
                 cfg.validate_for_creation()?;
-                let caps = HostCapabilities::probe();
-                let qemu_img = caps
-                    .qemu_img
-                    .as_ref()
-                    .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
-                create_sparse_qcow2(&qemu_img.path, &disk_path, disk_gib)?;
+                create_sparse_raw(&disk_path, disk_gib)?;
             }
             CreationMode::BootDiskImage | CreationMode::LiveIso => {
                 cfg.validate_for_creation()?;
@@ -108,13 +105,9 @@ pub fn delete_vm(layout: &StorageLayout, name: &str, force: bool) -> Result<()> 
     Ok(())
 }
 
-/// Insert or eject an ISO image for `name`.
-///
-/// When the VM is running, performs the live QMP media hot-swap (`cd0`) first
-/// so a QMP failure never leaves `vm.toml` out of sync with the running guest.
+/// Insert or eject an ISO image for `name` in `vm.toml`.
 pub fn set_vm_iso(layout: &StorageLayout, name: &str, iso: Option<PathBuf>) -> Result<VmConfig> {
     let vm_paths = layout.vm_paths(name)?;
-    let rt_paths = layout.runtime_paths(name)?;
     let mut cfg = VmConfig::load(&vm_paths.config_file())?;
 
     if let Some(ref path) = iso {
@@ -123,20 +116,11 @@ pub fn set_vm_iso(layout: &StorageLayout, name: &str, iso: Option<PathBuf>) -> R
         eject_iso(&mut cfg);
     }
 
-    if is_vm_running(&rt_paths) {
-        let mut qmp = QmpClient::connect(&rt_paths.qmp_socket())?;
-        if let Some(ref path) = iso {
-            qmp.insert_media("cd0", path)?;
-        } else {
-            qmp.eject_media("cd0")?;
-        }
-    }
-
     cfg.save(&vm_paths.config_file())?;
     Ok(cfg)
 }
 
-/// Mount a `virtiofs` shared folder inside a running guest via `qemu-guest-agent`.
+/// Mount a `virtiofs` shared folder inside a running guest via `crucible-guestd` or SSH.
 pub fn mount_shared_folder(
     layout: &StorageLayout,
     name: &str,
@@ -177,17 +161,34 @@ mod tests {
         // Pre-populate an orphaned disk without vm.toml.
         let orphan_dir = layout.vm_paths("orphan").unwrap();
         fs::create_dir_all(orphan_dir.dir()).unwrap();
-        fs::write(orphan_dir.disk_file(), b"important-data").unwrap();
+        fs::write(orphan_dir.raw_disk_file(), b"important-data").unwrap();
 
         let mut cfg = VmConfig::new("orphan", CreationMode::BootDiskImage);
         cfg.disk = Some(PathBuf::from("/tmp/base.img"));
         let err = create_vm(&layout, cfg, 32).unwrap_err();
         assert!(matches!(err, Error::VmAlreadyExists(_)));
         assert_eq!(
-            fs::read(orphan_dir.disk_file()).unwrap(),
+            fs::read(orphan_dir.raw_disk_file()).unwrap(),
             b"important-data",
             "existing orphan disk must never be overwritten or deleted"
         );
+    }
+
+    #[test]
+    fn busy_runtime_protects_config_and_control_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::with_roots(tmp.path().join("data"), tmp.path().join("state"));
+        let rt = layout.ensure_runtime_dir("busy").unwrap();
+        let _lock = VmLifecycleLock::try_acquire("busy", &rt).unwrap();
+        fs::write(rt.vmm_socket(), b"owned").unwrap();
+        let cfg = VmConfig::new("busy", CreationMode::LiveIso);
+        assert!(matches!(
+            create_vm(&layout, cfg, 0),
+            Err(Error::VmState { .. })
+        ));
+        assert!(!layout.vm_paths("busy").unwrap().dir().exists());
+        assert!(stop_running_vm(&rt, true).is_err());
+        assert!(rt.vmm_socket().exists());
     }
 
     #[test]

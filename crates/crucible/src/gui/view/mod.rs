@@ -1,22 +1,9 @@
-//! Declarative Triton HIG (Material 3 Futura — Calm Utility) view layer for Crucible.
-//!
-//! Built on Triton's Libadwaita-class desktop primitives:
-//! - [`triton_kit::ApplicationWindow`]: native CSD corners, resize handles,
-//!   standard desktop shortcuts, managed [`triton_kit::ToastQueue`], and
-//!   [`triton_kit::AlertDialog`] modal portal.
-//! - [`library`]: VM collection overview (`NavigationView` + `CardGrid` /
-//!   `CollectionCard` with concentric previews, progressive-disclosure hover
-//!   actions, and `.tabular()` metadata, or `Clamp` + `PreferencesGroup` list).
-//! - [`display`]: Edge-to-edge VM display workspace (`NavigationView` +
-//!   `ToolbarStyle::FloatingHud` in fullscreen + engine-anchored popover menus
-//!   and `Tooltip`s).
-//! - [`dialogs`]: Tabbed VM Preferences sheet (`PreferencesGroup`, `SpinRow`,
-//!   `SwitchRow`, `ComboRow`, `ActionRow`, `EntryRow`), New VM assistant,
-//!   confirmations, and popover menu entry builders.
+//! Window composition and guest-specific navigation.
 
 mod dialogs;
 mod display;
 mod library;
+mod session;
 
 use std::path::Path;
 
@@ -52,37 +39,29 @@ pub fn viewport_surface_key(vm: &str) -> NodeKey {
     NodeKey::named("crucible-viewport-surface").child(vm)
 }
 
-pub fn display_menu_trigger_key() -> NodeKey {
-    NodeKey::named("display-menu-trigger")
-}
-
-pub fn send_keys_trigger_key() -> NodeKey {
-    NodeKey::named("send-keys-trigger")
-}
-
-pub fn power_menu_trigger_key() -> NodeKey {
-    NodeKey::named("power-menu-trigger")
-}
-
-pub fn card_menu_trigger_key(vm: &str) -> NodeKey {
-    NodeKey::named("card-menu-trigger").child(vm)
-}
-
 // ── Root view ────────────────────────────────────────────────────────────────
 
 /// Build the full Crucible window element tree.
 pub fn build_view(app: &CrucibleApp, ctx: &mut ViewContext<'_>) -> Element<Msg> {
-    let theme = &app.theme;
+    let theme = &app.theme.for_desktop(ctx.desktop_preferences());
 
-    let body = match app.page() {
-        ViewPage::Library => library::build_library_page(app, theme, ctx),
-        ViewPage::Vm(name) => match app.vm_by_name(name) {
-            Some(vm) => display::build_vm_display_page(app, vm, theme, ctx),
-            None => library::build_library_page(app, theme, ctx),
-        },
+    let settings = app
+        .prefs_dialog
+        .as_ref()
+        .and_then(|prefs| app.vm_by_name(&prefs.vm).map(|vm| (prefs, vm)));
+    let body = if let Some((prefs, vm)) = settings {
+        dialogs::build_properties(app, vm, prefs, theme, ctx)
+    } else {
+        match app.page() {
+            ViewPage::Library => library::build_library_page(app, theme, ctx),
+            ViewPage::Vm(name) => match app.vm_by_name(name) {
+                Some(vm) => display::build_vm_display_page(app, vm, theme, ctx),
+                None => library::build_library_page(app, theme, ctx),
+            },
+        }
     };
 
-    let on_vm_page = app.active_vm_name().is_some();
+    let on_vm_page = settings.is_none() && app.active_vm_name().is_some();
     let mut win = ApplicationWindow::new(root_key(), body)
         .shortcuts(WindowShortcuts {
             // Keep F11 under Crucible's control so VM fullscreen also engages
@@ -94,13 +73,15 @@ pub fn build_view(app: &CrucibleApp, ctx: &mut ViewContext<'_>) -> Element<Msg> 
         .toasts(&app.toasts)
         .on_toast_dismiss(|| Msg::DismissToast);
 
-    if app.nav.can_pop() {
+    if settings.is_some() {
+        win = win.on_back(|| Msg::ClosePrefs);
+    } else if app.nav.can_pop() {
         win = win.on_back(|| Msg::GoLibrary);
     }
-    if let Some(vm_name) = app.active_vm_name().map(str::to_owned) {
+    if on_vm_page && let Some(vm_name) = app.active_vm_name().map(str::to_owned) {
         win = win.on_preferences(move || Msg::OpenPrefs {
             vm: vm_name.clone(),
-            tab: PrefsTab::Resources,
+            tab: PrefsTab::Session,
         });
     }
 
@@ -110,14 +91,6 @@ pub fn build_view(app: &CrucibleApp, ctx: &mut ViewContext<'_>) -> Element<Msg> 
     // input is not grabbed by the guest).
     if on_vm_page && app.viewports.grabbed_vm.is_none() {
         root = root.shortcut(Shortcut::plain(Key::F11), || Msg::ToggleFullscreen);
-    }
-
-    // Modal: Libadwaita-style VM Preferences sheet (engine modal portal).
-    if let Some(prefs) = &app.prefs_dialog
-        && let Some(vm) = app.vm_by_name(&prefs.vm)
-    {
-        let card = dialogs::build_prefs_dialog(app, vm, prefs, theme, ctx);
-        root = with_dialog(root, true, card, Some((|| Msg::ClosePrefs).into()));
     }
 
     // Modal: New VM creation dialog (3 instant flows).

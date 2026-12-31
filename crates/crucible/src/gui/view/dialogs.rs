@@ -1,12 +1,8 @@
-//! Modals, VM Preferences sheet, New VM assistant, confirmation alerts, and
-//! popover menu entry builders — all built on Triton's Libadwaita-class
-//! `PreferencesGroup`, typed form rows (`ActionRow`, `SwitchRow`, `ComboRow`,
-//! `SpinRow`, `EntryRow`), and `AlertDialog`.
-
-use crucible_core::{CreationMode, GraphicsMode, PortProtocol};
+//! Guest menus, machine properties and the creation assistant.
+use crucible_core::{CreationMode, FeatureMode, GraphicsMode, PortProtocol};
 use triton_design::icon::Icon;
 use triton_design::shape::SPACE;
-use triton_engine::{Element, NodeKey, ViewContext, col, row};
+use triton_engine::{Element, InputEvent, Key, NodeKey, ViewContext, col, row};
 use triton_kit::{
     ActionRow, AlertAction, AlertDialog, Button, ButtonSize, ButtonTone, ComboRow, DialogCard,
     EntryRow, IconButton, ListFill, MenuEntry, MenuItem, PillStatus, PreferencesGroup, ScrollArea,
@@ -205,7 +201,7 @@ pub(super) fn build_power_menu_entries(vm: &VmSnapshot) -> Vec<MenuEntry<Msg>> {
             on_click: Some(
                 (move || Msg::ResetVm {
                     vm: vm_reset.clone(),
-                    recreate_ephemeral: false,
+
                     safe_2d: false,
                 })
                 .into(),
@@ -214,6 +210,9 @@ pub(super) fn build_power_menu_entries(vm: &VmSnapshot) -> Vec<MenuEntry<Msg>> {
         }),
     ];
 
+    if vm.transient {
+        return entries;
+    }
     if is_ephemeral {
         entries.push(MenuEntry::Item(MenuItem {
             key: NodeKey::named("mi-power-fresh"),
@@ -246,7 +245,7 @@ pub(super) fn build_power_menu_entries(vm: &VmSnapshot) -> Vec<MenuEntry<Msg>> {
                 } else {
                     Msg::ResetVm {
                         vm: vm_2d.clone(),
-                        recreate_ephemeral: false,
+
                         safe_2d: true,
                     }
                 }
@@ -259,167 +258,96 @@ pub(super) fn build_power_menu_entries(vm: &VmSnapshot) -> Vec<MenuEntry<Msg>> {
     entries
 }
 
-pub(super) fn build_card_menu_entries(vm: &VmSnapshot) -> Vec<MenuEntry<Msg>> {
-    let is_active = vm.status.state == "running" || vm.status.state == "paused";
-    let vm_open = vm.config.name.clone();
-    let vm_2d = vm.config.name.clone();
-    let vm_stop = vm.config.name.clone();
-    let vm_prefs = vm.config.name.clone();
-    let vm_del = vm.config.name.clone();
-
-    let mut entries = Vec::new();
-    if is_active {
-        entries.push(MenuEntry::Item(MenuItem {
-            key: NodeKey::named("mi-card-open"),
-            icon: Some(Icon::Monitor),
-            label: "Open Display".into(),
-            on_click: Some(
-                (move || Msg::OpenVm {
-                    vm: vm_open.clone(),
-                    auto_start: false,
-                })
-                .into(),
-            ),
-            ..MenuItem::default()
-        }));
-        entries.push(MenuEntry::Item(MenuItem {
-            key: NodeKey::named("mi-card-stop"),
-            icon: Some(Icon::PowerSettingsNew),
-            label: "Shut Down".into(),
-            on_click: Some((move || Msg::ShutdownVm(vm_stop.clone())).into()),
-            ..MenuItem::default()
-        }));
-    } else {
-        entries.push(MenuEntry::Item(MenuItem {
-            key: NodeKey::named("mi-card-start"),
-            icon: Some(Icon::PlayArrow),
-            label: "Start".into(),
-            on_click: Some(
-                (move || Msg::StartVm {
-                    vm: vm_open.clone(),
-                    safe_2d: false,
-                })
-                .into(),
-            ),
-            ..MenuItem::default()
-        }));
-        entries.push(MenuEntry::Item(MenuItem {
-            key: NodeKey::named("mi-card-start-2d"),
-            icon: Some(Icon::Monitor),
-            label: "Start in Safe 2D".into(),
-            on_click: Some(
-                (move || Msg::StartVm {
-                    vm: vm_2d.clone(),
-                    safe_2d: true,
-                })
-                .into(),
-            ),
-            ..MenuItem::default()
-        }));
-    }
-
-    entries.push(MenuEntry::Item(MenuItem {
-        key: NodeKey::named("mi-card-prefs"),
-        icon: Some(Icon::Settings),
-        label: "Preferences…".into(),
-        on_click: Some(
-            (move || Msg::OpenPrefs {
-                vm: vm_prefs.clone(),
-                tab: PrefsTab::Resources,
-            })
-            .into(),
-        ),
-        ..MenuItem::default()
-    }));
-    entries.push(MenuEntry::Separator);
-    entries.push(MenuEntry::Item(MenuItem {
-        key: NodeKey::named("mi-card-delete"),
-        icon: Some(Icon::Delete),
-        label: "Delete…".into(),
-        danger: true,
-        on_click: Some((move || Msg::RequestDeleteVm(vm_del.clone())).into()),
-        ..MenuItem::default()
-    }));
-
-    entries
-}
-
-// ── Libadwaita-style VM Preferences Modal ────────────────────────────────────
-
-pub(super) fn build_prefs_dialog(
+pub(super) fn build_properties(
     app: &CrucibleApp,
     vm: &VmSnapshot,
     prefs: &PrefsDialogState,
     theme: &Theme,
     ctx: &mut ViewContext<'_>,
 ) -> Element<Msg> {
-    let is_running = vm.status.state == "running" || vm.status.state == "paused";
-    let tab_idx = match prefs.tab {
-        PrefsTab::Resources => Some(0),
-        PrefsTab::Devices => Some(1),
-        PrefsTab::Network => Some(2),
+    use triton_kit::{
+        NavigationView, PreferencesPage, ViewSwitcher, ViewSwitcherItem, navigation_view,
+        preferences_page, view_switcher,
     };
-
-    let tab_bar = segmented_animated(
-        NodeKey::named("prefs-tab-seg"),
-        SegmentedStyle::Veil,
-        tab_idx,
-        theme,
-        ctx.anim,
-        vec![
-            SegmentedItem::new()
-                .label("Hardware")
-                .on_click(|| Msg::SetPrefsTab(PrefsTab::Resources)),
-            SegmentedItem::new()
-                .label("Devices")
-                .on_click(|| Msg::SetPrefsTab(PrefsTab::Devices)),
-            SegmentedItem::new()
-                .label("Network")
-                .on_click(|| Msg::SetPrefsTab(PrefsTab::Network)),
-        ],
-    );
-
-    let tab_body = match prefs.tab {
-        PrefsTab::Resources => build_prefs_resources(app, vm, is_running, theme, ctx),
+    let active = matches!(vm.status.state.as_str(), "running" | "paused");
+    let mut tabs = Vec::new();
+    if active || vm.transient {
+        tabs.push((PrefsTab::Session, "Session"));
+    }
+    if !vm.transient {
+        tabs.extend([
+            (PrefsTab::Resources, "Resources"),
+            (PrefsTab::Devices, "Devices"),
+            (PrefsTab::Network, "Network"),
+        ]);
+    }
+    let selected = if tabs.iter().any(|(tab, _)| *tab == prefs.tab) {
+        prefs.tab
+    } else {
+        tabs[0].0
+    };
+    let key = NodeKey::named("properties")
+        .child(&vm.config.name)
+        .child(format!("{selected:?}"));
+    let body = match selected {
+        PrefsTab::Session => super::session::session(app, vm, ctx),
+        PrefsTab::Resources => build_prefs_resources(app, vm, active, theme, ctx),
         PrefsTab::Devices => build_prefs_devices(vm, theme, ctx),
         PrefsTab::Network => build_prefs_network(app, vm, theme, ctx),
     };
-
-    let scrolled_body = scroll_area(
-        ScrollArea {
-            key: NodeKey::named("prefs-dialog-scroll"),
-            extent: ScrollExtent::AtMost(420.0),
-            options: ScrollAreaOptions {
-                gap: SPACE[3],
-                ..ScrollAreaOptions::default()
-            },
-        },
-        theme,
-        ctx.widgets(),
-        vec![tab_body],
-    );
-
-    let subtitle = is_running.then(|| "Changes apply on next boot".into());
-
-    dialog_card(
-        theme,
-        DialogCard {
-            key: NodeKey::named("vm-prefs-dialog"),
-            icon: Some(Icon::Tune),
-            title: vm.config.name.clone(),
-            subtitle,
-            body: None,
-            width: Some(600.0),
-            content: vec![tab_bar, scrolled_body],
-            actions: vec![button(
-                theme,
-                ctx.widgets(),
-                Button::new(NodeKey::named("prefs-done"), "Done")
-                    .tone(ButtonTone::Filled)
-                    .on_click(|| Msg::ClosePrefs),
-            )],
-        },
+    let mut page = PreferencesPage::new(key).max_width(620.);
+    if tabs.len() > 1 {
+        let items = tabs
+            .into_iter()
+            .map(|(tab, label)| {
+                ViewSwitcherItem::new(
+                    NodeKey::named("properties-tab").child(label),
+                    label,
+                    selected == tab,
+                    move || Msg::SetPrefsTab(tab),
+                )
+            })
+            .collect();
+        page = page.group(row().w_full().justify_center().child(view_switcher(
+            theme,
+            ctx,
+            ViewSwitcher::new("properties-tabs", items),
+        )));
+    }
+    let content = preferences_page(theme, ctx, page.group(body));
+    let mut nav = NavigationView::new(
+        "crucible-nav-view",
+        &vm.config.name,
+        app.nav.depth() + 1,
+        content,
+        || Msg::ClosePrefs,
     )
+    .scroll_key(key)
+    .show_window_controls(true);
+    if active && selected != PrefsTab::Session {
+        nav = nav.subtitle("Hardware changes apply on next boot");
+    }
+    if app.active_vm_name().is_none() && (active || vm.status.state == "stopped") {
+        let name = vm.config.name.clone();
+        nav = nav.header_end(button(
+            theme,
+            ctx.widgets(),
+            Button::new("properties-open", if active { "Open" } else { "Start" })
+                .tone(ButtonTone::Filled)
+                .size(ButtonSize::S)
+                .on_click(move || {
+                    if active {
+                        Msg::OpenVm(name.clone())
+                    } else {
+                        Msg::StartVm {
+                            vm: name.clone(),
+                            safe_2d: false,
+                        }
+                    }
+                }),
+        ));
+    }
+    navigation_view(theme, ctx, nav)
 }
 
 fn build_prefs_resources(
@@ -470,7 +398,10 @@ fn build_prefs_resources(
     ));
 
     const GRAPHICS_CHOICES: &[(GraphicsMode, &str)] = &[
-        (GraphicsMode::Auto, "3D Auto"),
+        (GraphicsMode::Auto, "Automatic"),
+        (GraphicsMode::Virgl, "Virgl"),
+        (GraphicsMode::Venus, "Venus"),
+        (GraphicsMode::NativeContext, "Native context"),
         (GraphicsMode::Safe2d, "Safe 2D"),
     ];
     let gfx_selected = GRAPHICS_CHOICES
@@ -500,11 +431,6 @@ fn build_prefs_resources(
     .icon(Icon::Monitor);
     if is_running && let Some(backend) = vm.status.graphics_backend {
         gfx_row = gfx_row.subtitle(format!("Active: {backend:?}"));
-    } else if !GRAPHICS_CHOICES
-        .iter()
-        .any(|(m, _)| *m == vm.config.graphics)
-    {
-        gfx_row = gfx_row.subtitle(format!("Configured: {:?}", vm.config.graphics));
     }
     rows.push(combo_row(theme, ctx, gfx_row));
 
@@ -545,6 +471,89 @@ fn build_prefs_resources(
         }
     }
 
+    const FEATURE_CHOICES: &[(FeatureMode, &str)] = &[
+        (FeatureMode::Auto, "Auto"),
+        (FeatureMode::Enabled, "On"),
+        (FeatureMode::Disabled, "Off"),
+    ];
+    let sb_selected = FEATURE_CHOICES
+        .iter()
+        .position(|(m, _)| *m == vm.config.secure_boot)
+        .unwrap_or(0);
+    let vm_sb = vm.config.name.clone();
+    let mut sb_row = ComboRow::new(
+        NodeKey::named("prefs-row-secure-boot"),
+        "Secure Boot",
+        FEATURE_CHOICES
+            .iter()
+            .map(|(_, l)| (*l).to_owned())
+            .collect(),
+        sb_selected,
+        move |idx| {
+            let mode = FEATURE_CHOICES
+                .get(idx)
+                .map(|(m, _)| *m)
+                .unwrap_or(FeatureMode::Auto);
+            Msg::SetSecureBoot {
+                vm: vm_sb.clone(),
+                mode,
+            }
+        },
+    )
+    .icon(Icon::VpnKey);
+    if is_running {
+        sb_row = sb_row.subtitle(if vm.status.secure_boot {
+            "Active (UEFI SMM)"
+        } else {
+            "Inactive"
+        });
+    } else {
+        sb_row = sb_row.subtitle("UEFI Secure Boot with SMM");
+    }
+
+    let tpm_selected = FEATURE_CHOICES
+        .iter()
+        .position(|(m, _)| *m == vm.config.tpm)
+        .unwrap_or(0);
+    let vm_tpm = vm.config.name.clone();
+    let mut tpm_row = ComboRow::new(
+        NodeKey::named("prefs-row-tpm"),
+        "TPM 2.0",
+        FEATURE_CHOICES
+            .iter()
+            .map(|(_, l)| (*l).to_owned())
+            .collect(),
+        tpm_selected,
+        move |idx| {
+            let mode = FEATURE_CHOICES
+                .get(idx)
+                .map(|(m, _)| *m)
+                .unwrap_or(FeatureMode::Auto);
+            Msg::SetTpm {
+                vm: vm_tpm.clone(),
+                mode,
+            }
+        },
+    )
+    .icon(Icon::Lock);
+    if is_running {
+        tpm_row = tpm_row.subtitle(if vm.status.tpm {
+            "Active (swtpm CRB)"
+        } else {
+            "Inactive"
+        });
+    } else {
+        tpm_row = tpm_row.subtitle("Emulated TPM 2.0 (swtpm)");
+    }
+
+    let security_group = preferences_group(
+        theme,
+        PreferencesGroup::new()
+            .title("Firmware & Security")
+            .row(combo_row(theme, ctx, sb_row))
+            .row(combo_row(theme, ctx, tpm_row)),
+    );
+
     let delete_vm = vm.config.name.clone();
     let delete_btn = button(
         theme,
@@ -557,7 +566,7 @@ fn build_prefs_resources(
     );
     let danger = preferences_group(
         theme,
-        PreferencesGroup::new().fill(ListFill::Veil).row(action_row(
+        PreferencesGroup::new().row(action_row(
             theme,
             ctx,
             ActionRow::new(NodeKey::named("prefs-row-delete"), "Delete VM")
@@ -574,10 +583,10 @@ fn build_prefs_resources(
             theme,
             PreferencesGroup::new()
                 .title("Compute & Storage")
-                .fill(ListFill::Veil)
                 .rows(rows),
         ))
-        .child(danger)
+        .child(security_group)
+        .child_opt((!is_running).then_some(danger))
 }
 
 fn build_prefs_devices(vm: &VmSnapshot, theme: &Theme, ctx: &mut ViewContext<'_>) -> Element<Msg> {
@@ -616,7 +625,6 @@ fn build_prefs_devices(vm: &VmSnapshot, theme: &Theme, ctx: &mut ViewContext<'_>
         theme,
         PreferencesGroup::new()
             .title("Optical Media")
-            .fill(ListFill::Veil)
             .row(action_row(
                 theme,
                 ctx,
@@ -627,7 +635,7 @@ fn build_prefs_devices(vm: &VmSnapshot, theme: &Theme, ctx: &mut ViewContext<'_>
             )),
     );
 
-    let qga_ready = vm.status.guest_agent;
+    let guest_agent_ready = vm.status.guest_agent;
     let mut folder_rows = Vec::new();
 
     for folder in &vm.config.shared_folders {
@@ -642,7 +650,7 @@ fn build_prefs_devices(vm: &VmSnapshot, theme: &Theme, ctx: &mut ViewContext<'_>
         let tag_rm = folder.tag.clone();
 
         let sub = folder.host_path.display().to_string();
-        let share_active = qga_ready && vm.active_shares.contains(&folder.tag);
+        let share_active = guest_agent_ready && vm.active_shares.contains(&folder.tag);
         let row_key = NodeKey::named("prefs-share-row").child(folder.tag.as_str());
 
         let trailing = row()
@@ -669,7 +677,7 @@ fn build_prefs_devices(vm: &VmSnapshot, theme: &Theme, ctx: &mut ViewContext<'_>
                     Button::new(row_key.child("mount"), "Mount")
                         .tone(ButtonTone::Tonal)
                         .size(ButtonSize::S)
-                        .on_click(move || Msg::MountSharedFolderQga {
+                        .on_click(move || Msg::MountSharedFolderGuestd {
                             vm: vm_mount.clone(),
                             tag: tag_mount.clone(),
                             readonly: ro_mount,
@@ -738,7 +746,6 @@ fn build_prefs_devices(vm: &VmSnapshot, theme: &Theme, ctx: &mut ViewContext<'_>
             theme,
             PreferencesGroup::new()
                 .title("Shared Folders")
-                .fill(ListFill::Veil)
                 .rows(folder_rows),
         ))
 }
@@ -803,7 +810,6 @@ fn build_prefs_network(
         theme,
         PreferencesGroup::new()
             .title("Connectivity")
-            .fill(ListFill::Veil)
             .rows(conn_rows),
     ));
 
@@ -850,7 +856,10 @@ fn build_prefs_network(
             NodeKey::named("prefs-pf-add-row"),
             "Add port forward",
             &app.port_input,
-            |ev| Some(Msg::PortInputEvent(ev.clone())),
+            |ev| {
+                (!matches!(ev, InputEvent::KeyDown { key: Key::Tab, .. }))
+                    .then(|| Msg::PortInputEvent(ev.clone()))
+            },
         )
         .placeholder("8080:80 or 8080:80/udp")
         .icon(Icon::Add);
@@ -863,7 +872,6 @@ fn build_prefs_network(
             theme,
             PreferencesGroup::new()
                 .title("Port Forwards")
-                .fill(ListFill::Veil)
                 .header_suffix(button(
                     theme,
                     ctx.widgets(),
@@ -914,31 +922,15 @@ pub(super) fn build_create_dialog(
 
     let mut form_rows = Vec::new();
 
-    if dialog.mode != CreationMode::LiveIso {
-        let mut name_row = EntryRow::new(
-            NodeKey::named("create-name-row"),
-            "Name",
-            &dialog.name,
-            |ev| Some(Msg::CreateNameInput(ev.clone())),
-        )
-        .placeholder("e.g. mercury-dev")
-        .icon(Icon::DesktopWindows);
-        if let Some(err) = &dialog.name_error {
-            name_row = name_row.error(err);
-        }
-        form_rows.push(entry_row(theme, ctx, name_row));
-    }
-
     let media_label = dialog
         .media_path
         .as_deref()
         .map(short_path)
-        .unwrap_or_else(|| "None selected".into());
+        .unwrap_or_else(|| "Choose a file to continue".into());
     let browse_btn = button(
         theme,
         ctx.widgets(),
         Button::new(NodeKey::named("create-pick-media"), "Browse…")
-            .lead_icon(Icon::FolderOpen)
             .tone(ButtonTone::Tonal)
             .size(ButtonSize::S)
             .on_click(|| Msg::CreatePickMedia),
@@ -953,111 +945,223 @@ pub(super) fn build_create_dialog(
                 CreationMode::InstallFromIso | CreationMode::LiveIso => "ISO image",
             },
         )
-        .subtitle(media_label)
+        .subtitle(dialog.detected_os.map_or_else(
+            || media_label.clone(),
+            |os| format!("{os}  ·  {media_label}"),
+        ))
         .icon(Icon::FolderOpen)
+        .on_click(|| Msg::CreatePickMedia)
         .trailing(browse_btn),
     ));
 
-    if dialog.mode != CreationMode::LiveIso {
-        form_rows.push(spin_row(
-            theme,
-            ctx,
-            SpinRow::new(
-                NodeKey::named("create-vcpus-row"),
-                "CPUs",
-                dialog.vcpus as f64,
-                MIN_VCPUS as f64,
-                MAX_VCPUS as f64,
-                |val| Msg::CreateSetVcpus(val.round() as u32),
+    let media = preferences_group(
+        theme,
+        PreferencesGroup::new().fill(ListFill::Veil).rows(form_rows),
+    );
+    let mut form_rows = Vec::new();
+    if dialog.media_path.is_some() {
+        if dialog.mode != CreationMode::LiveIso {
+            let mut name_row = EntryRow::new(
+                NodeKey::named("create-name-row"),
+                "Name",
+                &dialog.name,
+                |ev| {
+                    (!matches!(ev, InputEvent::KeyDown { key: Key::Tab, .. }))
+                        .then(|| Msg::CreateNameInput(ev.clone()))
+                },
             )
-            .icon(Icon::Memory),
-        ));
+            .placeholder("e.g. mercury-dev")
+            .icon(Icon::DesktopWindows);
+            if let Some(err) = &dialog.name_error {
+                name_row = name_row.error(err);
+            }
+            form_rows.push(entry_row(theme, ctx, name_row));
+            form_rows.push(spin_row(
+                theme,
+                ctx,
+                SpinRow::new(
+                    NodeKey::named("create-vcpus-row"),
+                    "CPUs",
+                    dialog.vcpus as f64,
+                    MIN_VCPUS as f64,
+                    MAX_VCPUS as f64,
+                    |val| Msg::CreateSetVcpus(val.round() as u32),
+                )
+                .icon(Icon::Memory),
+            ));
 
-        let cur_mem_gib = (dialog.memory_mib / 1024).max(MIN_MEMORY_GIB);
-        form_rows.push(spin_row(
-            theme,
-            ctx,
-            SpinRow::new(
-                NodeKey::named("create-ram-row"),
-                "Memory",
-                cur_mem_gib as f64,
-                MIN_MEMORY_GIB as f64,
-                MAX_MEMORY_GIB as f64,
-                |val| Msg::CreateSetMemory((val.round() as u64) * 1024),
-            )
-            .suffix(" GiB")
-            .icon(Icon::Memory),
-        ));
+            let cur_mem_gib = (dialog.memory_mib / 1024).max(MIN_MEMORY_GIB);
+            form_rows.push(spin_row(
+                theme,
+                ctx,
+                SpinRow::new(
+                    NodeKey::named("create-ram-row"),
+                    "Memory",
+                    cur_mem_gib as f64,
+                    MIN_MEMORY_GIB as f64,
+                    MAX_MEMORY_GIB as f64,
+                    |val| Msg::CreateSetMemory((val.round() as u64) * 1024),
+                )
+                .suffix(" GiB")
+                .icon(Icon::Memory),
+            ));
+        }
+
+        if dialog.mode == CreationMode::InstallFromIso {
+            form_rows.push(spin_row(
+                theme,
+                ctx,
+                SpinRow::new(
+                    NodeKey::named("create-disk-row"),
+                    "Disk size",
+                    dialog.disk_gib as f64,
+                    MIN_DISK_GIB as f64,
+                    MAX_DISK_GIB as f64,
+                    |val| Msg::CreateSetDiskGib(val.round() as u64),
+                )
+                .suffix(" GiB")
+                .icon(Icon::HardDrive),
+            ));
+        }
+
+        if dialog.mode == CreationMode::BootDiskImage {
+            form_rows.push(switch_row(
+                theme,
+                ctx,
+                SwitchRow::new(
+                    NodeKey::named("create-ephemeral-row"),
+                    "Ephemeral disk",
+                    dialog.ephemeral_overlay,
+                    || Msg::CreateToggleEphemeral,
+                )
+                .subtitle("Discard disk changes on shutdown")
+                .icon(Icon::Sync),
+            ));
+        }
+
+        if dialog.mode != CreationMode::LiveIso {
+            let mut advanced = Vec::new();
+            const FEATURE_CHOICES: &[(FeatureMode, &str)] = &[
+                (FeatureMode::Auto, "Auto"),
+                (FeatureMode::Enabled, "On"),
+                (FeatureMode::Disabled, "Off"),
+            ];
+            let sb_idx = FEATURE_CHOICES
+                .iter()
+                .position(|(m, _)| *m == dialog.secure_boot)
+                .unwrap_or(0);
+            advanced.push(combo_row(
+                theme,
+                ctx,
+                ComboRow::new(
+                    NodeKey::named("create-secure-boot-row"),
+                    "Secure Boot",
+                    FEATURE_CHOICES
+                        .iter()
+                        .map(|(_, l)| (*l).to_owned())
+                        .collect(),
+                    sb_idx,
+                    |idx| {
+                        let mode = FEATURE_CHOICES
+                            .get(idx)
+                            .map(|(m, _)| *m)
+                            .unwrap_or(FeatureMode::Auto);
+                        Msg::CreateSetSecureBoot(mode)
+                    },
+                )
+                .icon(Icon::VpnKey),
+            ));
+
+            let tpm_idx = FEATURE_CHOICES
+                .iter()
+                .position(|(m, _)| *m == dialog.tpm)
+                .unwrap_or(0);
+            advanced.push(combo_row(
+                theme,
+                ctx,
+                ComboRow::new(
+                    NodeKey::named("create-tpm-row"),
+                    "TPM 2.0",
+                    FEATURE_CHOICES
+                        .iter()
+                        .map(|(_, l)| (*l).to_owned())
+                        .collect(),
+                    tpm_idx,
+                    |idx| {
+                        let mode = FEATURE_CHOICES
+                            .get(idx)
+                            .map(|(m, _)| *m)
+                            .unwrap_or(FeatureMode::Auto);
+                        Msg::CreateSetTpm(mode)
+                    },
+                )
+                .icon(Icon::Lock),
+            ));
+
+            form_rows.push(triton_kit::expander_row(
+                theme,
+                ctx,
+                triton_kit::ExpanderRow::new("advanced", "Firmware and security")
+                    .fill(ListFill::Veil)
+                    .children(advanced),
+            ));
+            form_rows.push(switch_row(
+                theme,
+                ctx,
+                SwitchRow::new(
+                    NodeKey::named("create-boot-now-row"),
+                    "Start after creation",
+                    dialog.boot_now,
+                    || Msg::CreateToggleBootNow,
+                )
+                .icon(Icon::PlayArrow),
+            ));
+        }
     }
-
-    if dialog.mode == CreationMode::InstallFromIso {
-        form_rows.push(spin_row(
-            theme,
-            ctx,
-            SpinRow::new(
-                NodeKey::named("create-disk-row"),
-                "Disk",
-                dialog.disk_gib as f64,
-                MIN_DISK_GIB as f64,
-                MAX_DISK_GIB as f64,
-                |val| Msg::CreateSetDiskGib(val.round() as u64),
-            )
-            .suffix(" GiB")
-            .icon(Icon::HardDrive),
-        ));
-    }
-
-    if dialog.mode == CreationMode::BootDiskImage {
-        form_rows.push(switch_row(
-            theme,
-            ctx,
-            SwitchRow::new(
-                NodeKey::named("create-ephemeral-row"),
-                "Ephemeral",
-                dialog.ephemeral_overlay,
-                || Msg::CreateToggleEphemeral,
-            )
-            .subtitle("Discard disk changes on shutdown")
-            .icon(Icon::Sync),
-        ));
-    }
-
-    if dialog.mode != CreationMode::LiveIso {
-        form_rows.push(switch_row(
-            theme,
-            ctx,
-            SwitchRow::new(
-                NodeKey::named("create-boot-now-row"),
-                "Start now",
-                dialog.boot_now,
-                || Msg::CreateToggleBootNow,
-            )
-            .icon(Icon::PlayArrow),
-        ));
-    }
-
     let submit_label = match (dialog.mode, dialog.boot_now) {
         (CreationMode::LiveIso, _) => "Start",
         (_, true) => "Create & Start",
         (_, false) => "Create",
     };
 
+    let form_scroll = scroll_area(
+        ScrollArea {
+            key: NodeKey::named("create-dialog-scroll"),
+            extent: ScrollExtent::AtMost((ctx.logical_size.1 as f32 - 252.).clamp(180., 480.)),
+            options: ScrollAreaOptions {
+                gap: SPACE[3],
+                bleed: 12.,
+                ..ScrollAreaOptions::default()
+            },
+        },
+        theme,
+        ctx.widgets(),
+        {
+            let mut groups = vec![media];
+            if !form_rows.is_empty() {
+                groups.push(preferences_group(
+                    theme,
+                    PreferencesGroup::new().fill(ListFill::Veil).rows(form_rows),
+                ));
+            }
+            groups
+        },
+    );
+
     dialog_card(
         theme,
         DialogCard {
             key: NodeKey::named("create-vm-dialog"),
-            icon: Some(Icon::Add),
-            title: "New VM".into(),
-            subtitle: None,
+            icon: None,
+            title: "New virtual machine".into(),
+            subtitle: Some(match dialog.mode {
+                CreationMode::LiveIso => "Run once without creating a disk.".into(),
+                CreationMode::BootDiskImage => "Boot an existing raw disk image.".into(),
+                CreationMode::InstallFromIso => "Install an operating system on a new disk.".into(),
+            }),
             body: None,
-            width: Some(540.0),
-            content: vec![
-                mode_seg,
-                preferences_group(
-                    theme,
-                    PreferencesGroup::new().fill(ListFill::Veil).rows(form_rows),
-                ),
-            ],
+            width: Some((ctx.logical_size.0 as f32 - 48.).clamp(300., 540.)),
+            content: vec![mode_seg, form_scroll],
             actions: vec![
                 button(
                     theme,
@@ -1083,6 +1187,24 @@ pub(super) fn build_create_dialog(
 
 pub(super) fn build_pending_confirm(pending: &PendingConfirm) -> AlertDialog<Msg> {
     let (key, icon_glyph, title, body, confirm_label) = match pending {
+        PendingConfirm::Reset { vm, safe_2d } => (
+            NodeKey::named("reset-confirm"),
+            Icon::RestartAlt,
+            if *safe_2d {
+                format!("Restart '{vm}' in Safe 2D?")
+            } else {
+                format!("Force reset '{vm}'?")
+            },
+            "The guest will restart immediately. Unsaved work will be lost.".into(),
+            "Restart".into(),
+        ),
+        PendingConfirm::DeleteCheckpoint { vm, name } => (
+            NodeKey::named("delete-checkpoint"),
+            Icon::Delete,
+            format!("Delete '{name}'?"),
+            format!("You will no longer be able to rewind {vm} to this checkpoint."),
+            "Delete".into(),
+        ),
         PendingConfirm::DeleteVm(vm) => (
             NodeKey::named("delete-vm-confirm"),
             Icon::Delete,
@@ -1104,6 +1226,14 @@ pub(super) fn build_pending_confirm(pending: &PendingConfirm) -> AlertDialog<Msg
             } else {
                 "Restart".to_owned()
             },
+        ),
+        PendingConfirm::RewindCheckpoint { vm, name } => (
+            NodeKey::named("rewind-checkpoint-confirm"),
+            Icon::RestartAlt,
+            format!("Rewind '{vm}' to '{name}'?"),
+            "Current unsaved RAM and disk changes since this checkpoint will be discarded."
+                .to_owned(),
+            "Rewind".to_owned(),
         ),
     };
 
@@ -1128,7 +1258,7 @@ pub(super) fn build_drop_overlay(theme: &Theme) -> Element<Msg> {
             key: NodeKey::named("drop-target-card"),
             icon: Some(Icon::Download),
             title: "Drop image to create VM".into(),
-            subtitle: Some("ISO, IMG, or QCOW2".into()),
+            subtitle: Some("ISO, IMG, or RAW".into()),
             body: None,
             width: Some(420.0),
             content: Vec::new(),

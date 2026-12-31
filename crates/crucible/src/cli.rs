@@ -8,12 +8,12 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use crucible_core::{
-    CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, Error, GraphicsMode, HostCapabilities,
-    LaunchOptions, PortForward, PortProtocol, QmpClient, RuntimePaths, RuntimeState, SharedFolder,
-    StorageLayout, VmConfig, VmLifecycleLock, VmPaths, VmStatus, VmSupervisor,
+    CreationMode, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, Error, FeatureMode, GraphicsMode,
+    HostCapabilities, LaunchOptions, PortForward, PortProtocol, RuntimePaths, RuntimeState,
+    SharedFolder, StorageLayout, VmConfig, VmLifecycleLock, VmPaths, VmStatus, VmSupervisor,
     cleanup_runtime_files, cleanup_stale_runtime, configure_detached_session, create_vm, delete_vm,
     exec_in_guest, follow_serial, follow_serial_chunks, is_vm_running, prepare_ovmf_vars,
-    query_vm_status, read_serial_log, recreate_ephemeral_overlay, redirect_stdio_to_devnull,
+    query_vm_status, read_serial_log, recreate_raw_overlay, redirect_stdio_to_devnull,
     stop_running_vm, verify_ephemeral_overlay,
 };
 use serde::Serialize;
@@ -83,22 +83,40 @@ impl From<CliGraphicsMode> for GraphicsMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliFeatureMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl From<CliFeatureMode> for FeatureMode {
+    fn from(value: CliFeatureMode) -> Self {
+        match value {
+            CliFeatureMode::Auto => Self::Auto,
+            CliFeatureMode::On => Self::Enabled,
+            CliFeatureMode::Off => Self::Disabled,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Show Crucible environment and host virtualization capabilities.
     Doctor,
 
     /// List all configured VMs and their live state.
+    #[command(visible_alias = "ls")]
     List,
 
-    /// Create a new VM configuration and (when installing from ISO) sparse qcow2 disk.
+    /// Create a new VM configuration and (when installing from ISO) sparse raw disk.
     Create {
         /// Unique VM name.
         name: String,
         /// ISO image path (required for install-from-iso and --live modes).
         #[arg(long)]
         iso: Option<PathBuf>,
-        /// Existing disk image path (.img or .qcow2) for boot-disk-image mode.
+        /// Existing raw disk image path (.img or .raw) for boot-disk-image mode.
         #[arg(long)]
         disk: Option<PathBuf>,
         /// Boot as a throwaway live ISO with no persistent disk.
@@ -116,6 +134,12 @@ pub enum Command {
         /// Graphics acceleration mode.
         #[arg(long, value_enum, default_value_t = CliGraphicsMode::Auto)]
         graphics: CliGraphicsMode,
+        /// UEFI Secure Boot policy (`auto`, `on`, `off`).
+        #[arg(long, value_enum, default_value_t = CliFeatureMode::Auto)]
+        secure_boot: CliFeatureMode,
+        /// Emulated TPM 2.0 policy (`auto`, `on`, `off`).
+        #[arg(long, value_enum, default_value_t = CliFeatureMode::Auto)]
+        tpm: CliFeatureMode,
         /// Disable networking (`passt`).
         #[arg(long)]
         offline: bool,
@@ -138,21 +162,21 @@ pub enum Command {
 
     /// Boot a named VM or a direct disk/ISO image path.
     Run {
-        /// Named VM or path to an `.iso`, `.img`, or `.qcow2` file.
+        /// Named VM or path to an `.iso`, `.img`, or `.raw` file.
         target: String,
-        /// Boot via a separate disposable qcow2 overlay (leaves persistent overlay untouched).
+        /// Boot via a separate disposable reflink/copy disk (leaves persistent disk untouched).
         #[arg(long)]
         ephemeral: bool,
-        /// Run without a graphical window (`-display none`, `virtio-vga`).
+        /// Run without a graphical window (headless 2D framebuffer).
         #[arg(long)]
         headless: bool,
-        /// Use QEMU's peer-to-peer D-Bus display (`-display dbus,p2p=on`) for Crucible's embedded zero-copy viewport.
+        /// Expose the zero-copy embedded `display.sock` viewport (enabled by default for graphical runs).
         #[arg(long)]
         embedded: bool,
-        /// Force safe 2D graphics (`virtio-vga`), bypassing 3D acceleration.
+        /// Force safe 2D graphics, bypassing 3D acceleration.
         #[arg(long)]
         safe_2d: bool,
-        /// Detach into a background supervisor session once QEMU is ready.
+        /// Detach into a background supervisor session once the VMM is ready.
         #[arg(short, long)]
         detach: bool,
         /// Internal flag used by `--detach` to run as the detached supervisor child.
@@ -164,7 +188,7 @@ pub enum Command {
     Stop {
         /// VM name.
         vm: String,
-        /// Force-kill QEMU and helper processes immediately.
+        /// Force-kill the VMM and helper processes immediately.
         #[arg(long)]
         force: bool,
     },
@@ -196,7 +220,7 @@ pub enum Command {
         output: Option<PathBuf>,
     },
 
-    /// Execute a command inside a running VM (QGA first, SSH-over-passt fallback).
+    /// Execute a command inside a running VM (vsock guestd first, then SSH-over-passt).
     Exec {
         /// VM name.
         vm: String,
@@ -207,6 +231,138 @@ pub enum Command {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
+
+    /// Save a sub-50ms CoW memory + disk checkpoint of a running VM.
+    Checkpoint {
+        /// VM name.
+        vm: String,
+        /// Checkpoint name (alphanumeric, '-', '_').
+        name: String,
+    },
+
+    /// Rewind a running VM back to a named CoW checkpoint (<50 ms).
+    Rewind {
+        /// VM name.
+        vm: String,
+        /// Checkpoint name to restore.
+        name: String,
+    },
+
+    /// List or delete active CoW checkpoints for a running VM.
+    Checkpoints {
+        /// VM name.
+        vm: String,
+        /// Delete the named checkpoint instead of listing.
+        #[arg(long)]
+        delete: Option<String>,
+    },
+
+    /// Native Skydive Computer-Use (CUA) actions, perception, and guestd RPC.
+    Cua {
+        /// VM name.
+        vm: String,
+        #[command(subcommand)]
+        action: CuaSubcommand,
+    },
+
+    /// Run Crucible's native Rust KVM VMM worker for a VM (UEFI + VirtIO + display.sock).
+    VmmWorker {
+        /// VM name (used for runtime sockets, NVRAM, and MAC derivation).
+        #[arg(long)]
+        vm: String,
+        /// Bootable ISO image attached as VirtIO-SCSI CD-ROM.
+        #[arg(long)]
+        iso: Option<PathBuf>,
+        /// Primary disk image attached as VirtIO-Blk.
+        #[arg(long)]
+        disk: Option<PathBuf>,
+        /// Number of vCPUs.
+        #[arg(long, default_value_t = DEFAULT_VCPUS)]
+        vcpus: u32,
+        /// Guest RAM in MiB.
+        #[arg(long, default_value_t = DEFAULT_MEMORY_MIB as u32)]
+        memory_mib: u32,
+        /// Optional OVMF code flash image path (defaults to probed host OVMF).
+        #[arg(long)]
+        ovmf_code: Option<PathBuf>,
+        /// Optional OVMF NVRAM variables image path.
+        #[arg(long)]
+        ovmf_vars: Option<PathBuf>,
+        /// Enable UEFI Secure Boot (SMM + Q35 TSEG + SMM-gated pflash01).
+        #[arg(long)]
+        secure_boot: bool,
+        /// Optional `swtpm` Unix control socket path for TPM 2.0 CRB.
+        #[arg(long)]
+        tpm_sock: Option<PathBuf>,
+        /// Optional `passt --vhost-user` socket path (`virtio-net`).
+        #[arg(long)]
+        passt_sock: Option<PathBuf>,
+        /// Repeatable `virtiofsd` shared folder (`tag=socket_path`).
+        #[arg(long = "share")]
+        shares: Vec<String>,
+        /// Optional guest CID (>= 3) for kernel `/dev/vhost-vsock`.
+        #[arg(long)]
+        vsock_cid: Option<u64>,
+        /// Disable 3D acceleration and use safe 2D VirtIO-GPU.
+        #[arg(long)]
+        safe_2d: bool,
+        /// Force Virgl2/OpenGL-only 3D (disable Vulkan Venus tiers).
+        #[arg(long)]
+        virgl_only: bool,
+        /// Run headless without VirtIO-GPU, display.sock, or audio.
+        #[arg(long)]
+        headless: bool,
+        /// Run under `VmSupervisor` (skip re-acquiring lifecycle lock and state.json writes).
+        #[arg(long, hide = true)]
+        supervised: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CuaSubcommand {
+    /// Show CUA frame metadata, input arbitration state, and active checkpoints.
+    Status,
+    /// Execute a JSON `ActionBatch` array (e.g. `[{"type":"click","at":{"space":"pixel","x":100,"y":200}}]`).
+    Batch {
+        /// JSON array of `CuaAction` objects.
+        actions_json: String,
+    },
+    /// Wait event-driven (0% CPU) until the guest display flushes a new frame.
+    WaitChange {
+        /// Last seen frame generation.
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        /// Maximum wait time in milliseconds.
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+    },
+    /// Wait event-driven until the guest display is idle for `quiet_ms`.
+    WaitIdle {
+        /// Quiet window in milliseconds.
+        #[arg(long, default_value_t = 250)]
+        quiet_ms: u64,
+        /// Maximum wait time in milliseconds.
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+    },
+    /// Release any held keys/buttons for `agent`, `human`, or `all`.
+    ReleaseInput {
+        #[arg(default_value = "agent")]
+        source: String,
+    },
+    /// Query the guest desktop AT-SPI2 accessibility tree via `crucible-guestd` (vsock).
+    A11y {
+        #[arg(long, default_value_t = 8)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 256)]
+        max_nodes: usize,
+    },
+    /// Read the guest clipboard via `crucible-guestd` (vsock).
+    ClipboardGet,
+    /// Write text to the guest clipboard via `crucible-guestd` (vsock).
+    ClipboardSet { text: String },
+    /// Inject arbitrary Unicode text inside the guest via `crucible-guestd` (vsock).
+    TypeUnicode { text: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -282,6 +438,8 @@ fn run_command(cli: Cli) -> crucible_core::Result<u8> {
             vcpus,
             memory_mib,
             graphics,
+            secure_boot,
+            tpm,
             offline,
             ports,
             shares,
@@ -295,6 +453,8 @@ fn run_command(cli: Cli) -> crucible_core::Result<u8> {
                 vcpus,
                 memory_mib,
                 graphics: graphics.into(),
+                secure_boot: secure_boot.into(),
+                tpm: tpm.into(),
                 offline,
                 ports,
                 shares,
@@ -330,6 +490,45 @@ fn run_command(cli: Cli) -> crucible_core::Result<u8> {
         Command::Console { vm, tail, follow } => cmd_console(&vm, tail, follow, as_json),
         Command::Screenshot { vm, output } => cmd_screenshot(&vm, output, as_json),
         Command::Exec { vm, user, cmd } => cmd_exec(&vm, user.as_deref(), &cmd, as_json),
+        Command::Checkpoint { vm, name } => cmd_checkpoint(&vm, &name, as_json),
+        Command::Rewind { vm, name } => cmd_rewind(&vm, &name, as_json),
+        Command::Checkpoints { vm, delete } => cmd_checkpoints(&vm, delete.as_deref(), as_json),
+        Command::Cua { vm, action } => cmd_cua(&vm, action, as_json),
+        Command::VmmWorker {
+            vm,
+            iso,
+            disk,
+            vcpus,
+            memory_mib,
+            ovmf_code,
+            ovmf_vars,
+            secure_boot,
+            tpm_sock,
+            passt_sock,
+            shares,
+            vsock_cid,
+            safe_2d,
+            virgl_only,
+            headless,
+            supervised,
+        } => cmd_vmm_worker(VmmWorkerArgs {
+            vm,
+            iso,
+            disk,
+            vcpus,
+            memory_mib,
+            ovmf_code,
+            ovmf_vars,
+            secure_boot,
+            tpm_sock,
+            passt_sock,
+            shares,
+            vsock_cid,
+            safe_2d,
+            virgl_only,
+            headless,
+            supervised,
+        }),
     }
 }
 
@@ -392,8 +591,6 @@ fn cmd_doctor(as_json: bool) -> crucible_core::Result<u8> {
             "missing"
         }
     );
-    print_binary("qemu", report.capabilities.qemu.as_ref());
-    print_binary("qemu-img", report.capabilities.qemu_img.as_ref());
     print_binary("virtiofsd", report.capabilities.virtiofsd.as_ref());
     print_binary("passt", report.capabilities.passt.as_ref());
     match &report.capabilities.ovmf {
@@ -469,6 +666,8 @@ struct CreateArgs {
     vcpus: u32,
     memory_mib: u64,
     graphics: GraphicsMode,
+    secure_boot: FeatureMode,
+    tpm: FeatureMode,
     offline: bool,
     ports: Vec<String>,
     shares: Vec<String>,
@@ -495,6 +694,8 @@ fn cmd_create(args: CreateArgs, as_json: bool) -> crucible_core::Result<u8> {
     cfg.vcpus = args.vcpus;
     cfg.memory_mib = args.memory_mib;
     cfg.graphics = args.graphics;
+    cfg.secure_boot = args.secure_boot;
+    cfg.tpm = args.tpm;
     cfg.network.online = !args.offline;
     cfg.iso = args.iso.map(resolve_user_path).transpose()?;
     if mode == CreationMode::BootDiskImage {
@@ -597,7 +798,7 @@ fn cmd_run_detached(
             println!(
                 "running VM '{}' in background (pid={}, graphics={:?}, headless={}, ephemeral={})",
                 state.vm_name,
-                state.qemu.pid,
+                state.vmm.pid,
                 state.graphics_backend,
                 state.headless,
                 state.ephemeral
@@ -659,10 +860,6 @@ fn cmd_run(
 ) -> crucible_core::Result<u8> {
     let layout = StorageLayout::from_env()?;
     let caps = HostCapabilities::probe();
-    let ovmf = caps
-        .ovmf
-        .as_ref()
-        .ok_or_else(|| Error::MissingCapability("OVMF/EDK2 UEFI firmware not found".into()))?;
 
     let target_path = Path::new(target);
     let (cfg, vm_paths, rt_paths, is_ephemeral, is_throwaway) = if target_path.is_file() {
@@ -728,7 +925,9 @@ fn cmd_run(
     //    this launch's firmware and disposable overlays.
     cleanup_stale_runtime(&rt_paths)?;
 
-    // 3. Prepare writable OVMF vars file.
+    // 3. Resolve Secure Boot firmware and prepare writable OVMF vars file.
+    let secure_boot = caps.resolve_secure_boot(cfg.secure_boot)?;
+    let ovmf = caps.select_ovmf(secure_boot)?;
     let ovmf_vars = match (&vm_paths, is_ephemeral) {
         (Some(vp), false) => {
             let p = vp.ovmf_vars_file();
@@ -741,34 +940,26 @@ fn cmd_run(
             p
         }
     };
+    let tpm_state_dir = match (&vm_paths, is_ephemeral) {
+        (Some(vp), false) => Some(vp.tpm_dir()),
+        _ => None,
+    };
 
-    // 4. Prepare effective disk:
-    //    - Ephemeral runs ALWAYS use a separate disposable overlay in runtime dir,
-    //      preserving any persistent overlay in `~/.local/share/crucible/vms/<name>/`.
-    //    - Persistent BootDiskImage runs verify the persistent overlay and refuse
-    //      to silently overwrite it if the backing image changed (`Error::StaleOverlay`).
+    // 4. Prepare effective disk using sparse raw images and Linux `FICLONE` reflink overlays.
     let effective_disk = if let Some(backing) = &cfg.disk {
         if is_ephemeral {
-            let qemu_img = caps
-                .qemu_img
-                .as_ref()
-                .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
-            let overlay_path = rt_paths.ephemeral_overlay_file();
+            let overlay_path = rt_paths.ephemeral_raw_overlay_file();
             let meta_path = rt_paths.ephemeral_meta_file();
-            recreate_ephemeral_overlay(&qemu_img.path, backing, &overlay_path, &meta_path)?;
+            recreate_raw_overlay(backing, &overlay_path, &meta_path)?;
             Some(overlay_path)
         } else if cfg.mode == CreationMode::BootDiskImage {
-            let qemu_img = caps
-                .qemu_img
-                .as_ref()
-                .ok_or_else(|| Error::MissingCapability("qemu-img not found".into()))?;
             let vp = vm_paths.as_ref().ok_or_else(|| {
                 Error::Validation("persistent boot-disk-image requires a named VM".into())
             })?;
-            let overlay_path = vp.overlay_file();
             let meta_path = vp.overlay_meta_file();
+            let overlay_path = vp.raw_overlay_file();
             if !verify_ephemeral_overlay(backing, &overlay_path, &meta_path)? {
-                recreate_ephemeral_overlay(&qemu_img.path, backing, &overlay_path, &meta_path)?;
+                recreate_raw_overlay(backing, &overlay_path, &meta_path)?;
             }
             Some(overlay_path)
         } else {
@@ -778,13 +969,13 @@ fn cmd_run(
         None
     };
 
+    let _ = embedded;
     let launch_opts = LaunchOptions {
         headless,
-        embedded_display: embedded,
         safe_2d,
         effective_disk,
-        disk_format: None,
         ovmf_vars,
+        tpm_state_dir,
     };
 
     let supervisor = VmSupervisor::spawn(
@@ -815,7 +1006,7 @@ fn cmd_run(
         println!(
             "running VM '{}' (pid={}, graphics={:?}, headless={}, ephemeral={})",
             cfg.name,
-            supervisor.state().qemu.pid,
+            supervisor.state().vmm.pid,
             supervisor.state().graphics_backend,
             headless,
             is_ephemeral
@@ -925,16 +1116,306 @@ fn cmd_screenshot(vm: &str, output: Option<PathBuf>, as_json: bool) -> crucible_
         });
     }
 
-    let dest = output.unwrap_or_else(|| rt_paths.dir().join("screenshot.png"));
-    let mut qmp = QmpClient::connect(&rt_paths.qmp_socket())?;
-    let info = qmp.screendump_png(&dest)?;
+    let dest = match output {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p),
+        None => rt_paths.dir().join("screenshot.png"),
+    };
+    if rt_paths.cua_socket().exists() {
+        let resp = crucible_vmm::cua_server::send_cua_request(
+            &rt_paths.cua_socket(),
+            &crucible_vmm::CuaRequest::Capture { path: dest.clone() },
+        )
+        .map_err(|e| Error::Protocol {
+            protocol: "cua",
+            message: e.to_string(),
+        })?;
+        if !resp.ok {
+            return Err(Error::Protocol {
+                protocol: "cua",
+                message: resp.error.unwrap_or_else(|| "screenshot failed".into()),
+            });
+        }
+        let frame = resp.frame.unwrap_or(crucible_vmm::FrameMeta {
+            generation: 0,
+            width: 0,
+            height: 0,
+            dirty_rects: Vec::new(),
+        });
+        let info = crucible_core::ScreenshotInfo {
+            path: dest,
+            width: frame.width,
+            height: frame.height,
+        };
+        if as_json {
+            print_json(&info)?;
+        } else {
+            println!("{} ({}x{})", info.path.display(), info.width, info.height);
+        }
+        return Ok(exit_code::OK);
+    }
 
+    Err(Error::Protocol {
+        protocol: "cua",
+        message: "VM cua.sock is not available for screenshot capture".into(),
+    })
+}
+
+fn call_vm_cua(
+    vm: &str,
+    req: &crucible_vmm::CuaRequest,
+) -> crucible_core::Result<crucible_vmm::CuaResponse> {
+    let layout = StorageLayout::from_env()?;
+    let (_, rt_paths) = lookup_existing_vm(&layout, vm)?;
+    if !is_vm_running(&rt_paths) {
+        return Err(Error::VmState {
+            name: vm.to_owned(),
+            message: "VM is not running".into(),
+        });
+    }
+    let sock = rt_paths.cua_socket();
+    if !sock.exists() {
+        return Err(Error::VmState {
+            name: vm.to_owned(),
+            message: "VM does not expose cua.sock (native crucible-vmm required)".into(),
+        });
+    }
+    let resp =
+        crucible_vmm::cua_server::send_cua_request(&sock, req).map_err(|e| Error::Protocol {
+            protocol: "cua",
+            message: e.to_string(),
+        })?;
+    if !resp.ok {
+        return Err(Error::Protocol {
+            protocol: "cua",
+            message: resp
+                .error
+                .unwrap_or_else(|| "CUA request returned error".into()),
+        });
+    }
+    Ok(resp)
+}
+
+fn cmd_checkpoint(vm: &str, name: &str, as_json: bool) -> crucible_core::Result<u8> {
+    let resp = call_vm_cua(
+        vm,
+        &crucible_vmm::CuaRequest::Checkpoint {
+            name: name.to_owned(),
+        },
+    )?;
     if as_json {
-        print_json(&info)?;
-    } else {
-        println!("{} ({}x{})", info.path.display(), info.width, info.height);
+        print_json(&resp)?;
+    } else if let Some(cp) = resp.checkpoint {
+        println!(
+            "Saved checkpoint '{}' ({} pages, {} disks, {:.2} ms)",
+            cp.name,
+            cp.saved_pages,
+            cp.disk_snapshots,
+            cp.elapsed_us as f64 / 1000.0
+        );
     }
     Ok(exit_code::OK)
+}
+
+fn cmd_rewind(vm: &str, name: &str, as_json: bool) -> crucible_core::Result<u8> {
+    let resp = call_vm_cua(
+        vm,
+        &crucible_vmm::CuaRequest::Rewind {
+            name: name.to_owned(),
+        },
+    )?;
+    if as_json {
+        print_json(&resp)?;
+    } else if let Some(rw) = resp.rewind {
+        println!(
+            "Rewound '{}' to '{}' ({} pages, {} disks, {:.2} ms)",
+            vm,
+            rw.name,
+            rw.restored_pages,
+            rw.restored_disks,
+            rw.elapsed_us as f64 / 1000.0
+        );
+    }
+    Ok(exit_code::OK)
+}
+
+fn cmd_checkpoints(vm: &str, delete: Option<&str>, as_json: bool) -> crucible_core::Result<u8> {
+    let req = match delete {
+        Some(name) => crucible_vmm::CuaRequest::DeleteCheckpoint {
+            name: name.to_owned(),
+        },
+        None => crucible_vmm::CuaRequest::ListCheckpoints,
+    };
+    let resp = call_vm_cua(vm, &req)?;
+    if as_json {
+        print_json(&resp)?;
+    } else {
+        let list = resp.checkpoints.unwrap_or_default();
+        if list.is_empty() {
+            println!("No active checkpoints for '{vm}'.");
+        } else {
+            for cp in list {
+                println!(
+                    "{:<20} {:>6} pages  {:>2} disks  {:>6.2} ms",
+                    cp.name,
+                    cp.saved_pages,
+                    cp.disk_snapshots,
+                    cp.elapsed_us as f64 / 1000.0
+                );
+            }
+        }
+    }
+    Ok(exit_code::OK)
+}
+
+fn cmd_cua(vm: &str, action: CuaSubcommand, as_json: bool) -> crucible_core::Result<u8> {
+    match action {
+        CuaSubcommand::Status => {
+            let resp = call_vm_cua(vm, &crucible_vmm::CuaRequest::Status)?;
+            if as_json {
+                print_json(&resp)?;
+            } else {
+                let f = resp.frame.as_ref();
+                println!(
+                    "vm={vm} paused={} frame={}x{} gen={} checkpoints={}",
+                    resp.paused.unwrap_or(false),
+                    f.map_or(0, |m| m.width),
+                    f.map_or(0, |m| m.height),
+                    f.map_or(0, |m| m.generation),
+                    resp.checkpoints.as_ref().map_or(0, Vec::len),
+                );
+            }
+        }
+        CuaSubcommand::Batch { actions_json } => {
+            let actions: Vec<crucible_vmm::CuaAction> = serde_json::from_str(&actions_json)
+                .map_err(|e| Error::Validation(format!("invalid CUA actions JSON array: {e}")))?;
+            let resp = call_vm_cua(vm, &crucible_vmm::CuaRequest::Batch { actions })?;
+            if as_json {
+                print_json(&resp)?;
+            } else if let Some(b) = resp.batch {
+                println!(
+                    "Executed {} actions (gen={}, timed_out={})",
+                    b.executed, b.frame.generation, b.timed_out
+                );
+            }
+        }
+        CuaSubcommand::WaitChange { since, timeout_ms } => {
+            let resp = call_vm_cua(
+                vm,
+                &crucible_vmm::CuaRequest::WaitChange {
+                    since_generation: since,
+                    timeout_ms,
+                },
+            )?;
+            if as_json {
+                print_json(&resp)?;
+            } else {
+                println!(
+                    "changed={} gen={}",
+                    resp.changed.unwrap_or(false),
+                    resp.frame.as_ref().map_or(0, |m| m.generation)
+                );
+            }
+        }
+        CuaSubcommand::WaitIdle {
+            quiet_ms,
+            timeout_ms,
+        } => {
+            let resp = call_vm_cua(
+                vm,
+                &crucible_vmm::CuaRequest::WaitIdle {
+                    quiet_ms,
+                    timeout_ms,
+                },
+            )?;
+            if as_json {
+                print_json(&resp)?;
+            } else {
+                println!(
+                    "settled={} gen={}",
+                    resp.settled.unwrap_or(false),
+                    resp.frame.as_ref().map_or(0, |m| m.generation)
+                );
+            }
+        }
+        CuaSubcommand::ReleaseInput { source } => {
+            let parsed = match source.as_str() {
+                "agent" => crucible_vmm::ReleaseInputSource::Agent,
+                "human" => crucible_vmm::ReleaseInputSource::Human,
+                "all" => crucible_vmm::ReleaseInputSource::All,
+                other => {
+                    return Err(Error::Validation(format!(
+                        "invalid input source '{other}' (expected agent, human, or all)"
+                    )));
+                }
+            };
+            let resp = call_vm_cua(
+                vm,
+                &crucible_vmm::CuaRequest::ReleaseInput { source: parsed },
+            )?;
+            if as_json {
+                print_json(&resp)?;
+            } else {
+                println!("Released held input.");
+            }
+        }
+        CuaSubcommand::A11y {
+            max_depth,
+            max_nodes,
+        } => {
+            let mut client = connect_vm_guestd(vm)?;
+            let tree = client.atspi_tree(max_depth, max_nodes)?;
+            print_json(&tree)?;
+        }
+        CuaSubcommand::ClipboardGet => {
+            let mut client = connect_vm_guestd(vm)?;
+            let text = client.clipboard_get()?;
+            if as_json {
+                print_json(&serde_json::json!({ "text": text }))?;
+            } else {
+                print!("{text}");
+            }
+        }
+        CuaSubcommand::ClipboardSet { text } => {
+            let mut client = connect_vm_guestd(vm)?;
+            client.clipboard_set(text)?;
+            if as_json {
+                print_json(&serde_json::json!({ "ok": true }))?;
+            } else {
+                println!("Clipboard updated.");
+            }
+        }
+        CuaSubcommand::TypeUnicode { text } => {
+            let mut client = connect_vm_guestd(vm)?;
+            let method = client.type_unicode(text)?;
+            if as_json {
+                print_json(&serde_json::json!({ "ok": true, "method": method }))?;
+            } else {
+                println!("Injected Unicode text via {method}.");
+            }
+        }
+    }
+    Ok(exit_code::OK)
+}
+
+fn connect_vm_guestd(vm: &str) -> crucible_core::Result<crucible_core::GuestdClient> {
+    let layout = StorageLayout::from_env()?;
+    let (_, rt_paths) = lookup_existing_vm(&layout, vm)?;
+    if !is_vm_running(&rt_paths) {
+        return Err(Error::VmState {
+            name: vm.to_owned(),
+            message: "VM is not running".into(),
+        });
+    }
+    if !rt_paths.cua_socket().exists() && !rt_paths.vmm_socket().exists() {
+        return Err(Error::VmState {
+            name: vm.to_owned(),
+            message: "VM is not running on native crucible-vmm (virtio-vsock guestd unavailable)"
+                .into(),
+        });
+    }
+    let cid = crucible_core::derive_vsock_cid(vm) as u32;
+    crucible_core::GuestdClient::connect_vsock(cid, crucible_core::CRUCIBLE_GUESTD_PORT)
 }
 
 fn cmd_exec(
@@ -1032,6 +1513,292 @@ fn print_json<T: Serialize>(value: &T) -> crucible_core::Result<()> {
     })?;
     println!("{text}");
     Ok(())
+}
+
+struct VmmWorkerArgs {
+    vm: String,
+    iso: Option<PathBuf>,
+    disk: Option<PathBuf>,
+    vcpus: u32,
+    memory_mib: u32,
+    ovmf_code: Option<PathBuf>,
+    ovmf_vars: Option<PathBuf>,
+    secure_boot: bool,
+    tpm_sock: Option<PathBuf>,
+    passt_sock: Option<PathBuf>,
+    shares: Vec<String>,
+    vsock_cid: Option<u64>,
+    safe_2d: bool,
+    virgl_only: bool,
+    headless: bool,
+    supervised: bool,
+}
+
+fn cmd_vmm_worker(args: VmmWorkerArgs) -> crucible_core::Result<u8> {
+    crucible_vmm::virtio::virgl::ensure_host_graphics_env();
+    let layout = StorageLayout::from_env()?;
+    let runtime = layout.ensure_runtime_dir(&args.vm)?;
+    let _lock = if args.supervised {
+        None
+    } else {
+        Some(VmLifecycleLock::try_acquire(&args.vm, &runtime)?)
+    };
+
+    let (code_path, vars_path) = match (args.ovmf_code, args.ovmf_vars) {
+        (Some(code), Some(vars)) => (code, vars),
+        (code_opt, vars_opt) => {
+            let caps = HostCapabilities::probe();
+            let ovmf = caps.select_ovmf(args.secure_boot)?;
+            let code = code_opt.unwrap_or_else(|| ovmf.code.clone());
+            let vars = match vars_opt {
+                Some(v) => v,
+                None => {
+                    let vm_paths = layout.vm_paths(&args.vm)?;
+                    let p = if vm_paths.dir().is_dir() {
+                        vm_paths.ovmf_vars_file()
+                    } else {
+                        runtime.runtime_ovmf_vars_file()
+                    };
+                    prepare_ovmf_vars(&ovmf.vars_template, &p, !vm_paths.dir().is_dir())?;
+                    p
+                }
+            };
+            (code, vars)
+        }
+    };
+
+    let mut disks = Vec::new();
+    if let Some(disk_path) = args.disk {
+        disks.push(crucible_vmm::DiskSpec {
+            path: disk_path,
+            read_only: false,
+            serial: format!("crucible-{}", args.vm),
+        });
+    }
+
+    let mut shared_fs = Vec::new();
+    for entry in &args.shares {
+        let (tag, sock) = entry.split_once('=').ok_or_else(|| {
+            Error::Validation(format!(
+                "invalid --share '{entry}' (expected tag=socket_path)"
+            ))
+        })?;
+        shared_fs.push(crucible_vmm::SharedFsSpec {
+            tag: tag.to_owned(),
+            socket_path: PathBuf::from(sock),
+        });
+    }
+
+    let spec = crucible_vmm::VmSpec {
+        vcpus: args.vcpus,
+        memory_mib: args.memory_mib,
+        os_family: crucible_vmm::GuestOsFamily::LinuxKvm,
+        boot: crucible_vmm::BootSource::UefiFirmware {
+            code: code_path,
+            vars: vars_path,
+            vars_writable: true,
+        },
+        enable_rng: true,
+        enable_gpu: !args.headless,
+        enable_3d: !args.headless && !args.safe_2d,
+        allow_venus: !args.virgl_only,
+        enable_audio: !args.headless,
+        display_size: (1280, 800),
+        disks,
+        cdrom_iso: args.iso,
+        display_socket: (!args.headless).then(|| runtime.display_socket()),
+        cua_socket: Some(runtime.cua_socket()),
+        checkpoint_dir: Some(runtime.checkpoints_dir()),
+        serial_log: Some(runtime.serial_log_file()),
+        vhost_net_socket: args.passt_sock,
+        vm_name: Some(args.vm.clone()),
+        shared_fs,
+        vsock_cid: args.vsock_cid,
+        enable_smm: args.secure_boot,
+        tpm_socket: args.tpm_sock,
+    };
+
+    // Block SIGTERM/SIGINT so a dedicated `sigwait` thread can trigger clean VMM shutdown
+    // (flushing pflash NVRAM and sending swtpm PTM_SHUTDOWN) with 0% idle CPU.
+    let rt_handle = crucible_vmm::VmmRuntimeHandle::new();
+    spawn_vmm_signal_watcher(rt_handle.clone());
+    let handshake_slot: std::sync::Arc<std::sync::Mutex<Option<crucible_core::VmmHandshake>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut ctl_started = false;
+
+    if env::var_os("CRUCIBLE_SERIAL_STDERR").is_some() {
+        let serial_ctl = rt_handle.clone();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 64];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                serial_ctl.send_serial_input(&buf[..n]);
+            }
+        });
+    }
+
+    let budget = crucible_vmm::RunBudget::unlimited();
+    crucible_vmm::VmmRuntime::run(&spec, &budget, &rt_handle, |machine, generation| {
+        if generation > 1 {
+            tracing::info!(vm = %args.vm, generation, "guest requested reset; rebooted native VMM");
+        }
+        let graphics_backend = if machine.has_venus() {
+            crucible_core::GraphicsBackend::Venus
+        } else if machine.has_3d() {
+            crucible_core::GraphicsBackend::Virgl
+        } else {
+            crucible_core::GraphicsBackend::Safe2d
+        };
+        let mut degraded = Vec::new();
+        if spec.enable_3d && !machine.has_3d() {
+            degraded.push("3D acceleration unavailable; fell back to Safe2d".to_owned());
+        } else if spec.enable_3d && spec.allow_venus && !machine.has_venus() {
+            degraded.push("Vulkan Venus unavailable; fell back to Virgl".to_owned());
+        }
+        let hs = crucible_core::VmmHandshake {
+            generation,
+            graphics_backend,
+            dmabuf: machine.has_3d(),
+            secure_boot: spec.enable_smm,
+            tpm: spec.tpm_socket.is_some(),
+            networking: spec.vhost_net_socket.is_some(),
+            vsock: spec.vsock_cid.is_some(),
+            degraded,
+        };
+        *handshake_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(hs.clone());
+        if !ctl_started {
+            if let Err(err) = spawn_vmm_control_server(
+                runtime.vmm_socket(),
+                rt_handle.clone(),
+                std::sync::Arc::clone(&handshake_slot),
+            ) {
+                tracing::error!(vm = %args.vm, "failed to bind vmm.sock: {err}");
+            }
+            ctl_started = true;
+        }
+        // When launched directly (not via `VmSupervisor`), publish RuntimeState so Triton GUI's
+        // `ViewportManager` discovers and attaches to `display.sock`.
+        if !args.supervised
+            && let Ok(self_id) = crucible_core::ProcessIdentity::capture(std::process::id())
+        {
+            let rt_state = RuntimeState {
+                vm_name: args.vm.clone(),
+                vmm: self_id,
+                passt: None,
+                swtpm: None,
+                virtiofsd: Vec::new(),
+                ephemeral: false,
+                headless: false,
+                embedded_display: true,
+                secure_boot: spec.enable_smm,
+                tpm: spec.tpm_socket.is_some(),
+                graphics_backend,
+                capabilities: Some(hs),
+            };
+            let _ = rt_state.save(&runtime);
+        }
+    })
+    .map_err(|e| Error::CommandFailed {
+        program: "crucible-vmm".into(),
+        message: e.to_string(),
+    })?;
+
+    let _ = fs::remove_file(runtime.vmm_socket());
+    if !args.supervised {
+        cleanup_runtime_files(&runtime);
+    }
+    Ok(exit_code::OK)
+}
+
+/// Spawns a 0%-idle-CPU multi-client `vmm.sock` control listener (`ping`, `capabilities`,
+/// `powerdown`, `reset`, `quit`, `pause`, `resume`) backed by [`crucible_vmm::VmmRuntimeHandle`].
+fn spawn_vmm_control_server(
+    sock_path: PathBuf,
+    rt_handle: crucible_vmm::VmmRuntimeHandle,
+    handshake: std::sync::Arc<std::sync::Mutex<Option<crucible_core::VmmHandshake>>>,
+) -> crucible_core::Result<()> {
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).map_err(|e| Error::io(&sock_path, e))?;
+    let _ = std::thread::Builder::new()
+        .name("crucible-vmm-ctl".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() {
+                    let resp = match line.trim() {
+                        "ping" => "ok\n".to_owned(),
+                        "capabilities" => {
+                            let guard = handshake.lock().unwrap_or_else(|e| e.into_inner());
+                            match guard.as_ref().and_then(|h| serde_json::to_string(h).ok()) {
+                                Some(json) => format!("{json}\n"),
+                                None => "err not ready\n".to_owned(),
+                            }
+                        }
+                        "powerdown" => {
+                            rt_handle.request_power_button();
+                            "ok\n".to_owned()
+                        }
+                        "reset" => {
+                            rt_handle.request_reset();
+                            "ok\n".to_owned()
+                        }
+                        "quit" => {
+                            rt_handle.request_shutdown();
+                            "ok\n".to_owned()
+                        }
+                        "pause" => match rt_handle.pause() {
+                            Ok(()) => "ok\n".to_owned(),
+                            Err(_) => "err pause failed\n".to_owned(),
+                        },
+                        "resume" => {
+                            rt_handle.resume();
+                            "ok\n".to_owned()
+                        }
+                        _ => "err unknown command\n".to_owned(),
+                    };
+                    let mut stream = reader.into_inner();
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+    Ok(())
+}
+
+#[allow(
+    unsafe_code,
+    reason = "POSIX pthread_sigmask + sigwait thread for clean SIGTERM/SIGINT VMM shutdown"
+)]
+fn spawn_vmm_signal_watcher(rt_handle: crucible_vmm::VmmRuntimeHandle) {
+    // SAFETY: Standard POSIX sigset manipulation before spawning VMM threads.
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is initialized above; blocking SIGTERM/SIGINT on the main thread ensures
+    // all subsequently spawned threads inherit the mask so `crucible-sigwait` receives them.
+    unsafe {
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        let _ = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+    let _ = std::thread::Builder::new()
+        .name("crucible-sigwait".into())
+        .spawn(move || {
+            let mut sig: libc::c_int = 0;
+            // SAFETY: `set` and `sig` are valid stack variables; `sigwait` blocks with 0% CPU.
+            if unsafe { libc::sigwait(&set, &mut sig) } == 0 {
+                rt_handle.request_shutdown();
+            }
+        });
 }
 
 fn print_binary(label: &str, info: Option<&crucible_core::BinaryInfo>) {

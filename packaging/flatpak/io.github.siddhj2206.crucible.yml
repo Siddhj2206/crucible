@@ -9,8 +9,7 @@ command: crucible
 finish-args:
   - --socket=wayland
   - --filesystem=xdg-run/pipewire-0
-  - --device=dri
-  - --device=kvm
+  - --device=all
   - --share=network
   - --share=ipc
   - --filesystem=home
@@ -19,22 +18,6 @@ build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
 
 modules:
-  - name: liburing
-    buildsystem: simple
-    build-commands:
-      - ./configure --prefix=/app --libdir=/app/lib
-      - make -C src -j${FLATPAK_BUILDER_N_JOBS}
-      - make install
-    cleanup:
-      - /include
-      - /lib/pkgconfig
-      - /lib/*.a
-      - /share/man
-    sources:
-      - type: archive
-        url: https://github.com/axboe/liburing/archive/refs/tags/liburing-2.15.tar.gz
-        sha256: 8d052f2622dcb3678cbaee5ff582a87572672a6c0a56533cdda5b65cb636120a
-
   - name: mbx
     buildsystem: simple
     build-commands:
@@ -117,6 +100,41 @@ modules:
         url: https://github.com/stevegrubb/libcap-ng/archive/refs/tags/v0.8.5.tar.gz
         sha256: e4be07fdd234f10b866433f224d183626003c65634ed0552b02e654a380244c2
 
+  - name: libtpms
+    buildsystem: autotools
+    config-opts:
+      - --with-tpm2
+      - --with-openssl
+      - --disable-static
+    cleanup:
+      - /include
+      - /lib/pkgconfig
+      - /lib/*.la
+      - /share/man
+    sources:
+      - type: git
+        url: https://github.com/stefanberger/libtpms.git
+        tag: v0.10.3
+
+  - name: swtpm
+    buildsystem: autotools
+    config-opts:
+      - --with-openssl
+      - --without-selinux
+      - --without-seccomp
+      - --without-cuse
+      - --without-gnutls
+      - --disable-tests
+      - --disable-static
+    cleanup:
+      - /include
+      - /lib/*.la
+      - /share/man
+    sources:
+      - type: git
+        url: https://github.com/stefanberger/swtpm.git
+        tag: v0.10.2
+
   - name: passt
     buildsystem: simple
     build-commands:
@@ -130,55 +148,27 @@ modules:
       - type: patch
         path: passt-flatpak-sandbox.patch
 
-  - name: qemu
+  - name: ovmf
     buildsystem: simple
-    build-options:
-      build-args:
-        - --filesystem=~/.cache/mbx:create
     build-commands:
+      - ar x ovmf.deb
+      - tar -xf data.tar.*
+      - install -dm755 /app/share/OVMF /app/share/qemu/firmware
+      - install -Dm644 usr/share/OVMF/OVMF_CODE_4M.fd /app/share/OVMF/OVMF_CODE_4M.fd
+      - install -Dm644 usr/share/OVMF/OVMF_VARS_4M.fd /app/share/OVMF/OVMF_VARS_4M.fd
+      - install -Dm644 usr/share/OVMF/OVMF_CODE_4M.secboot.fd /app/share/OVMF/OVMF_CODE_4M.secboot.fd
+      - install -Dm644 usr/share/OVMF/OVMF_VARS_4M.ms.fd /app/share/OVMF/OVMF_VARS_4M.ms.fd
+      - ln -sf OVMF_CODE_4M.secboot.fd /app/share/OVMF/OVMF_CODE_4M.ms.fd
       - |
-        ./configure \
-          --prefix=/app \
-          --target-list=x86_64-softmmu \
-          --enable-kvm \
-          --enable-opengl \
-          --enable-virglrenderer \
-          --enable-dbus-display \
-          --enable-pipewire \
-          --enable-linux-io-uring \
-          --enable-vhost-user \
-          --enable-tools \
-          --disable-gtk \
-          --disable-sdl \
-          --disable-vnc \
-          --disable-spice \
-          --disable-curses \
-          --disable-docs \
-          --disable-user \
-          --disable-linux-user \
-          --disable-bsd-user \
-          --disable-guest-agent \
-          --disable-fdt \
-          --disable-download \
-          --disable-werror
-      - MBX_CACHE_DIR="$HOME/.cache/mbx" mbx exec --project-root /run/build/qemu ninja -C build -j${FLATPAK_BUILDER_N_JOBS}
-      - ninja -C build install
-    cleanup:
-      - /include
-      - /share/applications
-      - /share/icons
-      - /share/doc
-      - /share/man
-      - /bin/qemu-edid
-      - /bin/qemu-io
-      - /bin/qemu-nbd
-      - /bin/qemu-pr-helper
-      - /bin/qemu-storage-daemon
-      - /bin/qemu-vmsr-helper
+        for f in 40-edk2-x86_64-secure-enrolled.json 50-edk2-x86_64-secure.json 60-edk2-x86_64.json; do
+          sed 's|/usr/share/OVMF/|/app/share/OVMF/|g' "usr/share/qemu/firmware/$f" \
+            > "/app/share/qemu/firmware/$f"
+        done
     sources:
-      - type: archive
-        url: https://download.qemu.org/qemu-11.1.4.tar.xz
-        sha256: 2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
+      - type: file
+        dest-filename: ovmf.deb
+        url: https://deb.debian.org/debian/pool/main/e/edk2/ovmf_2025.02-8+deb13u1_all.deb
+        sha256: 78e0d54df11fc77406cb7a0bc9a39e5bca6d1cbe06556b91d9a73491c52decdf
 
   - name: virtiofsd
     buildsystem: simple
@@ -203,9 +193,11 @@ modules:
         - --filesystem=~/.cache/mbx:create
         - --filesystem=~/.cache/crucible-cargo:create
     build-commands:
-      - CARGO_TARGET_DIR=target CARGO_HOME="$HOME/.cache/crucible-cargo" MBX_CACHE_DIR="$HOME/.cache/mbx" mbx build --release --locked --ignore-rust-version -p crucible
+      - CARGO_TARGET_DIR=target CARGO_HOME="$HOME/.cache/crucible-cargo" MBX_CACHE_DIR="$HOME/.cache/mbx" mbx build --release --locked --ignore-rust-version -p crucible -p crucible-guestd
       - install -Dm755 target/release/crucible /app/bin/crucible
+      - install -Dm755 target/release/crucible-guestd /app/libexec/crucible-guestd
       - install -Dm644 packaging/flatpak/io.github.siddhj2206.crucible.desktop /app/share/applications/io.github.siddhj2206.crucible.desktop
+      - install -Dm644 packaging/flatpak/io.github.siddhj2206.crucible.service /app/share/dbus-1/services/io.github.siddhj2206.crucible.service
       - install -Dm644 packaging/flatpak/io.github.siddhj2206.crucible.metainfo.xml /app/share/metainfo/io.github.siddhj2206.crucible.metainfo.xml
       - install -Dm644 packaging/flatpak/io.github.siddhj2206.crucible.svg /app/share/icons/hicolor/scalable/apps/io.github.siddhj2206.crucible.svg
     sources:
@@ -218,4 +210,5 @@ modules:
           - flatpak-repo
           - dist-out
           - dev/lib
+          - .cargo
           - .git

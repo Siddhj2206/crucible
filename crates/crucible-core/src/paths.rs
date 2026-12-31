@@ -89,27 +89,47 @@ impl StorageLayout {
             }
         };
 
-        // Prefer an explicit `XDG_STATE_HOME` override; otherwise use
-        // `$XDG_RUNTIME_DIR` (e.g. `/run/user/$UID`, `user_tmp_t` under
-        // SELinux so `passt_t` can bind `passt.sock`) and fall back to
-        // `~/.local/state` when `$XDG_RUNTIME_DIR` is unavailable.
-        let state_base = match lookup("XDG_STATE_HOME")
-            .filter(|p| p.is_absolute())
-            .or_else(|| lookup("XDG_RUNTIME_DIR").filter(|p| p.is_absolute()))
+        // Inside Flatpak, `XDG_STATE_HOME` is automatically set to a long path
+        // (`~/.var/app/<app-id>/.local/state`, ~64 bytes), which easily pushes
+        // per-VM Unix sockets (`virtiofs-<tag>.sock`, `passt.sock.repair`) past
+        // Linux's 108-byte `sun_path` limit. Prefer `$XDG_RUNTIME_DIR/app/<app-id>`
+        // (guaranteed shared across sandbox instances and ~26 bytes shorter) unless
+        // the caller explicitly overrode `XDG_STATE_HOME` to a custom directory.
+        let flatpak_id = lookup("FLATPAK_ID").filter(|p| !p.as_os_str().is_empty());
+        let xdg_state_home = lookup("XDG_STATE_HOME").filter(|p| p.is_absolute());
+        let xdg_runtime_dir = lookup("XDG_RUNTIME_DIR").filter(|p| p.is_absolute());
+
+        let is_flatpak_default_state = flatpak_id
+            .as_ref()
+            .zip(xdg_state_home.as_ref())
+            .is_some_and(|(id, state)| {
+                let id_str = id.to_string_lossy();
+                let state_str = state.to_string_lossy();
+                state_str.contains(&format!("/.var/app/{id_str}/"))
+            });
+
+        let state_dir = if let (Some(app_id), Some(runtime_dir)) = (&flatpak_id, &xdg_runtime_dir)
+            && (xdg_state_home.is_none() || is_flatpak_default_state)
         {
-            Some(dir) => dir,
-            None => {
-                let home = lookup("HOME")
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .ok_or(Error::MissingHomeDir)?;
-                home.join(".local").join("state")
-            }
+            runtime_dir.join("app").join(app_id)
+        } else {
+            // Prefer an explicit `XDG_STATE_HOME` override; otherwise use
+            // `$XDG_RUNTIME_DIR` (e.g. `/run/user/$UID`, `user_tmp_t` under
+            // SELinux so `passt_t` can bind `passt.sock`) and fall back to
+            // `~/.local/state` when `$XDG_RUNTIME_DIR` is unavailable.
+            let state_base = match xdg_state_home.or(xdg_runtime_dir) {
+                Some(dir) => dir,
+                None => {
+                    let home = lookup("HOME")
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .ok_or(Error::MissingHomeDir)?;
+                    home.join(".local").join("state")
+                }
+            };
+            state_base.join(APP_ID)
         };
 
-        Ok(Self::with_roots(
-            data_base.join(APP_ID),
-            state_base.join(APP_ID),
-        ))
+        Ok(Self::with_roots(data_base.join(APP_ID), state_dir))
     }
 
     /// Construct a layout from explicit Crucible data and state root directories.
@@ -197,14 +217,14 @@ impl VmPaths {
         self.dir.join("vm.toml")
     }
 
-    /// Default path to the VM's primary `qcow2` disk.
-    pub fn disk_file(&self) -> PathBuf {
-        self.dir.join("disk.qcow2")
+    /// Default path to the VM's primary sparse raw disk image (`disk.img`).
+    pub fn raw_disk_file(&self) -> PathBuf {
+        self.dir.join("disk.img")
     }
 
-    /// Path to the VM's persistent `qcow2` overlay disk (for `boot-disk-image`).
-    pub fn overlay_file(&self) -> PathBuf {
-        self.dir.join("overlay.qcow2")
+    /// Path to the VM's persistent raw CoW overlay disk (`overlay.img`).
+    pub fn raw_overlay_file(&self) -> PathBuf {
+        self.dir.join("overlay.img")
     }
 
     /// Metadata file for the persistent `boot-disk-image` overlay.
@@ -215,6 +235,11 @@ impl VmPaths {
     /// Path to the per-VM writable UEFI NVRAM variables file.
     pub fn ovmf_vars_file(&self) -> PathBuf {
         self.dir.join("ovmf_vars.fd")
+    }
+
+    /// Persistent `swtpm` TPM 2.0 state directory (`<vm_dir>/tpm`).
+    pub fn tpm_dir(&self) -> PathBuf {
+        self.dir.join("tpm")
     }
 }
 
@@ -230,9 +255,24 @@ impl RuntimePaths {
         &self.dir
     }
 
-    /// QMP control Unix socket (`qmp.sock`).
-    pub fn qmp_socket(&self) -> PathBuf {
-        self.dir.join("qmp.sock")
+    /// Crucible native VMM display socket (`display.sock`, `SOCK_SEQPACKET` + `SCM_RIGHTS`).
+    pub fn display_socket(&self) -> PathBuf {
+        self.dir.join("display.sock")
+    }
+
+    /// Crucible native VMM control socket (`vmm.sock`).
+    pub fn vmm_socket(&self) -> PathBuf {
+        self.dir.join("vmm.sock")
+    }
+
+    /// Crucible native Skydive Computer-Use socket (`cua.sock`).
+    pub fn cua_socket(&self) -> PathBuf {
+        self.dir.join("cua.sock")
+    }
+
+    /// Runtime CoW disk checkpoint snapshot directory (`checkpoints/`).
+    pub fn checkpoints_dir(&self) -> PathBuf {
+        self.dir.join("checkpoints")
     }
 
     /// Serial console Unix socket (`serial.sock`).
@@ -240,14 +280,19 @@ impl RuntimePaths {
         self.dir.join("serial.sock")
     }
 
-    /// QEMU Guest Agent Unix socket (`qga.sock`).
-    pub fn qga_socket(&self) -> PathBuf {
-        self.dir.join("qga.sock")
-    }
-
     /// `passt` networking Unix socket (`passt.sock`).
     pub fn passt_socket(&self) -> PathBuf {
         self.dir.join("passt.sock")
+    }
+
+    /// `swtpm` TPM 2.0 emulator Unix control socket (`swtpm.sock`).
+    pub fn swtpm_socket(&self) -> PathBuf {
+        self.dir.join("swtpm.sock")
+    }
+
+    /// Disposable `swtpm` TPM 2.0 state directory for ephemeral/live boots.
+    pub fn ephemeral_tpm_dir(&self) -> PathBuf {
+        self.dir.join("tpm")
     }
 
     /// `virtiofsd` vhost-user socket for a shared folder tag.
@@ -255,14 +300,14 @@ impl RuntimePaths {
         self.dir.join(format!("virtiofs-{tag}.sock"))
     }
 
-    /// PID file for the main QEMU process.
-    pub fn qemu_pid_file(&self) -> PathBuf {
-        self.dir.join("qemu.pid")
+    /// PID file for the native `crucible-vmm` process (`vmm.pid`).
+    pub fn vmm_pid_file(&self) -> PathBuf {
+        self.dir.join("vmm.pid")
     }
 
-    /// Disposable `qcow2` overlay for `--ephemeral` or direct-image runs.
-    pub fn ephemeral_overlay_file(&self) -> PathBuf {
-        self.dir.join("ephemeral-overlay.qcow2")
+    /// Disposable raw CoW overlay for `--ephemeral` or direct-image runs (`ephemeral-overlay.img`).
+    pub fn ephemeral_raw_overlay_file(&self) -> PathBuf {
+        self.dir.join("ephemeral-overlay.img")
     }
 
     /// Metadata file for disposable ephemeral backing-file tracking.
@@ -392,8 +437,8 @@ mod tests {
             PathBuf::from("/data/crucible/vms/mercury-dev/vm.toml")
         );
         assert_eq!(
-            vm.disk_file(),
-            PathBuf::from("/data/crucible/vms/mercury-dev/disk.qcow2")
+            vm.raw_disk_file(),
+            PathBuf::from("/data/crucible/vms/mercury-dev/disk.img")
         );
         assert_eq!(
             vm.ovmf_vars_file(),
@@ -402,16 +447,16 @@ mod tests {
 
         assert_eq!(rt.dir(), Path::new("/state/crucible/mercury-dev"));
         assert_eq!(
-            rt.qmp_socket(),
-            PathBuf::from("/state/crucible/mercury-dev/qmp.sock")
+            rt.vmm_socket(),
+            PathBuf::from("/state/crucible/mercury-dev/vmm.sock")
         );
         assert_eq!(
             rt.serial_socket(),
             PathBuf::from("/state/crucible/mercury-dev/serial.sock")
         );
         assert_eq!(
-            rt.qga_socket(),
-            PathBuf::from("/state/crucible/mercury-dev/qga.sock")
+            rt.display_socket(),
+            PathBuf::from("/state/crucible/mercury-dev/display.sock")
         );
         assert_eq!(
             rt.virtiofs_socket("workspace"),

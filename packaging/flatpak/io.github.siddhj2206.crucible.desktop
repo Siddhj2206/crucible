@@ -9,4 +9,5 @@ Terminal=false
 Categories=System;Emulator;Utility;
 Keywords=vm;vmm;kvm;virtual;machine;linux;wayland;
 StartupNotify=true
+DBusActivatable=true
 StartupWMClass=io.github.siddhj2206.crucible

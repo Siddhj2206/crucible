@@ -26,6 +26,10 @@ pub fn create_vm(
     let vm_paths = layout.vm_paths(&cfg.name)?;
     fs::create_dir_all(layout.vms_dir()).map_err(|e| Error::io(layout.vms_dir(), e))?;
 
+    // A detached session may own the runtime name without a saved config.
+    let runtime = layout.runtime_paths(&cfg.name)?;
+    let _lock = VmLifecycleLock::try_acquire(&cfg.name, &runtime)?;
+
     // Atomically reserve the VM directory so concurrent creation or an orphaned
     // disk directory can never be overwritten.
     match fs::create_dir(vm_paths.dir()) {
@@ -168,6 +172,23 @@ mod tests {
             b"important-data",
             "existing orphan disk must never be overwritten or deleted"
         );
+    }
+
+    #[test]
+    fn busy_runtime_protects_config_and_control_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::with_roots(tmp.path().join("data"), tmp.path().join("state"));
+        let rt = layout.ensure_runtime_dir("busy").unwrap();
+        let _lock = VmLifecycleLock::try_acquire("busy", &rt).unwrap();
+        fs::write(rt.vmm_socket(), b"owned").unwrap();
+        let cfg = VmConfig::new("busy", CreationMode::LiveIso);
+        assert!(matches!(
+            create_vm(&layout, cfg, 0),
+            Err(Error::VmState { .. })
+        ));
+        assert!(!layout.vm_paths("busy").unwrap().dir().exists());
+        assert!(stop_running_vm(&rt, true).is_err());
+        assert!(rt.vmm_socket().exists());
     }
 
     #[test]

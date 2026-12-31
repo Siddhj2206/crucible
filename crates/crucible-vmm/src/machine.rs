@@ -507,7 +507,7 @@ impl SharedPlatform {
         self.kick_vcpus(None);
     }
 
-    fn validate_snapshot_profile(&self) -> Result<()> {
+    fn snapshot_blockers(&self) -> Vec<(String, SnapshotSupport)> {
         let mut blockers = self.pci_bus.snapshot_blockers();
         if self.tpm.lock().is_some() {
             blockers.push(("swtpm".into(), SnapshotSupport::ExternalState));
@@ -515,6 +515,11 @@ impl SharedPlatform {
         if self.smm.is_some() {
             blockers.push(("smm-tseg".into(), SnapshotSupport::Unsupported));
         }
+        blockers
+    }
+
+    fn validate_snapshot_profile(&self) -> Result<()> {
+        let blockers = self.snapshot_blockers();
         if !blockers.is_empty() {
             let desc = blockers
                 .into_iter()
@@ -757,6 +762,14 @@ impl VmmControlHandle {
                 .rewind_to(name, &ctx, |ps| self.platform.restore_platform_state(ps))?;
             Ok((report, Some(vcpus)))
         })
+    }
+
+    pub fn checkpoint_blockers(&self) -> Vec<String> {
+        self.platform
+            .snapshot_blockers()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
     }
 
     pub fn list_checkpoints(&self) -> Vec<CheckpointInfo> {

@@ -234,33 +234,55 @@ fn posix_shell_quote(arg: &str) -> String {
 /// Probe the honest live status of a VM from its runtime directory, `cua.sock`,
 /// `vmm.sock`, `display.sock`, and `serial.sock`.
 pub fn query_vm_status(name: &str, runtime: &RuntimePaths) -> Result<VmStatus> {
+    query_vm_session(name, runtime).map(|report| report.status)
+}
+
+/// Native session data from a single scan of a machine.
+pub struct VmSession {
+    pub status: VmStatus,
+    pub cua: Option<crucible_vmm::CuaResponse>,
+    pub capabilities: Option<crate::VmmHandshake>,
+}
+
+/// Query lifecycle, frame, input and checkpoint state in one native status request.
+pub fn query_vm_session(name: &str, runtime: &RuntimePaths) -> Result<VmSession> {
     let state_manifest = RuntimeState::load(runtime)?;
     let alive_state = state_manifest.filter(|s| crate::supervisor::is_vm_state_alive(s, runtime));
 
     let Some(rt_state) = alive_state else {
-        return Ok(VmStatus {
-            name: name.to_owned(),
-            state: "stopped".into(),
-            pid: None,
-            display_size: None,
-            guest_agent: false,
-            serial_ready: false,
-            ephemeral: false,
-            headless: false,
-            embedded_display: false,
-            secure_boot: false,
-            tpm: false,
-            graphics_backend: None,
+        return Ok(VmSession {
+            status: VmStatus {
+                name: name.to_owned(),
+                state: "stopped".into(),
+                pid: None,
+                display_size: None,
+                guest_agent: false,
+                serial_ready: false,
+                ephemeral: false,
+                headless: false,
+                embedded_display: false,
+                secure_boot: false,
+                tpm: false,
+                graphics_backend: None,
+            },
+            cua: None,
+            capabilities: None,
         });
     };
 
-    let (state, display_size) = if runtime.cua_socket().exists()
-        && let Ok(resp) = crucible_vmm::cua_server::send_cua_request(
-            &runtime.cua_socket(),
-            &crucible_vmm::CuaRequest::Status,
-        )
-        && resp.ok
-    {
+    let session = runtime
+        .cua_socket()
+        .exists()
+        .then(|| {
+            crucible_vmm::cua_server::send_cua_request(
+                &runtime.cua_socket(),
+                &crucible_vmm::CuaRequest::Status,
+            )
+            .ok()
+        })
+        .flatten()
+        .filter(|resp| resp.ok);
+    let (state, display_size) = if let Some(resp) = &session {
         let st = if resp.paused == Some(true) {
             "paused".into()
         } else {
@@ -268,6 +290,7 @@ pub fn query_vm_status(name: &str, runtime: &RuntimePaths) -> Result<VmStatus> {
         };
         let size = resp
             .frame
+            .as_ref()
             .filter(|f| f.width > 0 && f.height > 0)
             .map(|f| (f.width, f.height));
         (st, size)
@@ -284,19 +307,23 @@ pub fn query_vm_status(name: &str, runtime: &RuntimePaths) -> Result<VmStatus> {
     .and_then(|mut c| c.ping())
     .is_ok();
 
-    Ok(VmStatus {
-        name: name.to_owned(),
-        state,
-        pid: Some(rt_state.vmm.pid),
-        display_size,
-        guest_agent,
-        serial_ready: is_serial_ready(runtime),
-        ephemeral: rt_state.ephemeral,
-        headless: rt_state.headless,
-        embedded_display: rt_state.embedded_display,
-        secure_boot: rt_state.secure_boot,
-        tpm: rt_state.tpm,
-        graphics_backend: Some(rt_state.graphics_backend),
+    Ok(VmSession {
+        status: VmStatus {
+            name: name.to_owned(),
+            state,
+            pid: Some(rt_state.vmm.pid),
+            display_size,
+            guest_agent,
+            serial_ready: is_serial_ready(runtime),
+            ephemeral: rt_state.ephemeral,
+            headless: rt_state.headless,
+            embedded_display: rt_state.embedded_display,
+            secure_boot: rt_state.secure_boot,
+            tpm: rt_state.tpm,
+            graphics_backend: Some(rt_state.graphics_backend),
+        },
+        cua: session,
+        capabilities: rt_state.capabilities,
     })
 }
 

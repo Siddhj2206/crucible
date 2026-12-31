@@ -274,6 +274,7 @@ define_virgl_lib! {
         transfer_write_iov: "virgl_renderer_transfer_write_iov" => unsafe extern "C" fn(u32, u32, c_int, u32, u32, *mut VirglBox, u64, *mut libc::iovec, c_uint) -> c_int,
         transfer_read_iov: "virgl_renderer_transfer_read_iov" => unsafe extern "C" fn(u32, u32, u32, u32, u32, *mut VirglBox, u64, *mut libc::iovec, c_int) -> c_int,
         submit_cmd: "virgl_renderer_submit_cmd" => unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int,
+        force_ctx_0: "virgl_renderer_force_ctx_0" => unsafe extern "C" fn(),
         context_create: "virgl_renderer_context_create" => unsafe extern "C" fn(u32, u32, *const c_char) -> c_int,
         context_destroy: "virgl_renderer_context_destroy" => unsafe extern "C" fn(u32),
         ctx_attach_resource: "virgl_renderer_ctx_attach_resource" => unsafe extern "C" fn(c_int, c_int),
@@ -1299,6 +1300,13 @@ impl VirglRenderer {
                 // SAFETY: `ptr` is valid for `nlen` bytes.
                 unsafe { (inner.lib.context_create)(ctx_id, nlen, ptr) }
             };
+            // Creating a vrend context makes its EGL context current without
+            // updating vrend's cached current_ctx. Rebind context zero so the
+            // next submit switches back even if it targets the previous guest
+            // context. Otherwise context-local VAOs can be used in the wrong GL
+            // context. Do this here, not on every draw or fence.
+            // SAFETY: We own the initialized renderer on its dedicated thread.
+            unsafe { (inner.lib.force_ctx_0)() };
             if rc == 0 {
                 inner.register_ctx_poll_fd(ctx_id);
             }
@@ -1522,6 +1530,35 @@ mod tests {
             return;
         };
         assert!(!virgl.capsets().is_empty());
+        // A NOP selects a context without requiring guest shaders or resources.
+        // VAOs are per-context, so returning to A after creating B must restore
+        // the actual EGL context even if virgl's cache still thinks A is current.
+        let current = || {
+            virgl
+                .exec(|_| {
+                    // SAFETY: Query EGL on the renderer thread. libvirglrenderer keeps
+                    // EGL loaded and the handle is only compared, never dereferenced.
+                    unsafe {
+                        let lib = Library::new("libEGL.so.1").unwrap();
+                        let get = lib
+                            .get::<unsafe extern "C" fn() -> *mut c_void>(b"eglGetCurrentContext\0")
+                            .unwrap();
+                        get() as usize
+                    }
+                })
+                .unwrap()
+        };
+        virgl.context_create(1, CAPSET_VIRGL2, b"first").unwrap();
+        virgl.submit_cmd(1, &[0; 4]).unwrap();
+        let first = current();
+        assert_ne!(first, 0);
+        virgl.context_create(2, CAPSET_VIRGL2, b"second").unwrap();
+        virgl.submit_cmd(1, &[0; 4]).unwrap();
+        assert_eq!(current(), first);
+        virgl.submit_cmd(2, &[0; 4]).unwrap();
+        assert_ne!(current(), first);
+        virgl.context_destroy(2);
+        virgl.context_destroy(1);
         for cap in virgl.capsets() {
             assert_eq!(
                 virgl.fill_caps(cap.id, cap.max_version).len(),

@@ -13,7 +13,7 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -116,25 +116,31 @@ pub enum DisplayCommand {
     Disconnect,
 }
 
-/// Coalesced single-slot mailbox for 2D RGBA frames so high-rate updates never
-/// queue unbounded multi-megabyte framebuffer clones.
+/// One wakeup per pending frame. Keep a reference to the live scanout instead
+/// of reading a full image for each small damage packet on the input thread.
 #[derive(Default)]
-struct RgbaMailbox {
-    latest: Mutex<Option<RgbaFrame>>,
-    notified: AtomicBool,
-}
+struct RgbaMailbox(Mutex<Option<Arc<MappedMemfdScanout>>>);
 
 impl RgbaMailbox {
-    fn publish(&self, frame: RgbaFrame) -> bool {
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = Some(frame);
-        }
-        !self.notified.swap(true, Ordering::AcqRel)
+    fn publish(&self, scanout: &Arc<MappedMemfdScanout>) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|mut slot| slot.replace(Arc::clone(scanout)).is_none())
     }
 
     fn take(&self) -> Option<RgbaFrame> {
-        self.notified.store(false, Ordering::Release);
-        self.latest.lock().ok().and_then(|mut g| g.take())
+        let scanout = self.0.lock().ok()?.take()?;
+        Some(RgbaFrame {
+            width: scanout.width,
+            height: scanout.height,
+            rgba: scanout.copy_rgba()?,
+        })
+    }
+
+    fn clear(&self) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = None;
+        }
     }
 }
 
@@ -294,6 +300,88 @@ impl MappedMemfdScanout {
     }
 }
 
+/// Snapshot outstanding writers at publication. Older kernels without
+/// EXPORT_SYNC_FILE provide equivalent POLLIN readiness on the DMA-BUF itself.
+#[allow(
+    unsafe_code,
+    reason = "Linux DMA_BUF_IOCTL_EXPORT_SYNC_FILE returns an owned sync_file"
+)]
+fn acquire_fence(plane: &OwnedFd) -> std::io::Result<OwnedFd> {
+    #[repr(C)]
+    struct Export {
+        flags: u32,
+        fd: i32,
+    }
+    const EXPORT: libc::Ioctl = libc::_IOWR::<Export>(b'b' as u32, 2);
+    const READ: u32 = 1;
+    let mut req = Export {
+        flags: READ,
+        fd: -1,
+    };
+    // SAFETY: plane is live, and the ioctl writes the repr(C) output fd.
+    if unsafe { libc::ioctl(plane.as_raw_fd(), EXPORT, &mut req) } == 0 && req.fd >= 0 {
+        // SAFETY: successful export creates a new owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(req.fd) })
+    } else {
+        plane.try_clone()
+    }
+}
+
+/// At most one pending binding and one acquire fence per plane. Input and
+/// modesets continue through the same poll loop even if a GPU writer stalls.
+#[derive(Default)]
+struct GpuPresentation {
+    planes: Vec<OwnedFd>,
+    fences: Vec<OwnedFd>,
+    pending: Option<DisplayEvent>,
+}
+
+impl GpuPresentation {
+    fn stage(&mut self, event: DisplayEvent) -> Result<()> {
+        let clone_error = |err: std::io::Error| Error::Protocol {
+            protocol: "native-display",
+            message: format!("DMA-BUF descriptor: {err}"),
+        };
+        if let DisplayEvent::ScanoutDmaBuf(ref buf) = event {
+            self.planes = buf
+                .planes
+                .iter()
+                .map(|p| p.fd.try_clone())
+                .collect::<std::io::Result<_>>()
+                .map_err(clone_error)?;
+            self.pending = Some(event);
+        } else if !matches!(self.pending, Some(DisplayEvent::ScanoutDmaBuf(_))) {
+            self.pending = Some(event);
+        }
+        self.fences.clear();
+        for plane in &self.planes {
+            self.fences.push(acquire_fence(plane).map_err(clone_error)?);
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, ready: &[libc::pollfd]) -> Option<DisplayEvent> {
+        self.pending.as_ref()?;
+        if ready
+            .iter()
+            .any(|p| p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0)
+        {
+            // Never publish a buffer whose writer failed. Discard damage until
+            // the producer supplies a fresh binding.
+            *self = Self::default();
+            return None;
+        }
+        let mut iter = ready.iter();
+        self.fences
+            .retain(|_| iter.next().is_none_or(|p| p.revents & libc::POLLIN == 0));
+        if self.fences.is_empty() {
+            self.pending.take()
+        } else {
+            None
+        }
+    }
+}
+
 fn run_native_display_thread(
     display_socket: &std::path::Path,
     wake_fd: Arc<OwnedFd>,
@@ -307,9 +395,9 @@ fn run_native_display_thread(
     })?;
     on_event(DisplayEvent::Connected);
 
-    let mut scanout: Option<MappedMemfdScanout> = None;
-    let mut active_dmabuf = false;
-    let mut pfds = [
+    let mut scanout: Option<Arc<MappedMemfdScanout>> = None;
+    let mut gpu = GpuPresentation::default();
+    let mut pfds = vec![
         libc::pollfd {
             fd: sock.as_raw_fd(),
             events: libc::POLLIN,
@@ -323,14 +411,20 @@ fn run_native_display_thread(
     ];
 
     loop {
+        pfds.truncate(2);
+        pfds.extend(gpu.fences.iter().map(|f| libc::pollfd {
+            fd: f.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }));
         pfds[0].revents = 0;
         pfds[1].revents = 0;
         #[allow(
             unsafe_code,
             reason = "poll waits with 0% idle CPU on display.sock and command eventfd"
         )]
-        // SAFETY: `pfds` is a valid 2-element `pollfd` array.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        // SAFETY: `pfds` owns all entries and descriptors remain open for the call.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -391,6 +485,9 @@ fn run_native_display_thread(
             }
         }
 
+        if let Some(event) = gpu.complete(&pfds[2..]) {
+            on_event(event);
+        }
         if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             match recv_server_msg(&sock) {
                 Ok(None) => return Ok(()),
@@ -402,25 +499,18 @@ fn run_native_display_thread(
                         stride,
                         ..
                     } => {
-                        active_dmabuf = false;
-                        if let Some(mapped) = MappedMemfdScanout::map(fd, width, height, stride)
-                            && let Some(rgba) = mapped.copy_rgba()
+                        gpu = GpuPresentation::default();
+                        scanout = MappedMemfdScanout::map(fd, width, height, stride).map(Arc::new);
+                        if let Some(sc) = &scanout
+                            && rgba_mailbox.publish(sc)
                         {
-                            let published = rgba_mailbox.publish(RgbaFrame {
-                                width,
-                                height,
-                                rgba,
-                            });
-                            scanout = Some(mapped);
-                            if published {
-                                on_event(DisplayEvent::RgbaReady);
-                            }
+                            on_event(DisplayEvent::RgbaReady);
                         }
                     }
                     DisplayServerMsg::ScanoutDmaBuf(sc) => {
+                        rgba_mailbox.clear();
                         scanout = None;
-                        active_dmabuf = true;
-                        on_event(DisplayEvent::ScanoutDmaBuf(DisplayDmaBuf {
+                        gpu.stage(DisplayEvent::ScanoutDmaBuf(DisplayDmaBuf {
                             width: sc.width,
                             height: sc.height,
                             crop: sc.crop,
@@ -436,23 +526,18 @@ fn run_native_display_thread(
                                     stride: p.stride,
                                 })
                                 .collect(),
-                        }));
+                        }))?;
                     }
                     DisplayServerMsg::Damage(rect) => {
-                        if active_dmabuf {
-                            on_event(DisplayEvent::DamageDmaBuf {
+                        if !gpu.planes.is_empty() {
+                            gpu.stage(DisplayEvent::DamageDmaBuf {
                                 x: rect.x as i32,
                                 y: rect.y as i32,
                                 width: rect.width as i32,
                                 height: rect.height as i32,
-                            });
+                            })?;
                         } else if let Some(sc) = &scanout
-                            && let Some(rgba) = sc.copy_rgba()
-                            && rgba_mailbox.publish(RgbaFrame {
-                                width: sc.width,
-                                height: sc.height,
-                                rgba,
-                            })
+                            && rgba_mailbox.publish(sc)
                         {
                             on_event(DisplayEvent::RgbaReady);
                         }
@@ -476,6 +561,9 @@ fn run_native_display_thread(
                         on_event(DisplayEvent::MouseSet { x, y, visible });
                     }
                     DisplayServerMsg::Disabled => {
+                        gpu = GpuPresentation::default();
+                        scanout = None;
+                        rgba_mailbox.clear();
                         on_event(DisplayEvent::Disabled);
                     }
                 },
@@ -487,5 +575,74 @@ fn run_native_display_thread(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_plane_scanout_waits_for_all_writers_and_supersedes_stale_frames() {
+        let mut gpu = GpuPresentation::default();
+        let binding = |width| {
+            DisplayEvent::ScanoutDmaBuf(DisplayDmaBuf {
+                width,
+                height: 1,
+                crop: None,
+                fourcc: 1,
+                modifier: 0,
+                y0_top: true,
+                planes: (0..2)
+                    .map(|_| DisplayDmaBufPlane {
+                        fd: tempfile::tempfile().unwrap().into(),
+                        offset: 0,
+                        stride: 64,
+                    })
+                    .collect(),
+            })
+        };
+        gpu.stage(binding(1)).unwrap();
+        gpu.stage(binding(2)).unwrap();
+        gpu.stage(DisplayEvent::DamageDmaBuf {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
+        let status = |revents| libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents,
+        };
+        assert!(gpu.complete(&[status(0), status(libc::POLLIN)]).is_none());
+        assert_eq!(gpu.fences.len(), 1);
+        assert!(
+            matches!(gpu.complete(&[status(libc::POLLIN)]),Some(DisplayEvent::ScanoutDmaBuf(buf)) if buf.width==2)
+        );
+        assert!(gpu.complete(&[]).is_none());
+    }
+
+    #[test]
+    fn damage_burst_reads_latest_pixels_only_at_consumption() {
+        let mailbox = RgbaMailbox::default();
+        let file = tempfile::tempfile().unwrap();
+        let scanout = Arc::new(MappedMemfdScanout {
+            file,
+            len: 4,
+            width: 1,
+            height: 1,
+        });
+        assert!(mailbox.publish(&scanout));
+        for value in 0..192 {
+            scanout.file.write_all_at(&[value; 4], 0).unwrap();
+            assert!(!mailbox.publish(&scanout));
+        }
+        assert_eq!(mailbox.take().unwrap().rgba, [191; 4]);
+        assert!(mailbox.take().is_none());
+        assert!(mailbox.publish(&scanout));
+        mailbox.clear();
+        assert!(mailbox.take().is_none());
     }
 }

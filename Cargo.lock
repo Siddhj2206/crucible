@@ -1714,19 +1714,21 @@ dependencies = [
 [[package]]
 name = "triton-design"
 version = "0.1.0"
-source = "git+https://github.com/projectsolstice/triton.git?branch=main#efb0f7cd114010418c5183de830f51dc70136ec7"
+source = "git+https://github.com/projectsolstice/triton.git?branch=main#48977e2d5d93066e27dd076d1fac87c2a37f48e4"
 
 [[package]]
 name = "triton-engine"
 version = "0.1.0"
-source = "git+https://github.com/projectsolstice/triton.git?branch=main#efb0f7cd114010418c5183de830f51dc70136ec7"
+source = "git+https://github.com/projectsolstice/triton.git?branch=main#48977e2d5d93066e27dd076d1fac87c2a37f48e4"
 dependencies = [
  "cosmic-text",
  "etagere",
  "futures-util",
  "glow",
  "khronos-egl",
+ "libc",
  "libloading 0.9.1",
+ "rustix",
  "serde_json",
  "sha2",
  "smithay-client-toolkit",
@@ -1735,6 +1737,7 @@ dependencies = [
  "tokio",
  "tracing",
  "triton-design",
+ "triton-portal",
  "wayland-client",
  "xkbcommon",
  "zbus",
@@ -1744,12 +1747,20 @@ dependencies = [
 [[package]]
 name = "triton-kit"
 version = "0.1.0"
-source = "git+https://github.com/projectsolstice/triton.git?branch=main#efb0f7cd114010418c5183de830f51dc70136ec7"
+source = "git+https://github.com/projectsolstice/triton.git?branch=main#48977e2d5d93066e27dd076d1fac87c2a37f48e4"
 dependencies = [
  "rustix",
  "serde_json",
  "triton-design",
  "triton-engine",
+]
+
+[[package]]
+name = "triton-portal"
+version = "0.1.0"
+source = "git+https://github.com/projectsolstice/triton.git?branch=main#48977e2d5d93066e27dd076d1fac87c2a37f48e4"
+dependencies = [
+ "zbus",
 ]
 
 [[package]]

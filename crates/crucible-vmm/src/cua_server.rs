@@ -160,6 +160,8 @@ pub struct CuaResponse {
     pub rewind: Option<RewindReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoints: Option<Vec<CheckpointInfo>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoint_blockers: Vec<String>,
 }
 
 impl CuaResponse {
@@ -436,6 +438,7 @@ fn dispatch_cua_request(
             frame: Some(broker.surface().snapshot_meta()),
             input: input_mux.map(VirtioInputMux::arbitration_status),
             paused: Some(ctl.is_paused()),
+            checkpoint_blockers: ctl.checkpoint_blockers(),
             checkpoints: Some(ctl.list_checkpoints()),
             ..ok
         },

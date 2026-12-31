@@ -10,19 +10,40 @@ use crucible_core::{Error, StorageLayout};
 use triton_engine::{event_channel, run_desktop_with_events};
 
 use self::state::CrucibleApp;
-use self::watcher::{LiveWatcher, ScanWorker};
+use self::watcher::{GuiEvent, LiveWatcher, ScanWorker};
 
 /// Launch the Crucible Wayland desktop manager.
 pub fn run_gui() -> crucible_core::Result<()> {
     let layout = StorageLayout::from_env()?;
     let (tx, rx) = event_channel();
 
+    let desktop = match triton_engine::services::DesktopServices::register(
+        "io.github.siddhj2206.crucible",
+        tx.clone(),
+        GuiEvent::Desktop,
+    ) {
+        Ok(Some(service)) => Some(service),
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            tracing::warn!(%err,"desktop bus unavailable");
+            None
+        }
+    };
+
     // Background coalesced scanner keeps VM socket I/O off the GUI thread.
     let scanner = ScanWorker::start(layout.clone(), tx.clone());
     // Keep the event-driven inotify watcher alive for the lifetime of the GUI.
-    let _live_watcher = LiveWatcher::start(layout.clone(), scanner.clone(), tx.clone());
+    let _live_watcher = LiveWatcher::start(layout.clone(), scanner.clone());
 
-    let app = CrucibleApp::new(layout, Some(tx), Some(scanner.clone()));
+    let mut app = CrucibleApp::new(layout, Some(tx.clone()), Some(scanner.clone()));
+    app.desktop = desktop;
+    if let Err(err) = app
+        .theme
+        .subscribe(move || tx.send(GuiEvent::ThemeChanged).is_ok())
+    {
+        tracing::warn!(%err, "could not watch desktop theme");
+    }
+    app.theme.poll();
     let res = run_desktop_with_events(app, rx, |app, ev, now| app.on_background_event(ev, now))
         .map_err(|err| Error::CommandFailed {
             program: "crucible".into(),
@@ -43,11 +64,9 @@ mod tests {
         AppCommand, DesktopApp, DesktopWindow, FileDropEvent, ImageStore, InteractionState,
         LayoutTree, TextEngine, ViewContext,
     };
-    use triton_kit::{ConsoleLine, ConsoleView, Theme};
+    use triton_kit::{ConsoleLine, ConsoleView, LiveThemeWatcher, Theme};
 
-    use super::state::{
-        ActiveMenu, CrucibleApp, KeyChordPreset, LibraryLayout, Msg, PrefsTab, ViewPage,
-    };
+    use super::state::{ActiveMenu, CrucibleApp, KeyChordPreset, Msg, PrefsTab, ViewPage};
     use super::view;
     use super::viewport::DisplayScaleMode;
     use super::watcher::{FileDialogPurpose, GuiEvent, scan_vms};
@@ -96,10 +115,10 @@ mod tests {
         let app = CrucibleApp::new(layout, None, None);
         assert_eq!(*app.page(), ViewPage::Library);
         let json = render_tree_json(&app);
-        assert!(json.contains("No virtual machines"));
-        assert!(json.contains("Install ISO"));
-        assert!(json.contains("Live ISO"));
-        assert!(json.contains("Disk Image"));
+        assert!(json.contains("Create a virtual machine"));
+        assert!(json.contains("Install from an ISO"));
+        assert!(json.contains("Try a live ISO"));
+        assert!(json.contains("Open a disk image"));
         assert!(json.contains("\"role\": \"button\""));
     }
 
@@ -133,7 +152,7 @@ mod tests {
         assert_eq!(dialog.name.value, "mercury-dev");
 
         let dialog_json = render_tree_json(&app);
-        assert!(dialog_json.contains("New VM"));
+        assert!(dialog_json.contains("New virtual machine"));
         assert!(dialog_json.contains("Ephemeral"));
 
         let _ = app.on_file_drop(
@@ -149,7 +168,32 @@ mod tests {
     }
 
     #[test]
-    fn library_grid_list_preferences_serial_drawer_and_live_theme() {
+    fn tiled_library_routes_nested_buttons_to_the_machine() {
+        use triton_engine::{DesktopShell, HeadlessSession, NodeKey, SurfaceSize};
+        let (_tmp, layout) = temp_layout();
+        let paths = layout.ensure_vm_dir("demo").unwrap();
+        let mut cfg = VmConfig::new("demo", CreationMode::BootDiskImage);
+        cfg.disk = Some("/tmp/demo.img".into());
+        cfg.save(&paths.config_file()).unwrap();
+        let mut shell = DesktopShell(CrucibleApp::new(layout, None, None));
+        let mut session = HeadlessSession::new((800., 600.), 1.);
+        session.set_window_tiled(true);
+        session.render_surface(&mut shell, DesktopWindow, SurfaceSize::Fixed(800, 600));
+        let key = NodeKey::named("machine").child("demo");
+        let start = session.tap_node(key.child("launch")).unwrap();
+        assert!(
+            matches!(start.as_slice(),[Msg::StartVm{vm,..}] if vm=="demo"),
+            "{start:?}"
+        );
+        let delete = session.tap_node(key.child("delete")).unwrap();
+        assert!(
+            matches!(delete.as_slice(),[Msg::RequestDeleteVm(vm)] if vm=="demo"),
+            "{delete:?}"
+        );
+    }
+
+    #[test]
+    fn library_selection_preferences_serial_drawer_and_live_theme() {
         let (_tmp, layout) = temp_layout();
         let vm_paths = layout.ensure_vm_dir("mercury").expect("vm dir");
         let mut cfg = VmConfig::new("mercury", CreationMode::BootDiskImage);
@@ -159,17 +203,19 @@ mod tests {
         let mut app = CrucibleApp::new(layout.clone(), None, None);
         let now = Instant::now();
         assert_eq!(*app.page(), ViewPage::Library);
-        assert_eq!(app.library_layout, LibraryLayout::Grid);
 
-        // Library renders card grid and switches cleanly to List mode.
-        let grid_json = render_tree_json(&app);
-        assert!(grid_json.contains("mercury"));
-        let _ = app.update(Msg::ToggleLibraryLayout, now);
-        assert_eq!(app.library_layout, LibraryLayout::List);
-        let list_json = render_tree_json(&app);
-        assert!(list_json.contains("mercury"));
+        assert!(app.active_vm().is_none());
+        assert!(app.launching_vms.is_empty());
+        let overview = render_tree_json(&app);
+        assert!(overview.contains("mercury.img"));
+        assert!(overview.contains("Start"));
+        assert!(overview.contains("Delete"));
+        let _ = app.update(Msg::RequestDeleteVm("mercury".into()), now);
+        assert!(render_tree_json(&app).contains("Delete 'mercury'?"));
+        let _ = app.update(Msg::CancelConfirm, now);
+        assert!(vm_paths.config_file().exists());
 
-        // Open Preferences modal -> edit vCPUs, RAM, Shared Folders, Networking.
+        // Open properties page -> edit vCPUs, RAM, Shared Folders, Networking.
         let _ = app.update(
             Msg::OpenPrefs {
                 vm: "mercury".into(),
@@ -259,13 +305,7 @@ mod tests {
         let _ = app.update(Msg::ClosePrefs, now);
 
         // Open VM display page and stream serial console drawer.
-        let _ = app.update(
-            Msg::OpenVm {
-                vm: "mercury".into(),
-                auto_start: false,
-            },
-            now,
-        );
+        let _ = app.update(Msg::OpenVm("mercury".into()), now);
         assert_eq!(*app.page(), ViewPage::Vm("mercury".into()));
 
         let _ = app.update(Msg::ToggleSerialDrawer, now);
@@ -285,9 +325,12 @@ mod tests {
             ConsoleView::tail_key(view::serial_console_key()),
         )));
 
-        // Live Triton theme update switches to Light cleanly.
-        let _ = app.on_background_event(GuiEvent::ThemeChanged(Box::new(Theme::light())), now);
-        assert_eq!(app.theme.variant, triton_design::color::Variant::Light);
+        let config = _tmp.path().join("theme-test.json");
+        app.theme = LiveThemeWatcher::from_paths(None, Some(config.clone()));
+        std::fs::write(config, r#"{"appearance":{"reduce_motion":true}}"#).unwrap();
+        let changes = app.on_background_event(GuiEvent::ThemeChanged, now);
+        assert!(changes.contains(&AppCommand::SetReduceMotion(true)));
+        assert!(changes.contains(&AppCommand::Redraw(DesktopWindow)));
 
         // Reload VM list preserves active VM page and renders serial drawer.
         let reloaded = scan_vms(&layout);
@@ -310,6 +353,10 @@ mod tests {
 
         let cfg = VmConfig::new("mercury-dev", CreationMode::BootDiskImage);
         let snap = super::watcher::VmSnapshot {
+            transient: false,
+            graphics_error: false,
+            checkpoint_blockers: Vec::new(),
+            capabilities: None,
             config: cfg,
             status: VmStatus {
                 name: "mercury-dev".into(),
@@ -329,20 +376,30 @@ mod tests {
             active_shares: HashSet::new(),
             cua_ready: true,
             checkpoints: Vec::new(),
-            input_policy: None,
+            input_policy: Some(crucible_vmm::virtio::input::InputArbitrationPolicy::HumanPriority),
         };
         let _ = app.on_background_event(GuiEvent::VmsReloaded(vec![snap]), now);
         app.viewports
             .set_test_frame("mercury-dev", ImageId(42), (1920, 1080), true);
 
-        // Open VM from Library -> enters edge-to-edge Display page.
         let _ = app.update(
-            Msg::OpenVm {
+            Msg::OpenPrefs {
                 vm: "mercury-dev".into(),
-                auto_start: false,
+                tab: PrefsTab::Session,
             },
             now,
         );
+        let session = render_tree_json(&app);
+        assert!(session.contains("Agent access"));
+        assert!(session.contains("Save checkpoint"));
+        app.vms[0].checkpoint_blockers.push("swtpm".into());
+        let blocked = render_tree_json(&app);
+        assert!(blocked.contains("swtpm"));
+        assert!(!blocked.contains("Save checkpoint"));
+        let _ = app.update(Msg::ClosePrefs, now);
+
+        // Open VM from Library -> enters edge-to-edge Display page.
+        let _ = app.update(Msg::OpenVm("mercury-dev".into()), now);
         let json = render_tree_json(&app);
         assert!(json.contains("Live display for mercury-dev"));
 
@@ -421,7 +478,7 @@ mod tests {
                 || {
                     let (_tmp, layout) = temp_layout();
                     let mut app = CrucibleApp::new(layout, None, None);
-                    app.theme = theme;
+                    app.theme = LiveThemeWatcher::fixed(theme, false);
                     app
                 },
                 VerifyConfig::fast(),
@@ -474,13 +531,17 @@ mod tests {
 
         let make_app = |theme: Theme| {
             let mut app = CrucibleApp::new(base_layout.clone(), None, None);
-            app.theme = theme;
+            app.theme = LiveThemeWatcher::fixed(theme, false);
 
             let mut active_shares = HashSet::new();
             active_shares.insert("projects".to_owned());
 
             let snapshots = vec![
                 super::watcher::VmSnapshot {
+                    transient: false,
+                    graphics_error: false,
+                    checkpoint_blockers: Vec::new(),
+                    capabilities: None,
                     config: mercury.clone(),
                     status: VmStatus {
                         name: "mercury-dev".into(),
@@ -503,6 +564,10 @@ mod tests {
                     input_policy: None,
                 },
                 super::watcher::VmSnapshot {
+                    transient: false,
+                    graphics_error: false,
+                    checkpoint_blockers: Vec::new(),
+                    capabilities: None,
                     config: fedora.clone(),
                     status: VmStatus {
                         name: "fedora-42".into(),
@@ -525,6 +590,10 @@ mod tests {
                     input_policy: None,
                 },
                 super::watcher::VmSnapshot {
+                    transient: false,
+                    graphics_error: false,
+                    checkpoint_blockers: Vec::new(),
+                    capabilities: None,
                     config: arch_live.clone(),
                     status: VmStatus {
                         name: "arch-live".into(),
@@ -559,18 +628,12 @@ mod tests {
         }
 
         // Also verify starting inside the VM Display workspace (sweeping
-        // Display/SendKeys/Power popovers, serial drawer, and Preferences modal
+        // Display/SendKeys/Power popovers, serial drawer, and properties page
         // with Secure Boot + TPM 2.0 controls).
         let report = verify_desktop_app(
             || {
                 let mut app = make_app(Theme::dark());
-                let _ = app.update(
-                    Msg::OpenVm {
-                        vm: "mercury-dev".into(),
-                        auto_start: false,
-                    },
-                    Instant::now(),
-                );
+                let _ = app.update(Msg::OpenVm("mercury-dev".into()), Instant::now());
                 app
             },
             VerifyConfig::fast(),
@@ -614,12 +677,15 @@ mod tests {
 
         let mut renderer = HeadlessRenderer::new().expect("headless GLES3 renderer");
         let mut session = HeadlessSession::new((1160.0, 760.0), 1.0);
+        session.set_window_tiled(true);
         let now = Instant::now();
 
         let snap = |renderer: &mut HeadlessRenderer,
                     session: &mut HeadlessSession<Msg>,
                     shell: &mut DesktopShell<CrucibleApp>,
                     filename: &str| {
+            session.render_surface(shell, DesktopWindow, SurfaceSize::Fixed(1160, 760));
+            session.advance(std::time::Duration::from_secs(1));
             session.render_surface(shell, DesktopWindow, SurfaceSize::Fixed(1160, 760));
             renderer
                 .snap_png(session, out_dir.join(filename))
@@ -629,7 +695,7 @@ mod tests {
         // 1. Empty state welcome (Dark theme)
         let (_tmp, layout) = temp_layout();
         let mut shell = DesktopShell(CrucibleApp::new(layout.clone(), None, None));
-        shell.inner_mut().theme = Theme::dark();
+        shell.inner_mut().theme = LiveThemeWatcher::fixed(Theme::dark(), false);
         snap(
             &mut renderer,
             &mut session,
@@ -697,6 +763,10 @@ mod tests {
 
         let snapshots = vec![
             super::watcher::VmSnapshot {
+                transient: false,
+                graphics_error: false,
+                checkpoint_blockers: Vec::new(),
+                capabilities: None,
                 config: mercury,
                 status: VmStatus {
                     name: "mercury-dev".into(),
@@ -719,6 +789,10 @@ mod tests {
                 input_policy: None,
             },
             super::watcher::VmSnapshot {
+                transient: false,
+                graphics_error: false,
+                checkpoint_blockers: Vec::new(),
+                capabilities: None,
                 config: fedora,
                 status: VmStatus {
                     name: "fedora-42".into(),
@@ -741,6 +815,10 @@ mod tests {
                 input_policy: None,
             },
             super::watcher::VmSnapshot {
+                transient: false,
+                graphics_error: false,
+                checkpoint_blockers: Vec::new(),
+                capabilities: None,
                 config: arch_live,
                 status: VmStatus {
                     name: "arch-live".into(),
@@ -768,32 +846,36 @@ mod tests {
             .inner_mut()
             .on_background_event(GuiEvent::VmsReloaded(snapshots), now);
 
-        // 3. Library Grid view (Dark)
+        // 3. Machine overview (Dark)
         snap(
             &mut renderer,
             &mut session,
             &mut shell,
-            "03-library-grid-dark.png",
+            "03-overview-dark.png",
         );
 
-        // 4. Library List view (Dark)
-        let _ = shell.inner_mut().update(Msg::ToggleLibraryLayout, now);
-        snap(
-            &mut renderer,
-            &mut session,
-            &mut shell,
-            "04-library-list-dark.png",
-        );
-        let _ = shell.inner_mut().update(Msg::ToggleLibraryLayout, now);
-
-        // 5. Edge-to-edge VM Display view + Display/Resize menu open + Serial Drawer
+        shell.inner_mut().vms[0].input_policy =
+            Some(crucible_vmm::virtio::input::InputArbitrationPolicy::HumanPriority);
+        // 4. Session view (Dark)
         let _ = shell.inner_mut().update(
-            Msg::OpenVm {
+            Msg::OpenPrefs {
                 vm: "mercury-dev".into(),
-                auto_start: false,
+                tab: PrefsTab::Session,
             },
             now,
         );
+        snap(
+            &mut renderer,
+            &mut session,
+            &mut shell,
+            "04-session-dark.png",
+        );
+        let _ = shell.inner_mut().update(Msg::ClosePrefs, now);
+
+        // 5. Edge-to-edge VM Display view + Display/Resize menu open + Serial Drawer
+        let _ = shell
+            .inner_mut()
+            .update(Msg::OpenVm("mercury-dev".into()), now);
         // First render populates trigger rects for anchored popover placement.
         session.render_surface(&mut shell, DesktopWindow, SurfaceSize::Fixed(1160, 760));
         let _ = shell
@@ -824,7 +906,7 @@ mod tests {
             "06-vm-display-serial.png",
         );
 
-        // 7. VM Preferences modal (Resources tab)
+        // 7. VM properties page (Resources tab)
         let _ = shell.inner_mut().update(
             Msg::OpenPrefs {
                 vm: "mercury-dev".into(),
@@ -839,19 +921,17 @@ mod tests {
             "07-vm-prefs-resources.png",
         );
 
-        // 8. Library Grid in Light theme
+        // 8. Machine overview in Light theme
         let _ = shell.inner_mut().update(Msg::ClosePrefs, now);
         let _ = shell.inner_mut().update(Msg::GoLibrary, now);
-        let _ = shell
-            .inner_mut()
-            .on_background_event(GuiEvent::ThemeChanged(Box::new(Theme::light())), now);
+        shell.inner_mut().theme = LiveThemeWatcher::fixed(Theme::light(), false);
         session.render_surface(&mut shell, DesktopWindow, SurfaceSize::Fixed(1160, 760));
         session.advance(std::time::Duration::from_secs(1));
         snap(
             &mut renderer,
             &mut session,
             &mut shell,
-            "08-library-grid-light.png",
+            "08-overview-light.png",
         );
     }
 }

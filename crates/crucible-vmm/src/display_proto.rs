@@ -4,7 +4,6 @@
 //! Zero `unsafe` code: uses `rustix::net` for `SOCK_SEQPACKET` + `SCM_RIGHTS` and
 //! `vmm_sys_util::epoll::Epoll` for the 0%-idle-CPU server loop.
 
-use std::collections::VecDeque;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -207,27 +206,16 @@ impl DisplayServer {
         let listen_fd = bind_seqpacket_listener(&socket_path)?;
         let stop_fd = EventFd::new(libc::EFD_NONBLOCK)?;
         let wake_fd = Arc::new(EventFd::new(libc::EFD_NONBLOCK)?);
-        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
-
-        let (sink_q, sink_w) = (Arc::clone(&queue), Arc::clone(&wake_fd));
-        let sink: GpuEventSink = Arc::new(move |ev: GpuDisplayEvent| {
-            {
-                let mut q = sink_q.lock();
-                if q.len() >= 256 {
-                    if let Some(pos) = q.iter().position(|e| {
-                        matches!(
-                            e,
-                            GpuDisplayEvent::Damage(_) | GpuDisplayEvent::CursorMove { .. }
-                        )
-                    }) {
-                        q.remove(pos);
-                    } else {
-                        q.pop_front();
-                    }
-                }
-                q.push_back(ev);
+        let pending = Arc::new(Mutex::new(DisplayState::default()));
+        let (updates, wake) = (Arc::clone(&pending), Arc::clone(&wake_fd));
+        let sink: GpuEventSink = Arc::new(move |ev| {
+            let mut state = updates.lock();
+            let notify = state.is_empty();
+            state.update(ev);
+            drop(state);
+            if notify {
+                let _ = wake.write(1);
             }
-            let _ = sink_w.write(1);
         });
 
         let stop_bg = stop_fd.try_clone()?;
@@ -240,7 +228,7 @@ impl DisplayServer {
                     wake_bg,
                     stop_bg,
                     initial_size,
-                    queue,
+                    pending,
                     input,
                     gpu,
                 );
@@ -335,12 +323,101 @@ fn send_gpu_event(cli_fd: BorrowedFd<'_>, ev: &GpuDisplayEvent) -> io::Result<()
     send_packet(cli_fd, &buf, &fds)
 }
 
+/// Scanouts are live shared buffers. Keep only the latest binding and cursor
+/// state, plus the union of damage since that binding was published. The same
+/// representation stages producer updates and caches the last state for a
+/// reconnect. Only the display thread performs socket I/O.
+#[derive(Default)]
+struct DisplayState {
+    scanout: Option<GpuDisplayEvent>,
+    damage: Option<GpuDisplayEvent>,
+    cursor: Option<GpuDisplayEvent>,
+    position: Option<GpuDisplayEvent>,
+}
+
+impl DisplayState {
+    fn is_empty(&self) -> bool {
+        self.scanout.is_none()
+            && self.damage.is_none()
+            && self.cursor.is_none()
+            && self.position.is_none()
+    }
+
+    fn update(&mut self, event: GpuDisplayEvent) {
+        use GpuDisplayEvent::*;
+        match event {
+            ScanoutMemfd { .. } | ScanoutDmaBuf(_) | Disabled => {
+                self.scanout = Some(event);
+                self.damage = None;
+            }
+            Damage(rect) => {
+                if let Some(Damage(old)) = &mut self.damage {
+                    let right = old
+                        .x
+                        .saturating_add(old.width)
+                        .max(rect.x.saturating_add(rect.width));
+                    let bottom = old
+                        .y
+                        .saturating_add(old.height)
+                        .max(rect.y.saturating_add(rect.height));
+                    old.x = old.x.min(rect.x);
+                    old.y = old.y.min(rect.y);
+                    old.width = right - old.x;
+                    old.height = bottom - old.y;
+                } else if !matches!(self.scanout, Some(Disabled)) {
+                    self.damage = Some(event);
+                }
+            }
+            CursorDefine { .. } => self.cursor = Some(event),
+            CursorMove { .. } => self.position = Some(event),
+        }
+    }
+
+    fn merge(&mut self, updates: Self) {
+        for ev in [
+            updates.scanout,
+            updates.damage,
+            updates.cursor,
+            updates.position,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.update(ev);
+        }
+    }
+
+    /// Retain unsent state on EAGAIN. Never send damage before its buffer.
+    fn flush(
+        &mut self,
+        cache: &mut Self,
+        mut send: impl FnMut(&GpuDisplayEvent) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for slot in [
+            &mut self.scanout,
+            &mut self.damage,
+            &mut self.cursor,
+            &mut self.position,
+        ] {
+            if let Some(event) = slot.as_ref() {
+                send(event)?;
+                if let Some(sent) = slot.take()
+                    && !matches!(sent, GpuDisplayEvent::Damage(_))
+                {
+                    cache.update(sent);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn run_display_server_loop(
     listen_fd: OwnedFd,
     wake_fd: Arc<EventFd>,
     stop_fd: EventFd,
     initial_size: (u32, u32),
-    queue: Arc<Mutex<VecDeque<GpuDisplayEvent>>>,
+    pending: Arc<Mutex<DisplayState>>,
     input: VirtioInputMux,
     gpu: VirtioGpuHandle,
 ) {
@@ -354,10 +431,9 @@ fn run_display_server_loop(
     }
 
     let mut client: Option<OwnedFd> = None;
-    let mut cached_scanout: Option<GpuDisplayEvent> = None;
-    let mut cached_cursor: Option<GpuDisplayEvent> = None;
-    let mut cached_cursor_pos: Option<GpuDisplayEvent> = None;
-    let mut needs_resync = false;
+    let mut cache = DisplayState::default();
+    let mut outgoing = DisplayState::default();
+    let mut blocked = false;
     let mut scanout_size = initial_size;
     let mut events = [EpollEvent::new(EventSet::empty(), 0); 16];
     let mut recv_buf = [0u8; 256];
@@ -387,13 +463,11 @@ fn run_display_server_loop(
                         )
                         .is_ok()
                         {
-                            needs_resync = cached_scanout
-                                .as_ref()
-                                .is_some_and(|sc| send_gpu_event(new_cli.as_fd(), sc).is_err());
-                            for cached in [&cached_cursor, &cached_cursor_pos].into_iter().flatten()
-                            {
-                                let _ = send_gpu_event(new_cli.as_fd(), cached);
-                            }
+                            // Re-send the last successful bindings, superseded by any
+                            // newer state that the previous client did not receive.
+                            cache.merge(std::mem::take(&mut outgoing));
+                            outgoing = std::mem::take(&mut cache);
+                            blocked = false;
                             client = Some(new_cli);
                         }
                     }
@@ -429,61 +503,52 @@ fn run_display_server_loop(
                 }
                 EPOLL_EVENT_WAKE => {
                     let _ = wake_fd.read();
-                    let drained: Vec<_> = queue.lock().drain(..).collect();
-                    for gpu_ev in drained {
-                        match &gpu_ev {
-                            GpuDisplayEvent::ScanoutMemfd { width, height, .. } => {
-                                scanout_size = (*width, *height);
-                                needs_resync = client
-                                    .as_ref()
-                                    .is_some_and(|c| send_gpu_event(c.as_fd(), &gpu_ev).is_err());
-                                cached_scanout = Some(gpu_ev);
-                            }
-                            GpuDisplayEvent::ScanoutDmaBuf(sc) => {
-                                scanout_size = sc
-                                    .crop
-                                    .map_or((sc.width, sc.height), |[_, _, cw, ch]| (cw, ch));
-                                needs_resync = client
-                                    .as_ref()
-                                    .is_some_and(|c| send_gpu_event(c.as_fd(), &gpu_ev).is_err());
-                                cached_scanout = Some(gpu_ev);
-                            }
-                            GpuDisplayEvent::Damage(_) => {
-                                if let Some(cli) = &client {
-                                    if needs_resync
-                                        && cached_scanout.as_ref().is_some_and(|sc| {
-                                            send_gpu_event(cli.as_fd(), sc).is_ok()
-                                        })
-                                    {
-                                        needs_resync = false;
-                                    }
-                                    if !needs_resync {
-                                        let _ = send_gpu_event(cli.as_fd(), &gpu_ev);
-                                    }
-                                }
-                            }
-                            GpuDisplayEvent::CursorDefine { .. } => {
-                                if let Some(cli) = &client {
-                                    let _ = send_gpu_event(cli.as_fd(), &gpu_ev);
-                                }
-                                cached_cursor = Some(gpu_ev);
-                            }
-                            GpuDisplayEvent::CursorMove { .. } => {
-                                if let Some(cli) = &client {
-                                    let _ = send_gpu_event(cli.as_fd(), &gpu_ev);
-                                }
-                                cached_cursor_pos = Some(gpu_ev);
-                            }
-                            GpuDisplayEvent::Disabled => {
-                                cached_scanout = None;
-                                if let Some(cli) = &client {
-                                    let _ = send_gpu_event(cli.as_fd(), &gpu_ev);
-                                }
-                            }
+                    let updates = std::mem::take(&mut *pending.lock());
+                    match updates.scanout.as_ref() {
+                        Some(GpuDisplayEvent::ScanoutMemfd { width, height, .. }) => {
+                            scanout_size = (*width, *height)
                         }
+                        Some(GpuDisplayEvent::ScanoutDmaBuf(sc)) => {
+                            scanout_size =
+                                sc.crop.map_or((sc.width, sc.height), |[_, _, w, h]| (w, h))
+                        }
+                        _ => {}
                     }
+                    outgoing.merge(updates);
                 }
                 _ => {}
+            }
+            let Some(cli) = client.as_ref() else { continue };
+            if outgoing.is_empty() || (blocked && !ev.event_set().contains(EventSet::OUT)) {
+                continue;
+            }
+            let result = outgoing.flush(&mut cache, |event| send_gpu_event(cli.as_fd(), event));
+            let waiting = match result {
+                Ok(()) => false,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+                Err(_) => {
+                    client = None;
+                    input.release_source(InputSource::Human);
+                    continue;
+                }
+            };
+            if waiting != blocked {
+                let mut interest = EventSet::IN;
+                if waiting {
+                    interest |= EventSet::OUT;
+                }
+                if epoll
+                    .ctl(
+                        ControlOperation::Modify,
+                        cli.as_raw_fd(),
+                        EpollEvent::new(interest, EPOLL_CLIENT),
+                    )
+                    .is_err()
+                {
+                    client = None;
+                    input.release_source(InputSource::Human);
+                }
+                blocked = waiting;
             }
         }
     }
@@ -591,6 +656,66 @@ mod tests {
     use crate::virtio::input::{VirtioInput, VirtioInputKind};
     use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 
+    #[test]
+    fn blocked_client_gets_latest_scanout_damage_and_cursor() {
+        use GpuDisplayEvent::*;
+        let mut pending = DisplayState::default();
+        let mut cache = DisplayState::default();
+        let damage = |x| {
+            Damage(DamageRect {
+                x,
+                y: 0,
+                width: 2,
+                height: 2,
+            })
+        };
+        pending.update(damage(999));
+        pending.update(ScanoutMemfd {
+            generation: 2,
+            fd: test_memfd(c"screen"),
+            width: 640,
+            height: 480,
+            stride: 2560,
+        });
+        pending.update(damage(1));
+        assert!(
+            pending
+                .flush(&mut cache, |_| Err(io::ErrorKind::WouldBlock.into()))
+                .is_err()
+        );
+        for x in 2..500 {
+            pending.update(damage(x));
+            pending.update(CursorMove {
+                x: x as i32,
+                y: 0,
+                visible: true,
+            });
+        }
+        let mut sent = 0;
+        pending
+            .flush(&mut cache, |ev| {
+                match sent {
+                    0 => assert!(matches!(ev, ScanoutMemfd { generation: 2, .. })),
+                    1 => assert!(matches!(
+                        ev,
+                        Damage(DamageRect {
+                            x: 1,
+                            width: 500,
+                            ..
+                        })
+                    )),
+                    2 => assert!(matches!(ev, CursorMove { x: 499, .. })),
+                    _ => panic!("unexpected extra packet"),
+                }
+                sent += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sent, 3);
+        assert!(pending.is_empty());
+        assert!(cache.scanout.is_some() && cache.position.is_some() && cache.damage.is_none());
+    }
+
     fn start_test_server(
         size: (u32, u32),
     ) -> (tempfile::TempDir, DisplayServer, GpuEventSink, OwnedFd) {
@@ -609,6 +734,45 @@ mod tests {
 
     fn test_memfd(name: &std::ffi::CStr) -> OwnedFd {
         memfd_create(name, MemfdFlags::CLOEXEC).expect("memfd_create")
+    }
+
+    #[test]
+    fn reconnect_replays_current_buffer_before_cursor_and_honors_disable() {
+        let (_tmp, server, sink, client) = start_test_server((640, 480));
+        sink(GpuDisplayEvent::ScanoutMemfd {
+            generation: 7,
+            fd: test_memfd(c"frame"),
+            width: 2,
+            height: 2,
+            stride: 8,
+        });
+        sink(GpuDisplayEvent::CursorMove {
+            x: 1,
+            y: 1,
+            visible: true,
+        });
+        for _ in 0..2 {
+            recv_server_msg(&client).unwrap().unwrap();
+        }
+        let next = connect_display_socket(&server.socket_path).unwrap();
+        assert!(matches!(
+            recv_server_msg(&next).unwrap().unwrap(),
+            GpuDisplayEvent::ScanoutMemfd { generation: 7, .. }
+        ));
+        assert!(matches!(
+            recv_server_msg(&next).unwrap().unwrap(),
+            GpuDisplayEvent::CursorMove { x: 1, y: 1, .. }
+        ));
+        sink(GpuDisplayEvent::Disabled);
+        assert!(matches!(
+            recv_server_msg(&next).unwrap().unwrap(),
+            GpuDisplayEvent::Disabled
+        ));
+        let last = connect_display_socket(&server.socket_path).unwrap();
+        assert!(matches!(
+            recv_server_msg(&last).unwrap().unwrap(),
+            GpuDisplayEvent::Disabled
+        ));
     }
 
     #[test]

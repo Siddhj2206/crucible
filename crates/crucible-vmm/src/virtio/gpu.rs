@@ -23,8 +23,8 @@ use crate::error::Result;
 use crate::kvm::{KvmSlotLease, KvmSlotManager};
 use crate::memory::DmaMemory;
 use crate::virtio::virgl::{
-    DmaBufPlane, RetiredFence, Transfer3dArgs, VirglBox, VirglRenderer, VirglResourceCreateArgs,
-    VirglResourceCreateBlobArgs,
+    DmaBufPlane, ExportedDmaBuf, RetiredFence, Transfer3dArgs, VirglBox, VirglRenderer,
+    VirglResourceCreateArgs, VirglResourceCreateBlobArgs,
 };
 use crate::virtio::{
     HostEventWake, QueueLimits, VIRTIO_DEVICE_GPU, VIRTIO_F_VERSION_1, ValidatedDesc, VirtQueue,
@@ -299,7 +299,44 @@ struct GpuResource2D {
     height: u32,
     format: u32,
     pixels: Vec<u8>,
+    // Linux can upload an ARGB cursor as an XRGB dumb buffer. Keep the
+    // fourth byte at transfer time, before normalizing the opaque scanout.
+    cursor_alpha: Option<Vec<u8>>,
     backing: Vec<(u64, u32)>,
+}
+
+impl GpuResource2D {
+    fn allocation_size(&self) -> usize {
+        self.pixels.len() + self.cursor_alpha.as_ref().map_or(0, Vec::len)
+    }
+
+    fn upload_row(&mut self, offset: usize, src: &[u8]) {
+        if let Some(alpha) = &mut self.cursor_alpha {
+            let index = if self.format == FORMAT_X8R8G8B8_UNORM {
+                0
+            } else {
+                3
+            };
+            for (a, pixel) in alpha[offset / 4..].iter_mut().zip(src.as_chunks::<4>().0) {
+                *a = pixel[index];
+            }
+        }
+        convert_row_to_rgba(
+            self.format,
+            src,
+            &mut self.pixels[offset..offset + src.len()],
+        );
+    }
+
+    fn cursor_pixels(&self) -> Vec<u8> {
+        let mut pixels = self.pixels.clone();
+        if let Some(alpha) = &self.cursor_alpha {
+            for (pixel, a) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
+                pixel[3] = *a;
+            }
+        }
+        pixels
+    }
 }
 
 struct SendIovecs(Box<[libc::iovec]>);
@@ -314,6 +351,60 @@ struct GpuResource3D {
     offset: u32,
     _iovecs: Option<SendIovecs>,
     mapped_blob: Option<KvmSlotLease>,
+}
+
+/// Export identity includes the blob layout, which can change without an
+/// unref. Cropping is presentation state and is recomputed on each flip.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ExportKey {
+    resource: u32,
+    width: u32,
+    height: u32,
+    fourcc: u32,
+    stride: u32,
+    offset: u32,
+}
+
+#[derive(Default)]
+struct ScanoutExports(Vec<(ExportKey, ExportedDmaBuf)>);
+
+impl ScanoutExports {
+    fn forget(&mut self, id: u32) {
+        self.0.retain(|(key, _)| key.resource != id);
+    }
+
+    fn acquire(
+        &mut self,
+        key: ExportKey,
+        export: impl FnOnce() -> Option<ExportedDmaBuf>,
+    ) -> Option<ExportedDmaBuf> {
+        // A guest can create many resources. Pin at most one rotating set.
+        const LIMIT: usize = 3;
+        let dma = if let Some(idx) = self.0.iter().position(|(k, _)| *k == key) {
+            self.0.remove(idx).1
+        } else {
+            self.forget(key.resource);
+            export()?
+        };
+        let planes = dma
+            .planes
+            .iter()
+            .map(|p| {
+                Some(DmaBufPlane {
+                    fd: p.fd.try_clone().ok()?,
+                    stride: p.stride,
+                    offset: p.offset,
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(planes) = planes {
+            if self.0.len() == LIMIT {
+                self.0.remove(0);
+            }
+            self.0.push((key, ExportedDmaBuf { planes, ..dma }));
+        }
+        Some(dma)
+    }
 }
 
 struct PendingFence {
@@ -355,6 +446,7 @@ pub struct VirtioGpu {
     scanout_resource_id: u32,
     scanout_rect: Option<DamageRect>,
     scanout_dmabuf_exported_id: Option<u32>,
+    exports: ScanoutExports,
     scanout_generation: u64,
     active_3d_scanout: Active3dScanout,
     scanout_memfd: Option<ScanoutMemfd>,
@@ -437,6 +529,7 @@ impl VirtioGpu {
             scanout_resource_id: 0,
             scanout_rect: None,
             scanout_dmabuf_exported_id: None,
+            exports: ScanoutExports::default(),
             scanout_generation: 0,
             active_3d_scanout,
             scanout_memfd: None,
@@ -552,7 +645,18 @@ impl VirtioGpu {
         } else {
             fw.saturating_mul(4)
         };
-        let Some(dma) = virgl.export_dmabuf(res_id, fw, fh, fourcc, stride, res.offset) else {
+        let key = ExportKey {
+            resource: res_id,
+            width: fw,
+            height: fh,
+            fourcc,
+            stride,
+            offset: res.offset,
+        };
+        let Some(dma) = self.exports.acquire(key, || {
+            virgl.export_dmabuf(res_id, fw, fh, fourcc, stride, res.offset)
+        }) else {
+            self.scanout_dmabuf_exported_id = None;
             return false;
         };
         let (cx, cy, cw, ch) = self.visible_scanout_rect(dma.width, dma.height);
@@ -581,25 +685,21 @@ impl VirtioGpu {
         reason = "scanout crop + dirty-rect memfd sync"
     )]
     fn sync_scanout_memfd(
-        &mut self,
+        slot: &mut Option<ScanoutMemfd>,
         scanout_w: u32,
         scanout_h: u32,
-        src_pixels: &[u8],
-        src_stride_px: u32,
+        src: &GpuResource2D,
         src_origin_x: u32,
         src_origin_y: u32,
         rect: DamageRect,
-    ) {
-        self.scanout_dmabuf_exported_id = None;
-        let is_new = self
-            .scanout_memfd
+    ) -> Option<GpuDisplayEvent> {
+        let src_pixels = &src.pixels;
+        let src_stride_px = src.width;
+        let is_new = slot
             .as_ref()
             .is_none_or(|m| m.width != scanout_w || m.height != scanout_h);
         if is_new {
-            let Some(memfd) = ScanoutMemfd::new(scanout_w, scanout_h) else {
-                return;
-            };
-            self.scanout_memfd = Some(memfd);
+            *slot = Some(ScanoutMemfd::new(scanout_w, scanout_h)?);
         }
         let copy_rect = if is_new {
             DamageRect {
@@ -611,7 +711,8 @@ impl VirtioGpu {
         } else {
             rect
         };
-        if let Some(memfd) = self.scanout_memfd.as_ref() {
+        let memfd = slot.as_ref()?;
+        {
             let (dst_stride, src_stride) = ((scanout_w as usize) * 4, (src_stride_px as usize) * 4);
             let copy_h = copy_rect.height.min(scanout_h.saturating_sub(copy_rect.y)) as usize;
             let row_bytes =
@@ -625,21 +726,18 @@ impl VirtioGpu {
                     memfd.write_at(d, &src_pixels[s..s + row_bytes]);
                 }
             }
-            if is_new {
-                if let Some(fd) = memfd.duplicate_fd() {
-                    let generation = self.next_scanout_gen();
-                    self.emit(GpuDisplayEvent::ScanoutMemfd {
-                        generation,
-                        fd,
-                        width: scanout_w,
-                        height: scanout_h,
-                        stride: scanout_w.saturating_mul(4),
-                    });
-                }
-            } else {
-                self.emit(GpuDisplayEvent::Damage(rect));
-            }
         }
+        Some(if is_new {
+            GpuDisplayEvent::ScanoutMemfd {
+                generation: 0,
+                fd: memfd.duplicate_fd()?,
+                width: scanout_w,
+                height: scanout_h,
+                stride: scanout_w * 4,
+            }
+        } else {
+            GpuDisplayEvent::Damage(rect)
+        })
     }
 
     fn translate_guest_iovecs(
@@ -771,8 +869,9 @@ impl VirtioGpu {
             CMD_RESOURCE_UNREF => {
                 let res_id: u32 = parse_body(body)?;
                 if let Some(old) = self.resources_2d.remove(&res_id) {
-                    self.total_resource_bytes =
-                        self.total_resource_bytes.saturating_sub(old.pixels.len());
+                    self.total_resource_bytes = self
+                        .total_resource_bytes
+                        .saturating_sub(old.allocation_size());
                 }
                 if self.resources_3d.contains_key(&res_id) {
                     *is_3d = true;
@@ -782,6 +881,7 @@ impl VirtioGpu {
                         virgl.resource_detach_iov(res_id);
                         virgl.resource_unref(res_id);
                     }
+                    self.exports.forget(res_id);
                     self.resources_3d.remove(&res_id);
                 }
                 if self.scanout_resource_id == res_id {
@@ -1044,11 +1144,21 @@ impl VirtioGpu {
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
             .ok_or(RESP_ERR_INVALID_PARAMETER)?;
-        let prev = self.resources_2d.get(&res_id).map_or(0, |r| r.pixels.len());
+        // VirtIO cursor resources are 64 by 64. Never allocate an extra
+        // plane for desktop-sized resources.
+        let cursor_x = (width, height) == (64, 64)
+            && matches!(
+                format,
+                FORMAT_B8G8R8X8_UNORM | FORMAT_R8G8B8X8_UNORM | FORMAT_X8R8G8B8_UNORM
+            );
+        let prev = self
+            .resources_2d
+            .get(&res_id)
+            .map_or(0, GpuResource2D::allocation_size);
         let next_total = self
             .total_resource_bytes
             .saturating_sub(prev)
-            .saturating_add(byte_len);
+            .saturating_add(byte_len + if cursor_x { byte_len / 4 } else { 0 });
         if next_total > MAX_TOTAL_GPU_RESOURCE_BYTES {
             return Err(RESP_ERR_UNSPEC);
         }
@@ -1065,6 +1175,7 @@ impl VirtioGpu {
                 height,
                 format,
                 pixels,
+                cursor_alpha: cursor_x.then(|| vec![0; byte_len / 4]),
                 backing: Vec::new(),
             },
         );
@@ -1144,10 +1255,26 @@ impl VirtioGpu {
                 *self.active_3d_scanout.lock() = None;
                 let (sx, sy, sw, sh) = self.visible_scanout_rect(res.width, res.height);
                 if let Some(rect) = clip_damage(r, sx, sy, sw, sh) {
-                    let (rw, pixels) = (res.width, res.pixels.clone());
-                    self.surface
-                        .publish_scanout_damage(sw, sh, &pixels, rw, sx, sy, rect);
-                    self.sync_scanout_memfd(sw, sh, &pixels, rw, sx, sy, rect);
+                    // Firmware flushes individual glyphs. Borrow only the damaged rows,
+                    // keeping the guest's resource in place even on a new scanout.
+                    self.surface.publish_scanout_damage(
+                        sw,
+                        sh,
+                        &res.pixels,
+                        res.width,
+                        sx,
+                        sy,
+                        rect,
+                    );
+                    self.scanout_dmabuf_exported_id = None;
+                    if let Some(mut event) =
+                        Self::sync_scanout_memfd(&mut self.scanout_memfd, sw, sh, res, sx, sy, rect)
+                    {
+                        if let GpuDisplayEvent::ScanoutMemfd { generation, .. } = &mut event {
+                            *generation = self.next_scanout_gen();
+                        }
+                        self.emit(event);
+                    }
                 }
             }
             return Ok(false);
@@ -1190,7 +1317,7 @@ impl VirtioGpu {
         } else if let Some((width, height, rgba)) = self
             .resources_2d
             .get(&res_id)
-            .map(|r| (r.width, r.height, r.pixels.clone()))
+            .map(|r| (r.width, r.height, r.cursor_pixels()))
             .or_else(|| self.virgl.as_ref().and_then(|v| v.get_cursor_rgba(res_id)))
         {
             self.cursor_visible = true;
@@ -1375,6 +1502,7 @@ impl VirtioDevice for VirtioGpu {
             v.reset();
         }
         self.resources_2d.clear();
+        self.exports = ScanoutExports::default();
         self.resources_3d.clear();
         self.pending_fences.clear();
         self.next_backend_fence = 1;
@@ -1586,11 +1714,7 @@ fn transfer_to_host_2d(res: &mut GpuResource2D, r: GpuRect, offset: u64, mem: &D
         if dst_off + row_bytes > res.pixels.len() {
             break;
         }
-        convert_row_to_rgba(
-            res.format,
-            &row_buf,
-            &mut res.pixels[dst_off..dst_off + row_bytes],
-        );
+        res.upload_row(dst_off, &row_buf);
     }
 }
 
@@ -1631,6 +1755,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn xrgb_cursor_preserves_guest_alpha_without_affecting_scanout() {
+        let surface = Arc::new(FrameSurface::new(64, 64));
+        let (mut gpu, _) = VirtioGpu::new_with_handle(64, 64, surface, None);
+        gpu.cmd_create_2d([1, FORMAT_B8G8R8X8_UNORM, 64, 64])
+            .unwrap();
+        let res = gpu.resources_2d.get_mut(&1).unwrap();
+        res.upload_row(256, &[0, 0, 0, 0, 1, 2, 3, 127, 0, 0, 0, 255]);
+        assert_eq!(
+            &res.cursor_pixels()[256..268],
+            &[0, 0, 0, 0, 3, 2, 1, 127, 0, 0, 0, 255]
+        );
+        assert_eq!(
+            &res.pixels[256..268],
+            &[0, 0, 0, 255, 3, 2, 1, 255, 0, 0, 0, 255]
+        );
+    }
+
+    #[test]
+    fn glyph_flush_updates_only_damaged_pixels_in_both_outputs() {
+        let surface = Arc::new(FrameSurface::new(4, 2));
+        let (mut gpu, _) = VirtioGpu::new_with_handle(4, 2, surface.clone(), None);
+        gpu.cmd_create_2d([1, FORMAT_R8G8B8X8_UNORM, 4, 2]).unwrap();
+        gpu.scanout_resource_id = 1;
+        let glyph = DamageRect {
+            x: 2,
+            y: 1,
+            width: 1,
+            height: 1,
+        };
+        gpu.cmd_flush(glyph, 1).unwrap();
+        let res = gpu.resources_2d.get_mut(&1).unwrap();
+        res.pixels.fill(42);
+        gpu.cmd_flush(glyph, 1).unwrap();
+        let mut expected = [0; 32];
+        expected[24..28].fill(42);
+        let mut actual = [0; 32];
+        gpu.scanout_memfd
+            .as_ref()
+            .unwrap()
+            .file
+            .read_exact_at(&mut actual, 0)
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(surface.snapshot_rgba().3, expected);
+    }
+
+    #[test]
     fn edid_1_4_has_valid_header_checksum_and_resolution() {
         let edid = generate_edid_1_4(1920, 1080);
         assert_eq!(
@@ -1641,6 +1812,54 @@ mod tests {
         let h_active = u32::from(edid[56]) | ((u32::from(edid[58] >> 4)) << 8);
         let v_active = u32::from(edid[59]) | ((u32::from(edid[61] >> 4)) << 8);
         assert_eq!((h_active, v_active), (1920, 1080));
+    }
+
+    #[test]
+    fn rotating_scanouts_export_once_per_layout_and_resource_lifetime() {
+        let mut pool = ScanoutExports::default();
+        let key = ExportKey {
+            resource: 1,
+            width: 640,
+            height: 480,
+            fourcc: DRM_FORMAT_XRGB8888,
+            stride: 2560,
+            offset: 0,
+        };
+        let count = std::cell::Cell::new(0);
+        let export = || {
+            count.set(count.get() + 1);
+            Some(ExportedDmaBuf {
+                width: 640,
+                height: 480,
+                fourcc: key.fourcc,
+                modifier: 0,
+                y0_top: true,
+                planes: vec![DmaBufPlane {
+                    fd: File::open("/dev/null").unwrap().into(),
+                    stride: 2560,
+                    offset: 0,
+                }],
+            })
+        };
+        for resource in [1, 2, 3, 1, 2, 3] {
+            pool.acquire(ExportKey { resource, ..key }, export).unwrap();
+        }
+        assert_eq!(count.get(), 3);
+        pool.acquire(
+            ExportKey {
+                stride: 4096,
+                ..key
+            },
+            export,
+        )
+        .unwrap();
+        pool.forget(2);
+        pool.acquire(ExportKey { resource: 2, ..key }, export)
+            .unwrap();
+        pool.acquire(ExportKey { resource: 4, ..key }, export)
+            .unwrap();
+        assert_eq!(count.get(), 6);
+        assert_eq!(pool.0.len(), 3);
     }
 
     #[test]

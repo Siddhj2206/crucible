@@ -42,6 +42,7 @@ const CRB_INTF_ID_HI_VAL: u32 = 0x0000_1014;
 const PTM_GET_CAPABILITY: u32 = 0x01;
 const PTM_INIT: u32 = 0x02;
 const PTM_SHUTDOWN: u32 = 0x03;
+const PTM_STOP: u32 = 0x0e;
 const PTM_SET_DATAFD: u32 = 0x10;
 const PTM_SET_BUFFERSIZE: u32 = 0x11;
 
@@ -65,8 +66,16 @@ impl SwtpmBackend {
                 ctrl_socket.display()
             ))
         })?;
+        let timeout = Some(std::time::Duration::from_secs(5));
+        ctrl.set_read_timeout(timeout)?;
+        ctrl.set_write_timeout(timeout)?;
         ctrl.write_all(&PTM_GET_CAPABILITY.to_be_bytes())?;
         ctrl.read_exact(&mut [0u8; 8])?;
+
+        // swtpm survives a guest reset. It rejects buffer negotiation while the
+        // previous TPM instance is still initialized. STOP keeps the helper alive.
+        ctrl.write_all(&PTM_STOP.to_be_bytes())?;
+        check_ptm_res(&mut ctrl, "PTM_STOP", 4)?;
 
         let (data_host, data_swtpm) = UnixStream::pair()?;
         send_cmd_with_fd(&ctrl, PTM_SET_DATAFD, &data_swtpm)?;
@@ -143,13 +152,15 @@ fn ptm_cmd(ctrl: &mut UnixStream, cmd: u32, arg: u32) -> io::Result<()> {
 
 fn check_ptm_res(ctrl: &mut UnixStream, name: &str, resp_len: usize) -> Result<()> {
     let mut buf = [0u8; 16];
-    ctrl.read_exact(&mut buf[..resp_len])?;
+    // A failure response contains only the result word.
+    ctrl.read_exact(&mut buf[..4])?;
     let res = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
     if res != 0 {
         return Err(VmmError::Config(format!(
             "swtpm {name} failed with status {res:#x}"
         )));
     }
+    ctrl.read_exact(&mut buf[4..resp_len])?;
     Ok(())
 }
 
@@ -346,6 +357,17 @@ impl TpmCrb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_ptm_error_does_not_require_success_payload() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        server.write_all(&10u32.to_be_bytes()).unwrap();
+        let err = check_ptm_res(&mut client, "PTM_SET_BUFFERSIZE", 16).unwrap_err();
+        assert!(err.to_string().contains("0xa"), "{err}");
+    }
 
     struct MockTpmBackend;
     impl TpmBackend for MockTpmBackend {

@@ -685,6 +685,9 @@ pub fn vmm_control_command(sock: &Path, cmd: &str, timeout: Duration) -> std::io
             "vmm control socket closed",
         ));
     }
+    if let Some(message) = resp.trim().strip_prefix("err ") {
+        return Err(std::io::Error::other(message.to_owned()));
+    }
     Ok(resp.trim().to_owned())
 }
 
@@ -710,6 +713,7 @@ pub fn is_vm_running(runtime: &RuntimePaths) -> bool {
 /// process).
 pub fn stop_running_vm(runtime: &RuntimePaths, force: bool) -> Result<()> {
     let Some(state) = RuntimeState::load(runtime)? else {
+        let _lock = VmLifecycleLock::try_acquire("vm", runtime)?;
         cleanup_runtime_files(runtime);
         return Ok(());
     };
@@ -763,19 +767,25 @@ pub fn stop_running_vm(runtime: &RuntimePaths, force: bool) -> Result<()> {
                 let _ = vmm_control_command(&runtime.vmm_socket(), "quit", Duration::from_secs(2));
             }
         }
-        // Wait for the detached supervisor/vmm-worker to finish shutting down and release
-        // `vm.lock` so a chained `crucible stop --force && crucible rm` never races the lock.
-        let quit_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < quit_deadline {
-            let vmm_alive = runtime.vmm_socket().exists()
-                && vmm_control_command(&runtime.vmm_socket(), "ping", Duration::from_millis(200))
-                    .is_ok();
-            let lock_free = VmLifecycleLock::try_acquire("vm", runtime).is_ok();
-            if !vmm_alive && lock_free {
-                break;
+    }
+
+    // A worker may exit before the supervisor finishes teardown. Never unlink
+    // another process's sockets or manifest, even when a control call timed out.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let _lock = loop {
+        match VmLifecycleLock::try_acquire(&state.vm_name, runtime) {
+            Ok(lock) => break lock,
+            Err(Error::VmState { .. }) if Instant::now() < deadline => {
+                crate::guest::wait_timerfd(Duration::from_millis(50))
             }
-            crate::guest::wait_timerfd(Duration::from_millis(50));
+            Err(err) => return Err(err),
         }
+    };
+    if is_vm_running(runtime) {
+        return Err(Error::Timeout(format!(
+            "{} is still running",
+            state.vm_name
+        )));
     }
 
     for helper in state.helpers() {
@@ -1258,6 +1268,25 @@ fn drain_fd(fd: i32) {
 mod tests {
     use super::*;
     use crate::paths::StorageLayout;
+
+    #[test]
+    fn rejected_control_commands_are_not_successes() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("vmm.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut line = [0; 6];
+            client.read_exact(&mut line).unwrap();
+            assert_eq!(&line, b"pause\n");
+            client.write_all(b"err pause failed\n").unwrap();
+        });
+        let error = vmm_control_command(&path, "pause", Duration::from_secs(2)).unwrap_err();
+        assert_eq!(error.to_string(), "pause failed");
+        server.join().unwrap();
+    }
 
     #[test]
     fn wait_for_path_detects_helper_socket_creation_without_polling() {

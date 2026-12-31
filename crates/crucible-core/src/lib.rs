@@ -35,8 +35,9 @@ pub use display::{
 };
 pub use error::{Error, Result};
 pub use guest::{
-    GuestExecOutput, GuestExecStatus, ScreenshotInfo, VmStatus, build_ssh_remote_command,
-    exec_in_guest, exec_via_ssh, query_vm_status, validate_ssh_user,
+    GuestExecOutput, GuestExecStatus, ScreenshotInfo, VmSession, VmStatus,
+    build_ssh_remote_command, exec_in_guest, exec_via_ssh, query_vm_session, query_vm_status,
+    validate_ssh_user,
 };
 pub use guestd::{
     CRUCIBLE_GUESTD_PORT, GuestdClient, GuestdRequest, GuestdResponse, derive_vsock_cid,

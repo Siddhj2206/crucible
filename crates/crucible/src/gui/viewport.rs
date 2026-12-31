@@ -4,6 +4,7 @@
 //! `zwp_pointer_constraints_v1`, `axis_value120`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use crucible_core::{DisplayCommand, DisplayDmaBuf, DisplayEvent, DisplaySession, StorageLayout};
 use triton_engine::{
@@ -17,14 +18,23 @@ const KEY_LEFTALT: u32 = 56;
 const KEY_RIGHTCTRL: u32 = 97;
 const KEY_RIGHTALT: u32 = 100;
 
-/// Pending GPU texture mutation staged on the GUI thread and applied inside
-/// `DesktopApp::sync_images`.
-#[derive(Debug)]
-enum PendingFrame {
-    None,
-    DmaBuf(DmaBufData),
-    DamageDmaBuf,
-    Rgba(ImageData),
+/// One outstanding wake per stream, even with a hidden or slow surface.
+/// Dropping a superseded binding releases its descriptors on the producer.
+#[derive(Default, Clone)]
+struct FrameSlot(Arc<Mutex<Option<DisplayEvent>>>);
+
+impl FrameSlot {
+    fn publish(&self, event: DisplayEvent) -> bool {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(event, DisplayEvent::DamageDmaBuf { .. }) && slot.is_some() {
+            return false;
+        }
+        slot.replace(event).is_none()
+    }
+
+    fn take(&self) -> Option<DisplayEvent> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
 }
 
 /// Pending hardware cursor texture mutation staged on the GUI thread.
@@ -56,7 +66,7 @@ pub struct VmViewport {
     pub is_dmabuf: bool,
     pub resolution: Option<(u32, u32)>,
     pub image_id: Option<ImageId>,
-    pending: PendingFrame,
+    pending: FrameSlot,
     cursor_image_id: Option<ImageId>,
     cursor_size: (u32, u32),
     cursor_hot: (i32, i32),
@@ -226,10 +236,10 @@ impl ViewportManager {
         self.static_frames.insert(vm.into(), (id, res, is_dmabuf));
     }
 
-    /// Reconcile active D-Bus display sessions against the latest VM inventory.
+    /// Reconcile active native display sessions against the latest VM inventory.
     ///
     /// Attaches only to running non-headless VMs launched with `embedded_display`
-    /// (`-display dbus,p2p=on`), and tears down sessions for VMs that stopped.
+    /// over `display.sock`, and tears down sessions for VMs that stopped.
     /// Returns whether an active Wayland grab must be released.
     pub fn sync_running_vms(
         &mut self,
@@ -299,7 +309,20 @@ impl ViewportManager {
             }
             let vm_name = name.to_owned();
             let tx_clone = tx.clone();
+            let pending = FrameSlot::default();
+            let producer = pending.clone();
             let callback = move |event| {
+                if matches!(
+                    event,
+                    DisplayEvent::ScanoutDmaBuf(_)
+                        | DisplayEvent::DamageDmaBuf { .. }
+                        | DisplayEvent::RgbaReady
+                ) {
+                    if producer.publish(event) {
+                        let _ = tx_clone.send(GuiEvent::FrameReady);
+                    }
+                    return;
+                }
                 let _ = tx_clone.send(GuiEvent::Display {
                     vm: vm_name.clone(),
                     event,
@@ -318,7 +341,7 @@ impl ViewportManager {
                             is_dmabuf: false,
                             resolution: None,
                             image_id: None,
-                            pending: PendingFrame::None,
+                            pending,
                             cursor_image_id: None,
                             cursor_size: (0, 0),
                             cursor_hot: (0, 0),
@@ -331,7 +354,7 @@ impl ViewportManager {
                     outcome.dirty = true;
                 }
                 Err(err) => {
-                    tracing::debug!(vm = name, %err, "could not attach D-Bus display session");
+                    tracing::debug!(vm = name, %err, "could not attach native display session");
                 }
             }
         }
@@ -339,7 +362,7 @@ impl ViewportManager {
         outcome
     }
 
-    /// Process a [`DisplayEvent`] arriving from a background D-Bus display thread.
+    /// Process a [`DisplayEvent`] arriving from a background native display thread.
     pub fn on_display_event(&mut self, vm: &str, event: DisplayEvent) -> ViewportSyncOutcome {
         let Some(vp) = self.sessions.get_mut(vm) else {
             return ViewportSyncOutcome::default();
@@ -362,47 +385,12 @@ impl ViewportManager {
                     release_grab: false,
                 }
             }
-            DisplayEvent::ScanoutDmaBuf(buf) => {
-                if let Some(dmabuf) = convert_dmabuf(buf) {
-                    let res = dmabuf.visible_dimensions();
-                    vp.connected = true;
-                    vp.is_dmabuf = true;
-                    vp.resolution = Some(res);
-                    vp.pending = PendingFrame::DmaBuf(dmabuf);
-                    ViewportSyncOutcome {
-                        dirty: true,
-                        release_grab: false,
-                    }
-                } else {
-                    ViewportSyncOutcome::default()
-                }
-            }
-            DisplayEvent::DamageDmaBuf { .. } => {
-                if matches!(vp.pending, PendingFrame::None) {
-                    vp.pending = PendingFrame::DamageDmaBuf;
-                }
-                ViewportSyncOutcome {
-                    dirty: true,
-                    release_grab: false,
-                }
-            }
-            DisplayEvent::RgbaReady => {
-                let Some(frame) = vp.session.take_latest_rgba() else {
-                    return ViewportSyncOutcome::default();
-                };
-                if let Some(img) = ImageData::from_rgba(frame.width, frame.height, frame.rgba) {
-                    vp.connected = true;
-                    vp.is_dmabuf = false;
-                    vp.resolution = Some((frame.width, frame.height));
-                    vp.pending = PendingFrame::Rgba(img);
-                    ViewportSyncOutcome {
-                        dirty: true,
-                        release_grab: false,
-                    }
-                } else {
-                    ViewportSyncOutcome::default()
-                }
-            }
+            DisplayEvent::ScanoutDmaBuf(_)
+            | DisplayEvent::DamageDmaBuf { .. }
+            | DisplayEvent::RgbaReady => ViewportSyncOutcome {
+                dirty: vp.pending.publish(event),
+                release_grab: false,
+            },
             DisplayEvent::CursorDefine {
                 width,
                 height,
@@ -464,36 +452,54 @@ impl ViewportManager {
         }
     }
 
-    /// Flush staged zero-copy DMA-BUF imports, in-place damage revisions, and
-    /// 2D RGBA uploads into `triton-engine`'s [`ImageStore`].
-    pub fn sync_images(&mut self, images: &mut ImageStore) {
+    pub fn remove_images(&mut self, images: &mut ImageStore) {
         for id in self.pending_removals.drain(..) {
             images.remove(id);
         }
+    }
+
+    pub fn sync_images(&mut self, images: &mut ImageStore) {
         for vp in self.sessions.values_mut() {
-            match std::mem::replace(&mut vp.pending, PendingFrame::None) {
-                PendingFrame::None => {}
-                PendingFrame::DmaBuf(dmabuf) => match vp.image_id {
-                    Some(id) => {
-                        images.update_dmabuf(id, dmabuf);
+            match vp.pending.take() {
+                Some(DisplayEvent::ScanoutDmaBuf(buf)) => {
+                    if let Some(dmabuf) = convert_dmabuf(buf) {
+                        vp.connected = true;
+                        vp.is_dmabuf = true;
+                        vp.resolution = Some(dmabuf.visible_dimensions());
+                        match vp.image_id {
+                            Some(id) => {
+                                images.update_dmabuf(id, dmabuf);
+                            }
+                            None => {
+                                vp.image_id = Some(images.insert_dmabuf(dmabuf));
+                            }
+                        }
                     }
-                    None => {
-                        vp.image_id = Some(images.insert_dmabuf(dmabuf));
-                    }
-                },
-                PendingFrame::DamageDmaBuf => {
+                }
+                Some(DisplayEvent::DamageDmaBuf { .. }) => {
                     if let Some(id) = vp.image_id {
                         images.mark_updated(id);
                     }
                 }
-                PendingFrame::Rgba(data) => match vp.image_id {
-                    Some(id) => {
-                        images.update(id, data);
+                Some(DisplayEvent::RgbaReady) => {
+                    if let Some(frame) = vp.session.take_latest_rgba()
+                        && let Some(data) =
+                            ImageData::from_rgba(frame.width, frame.height, frame.rgba)
+                    {
+                        vp.connected = true;
+                        vp.is_dmabuf = false;
+                        vp.resolution = Some((frame.width, frame.height));
+                        match vp.image_id {
+                            Some(id) => {
+                                images.update(id, data);
+                            }
+                            None => {
+                                vp.image_id = Some(images.insert(data));
+                            }
+                        }
                     }
-                    None => {
-                        vp.image_id = Some(images.insert(data));
-                    }
-                },
+                }
+                _ => {}
             }
             match std::mem::replace(&mut vp.pending_cursor, PendingCursor::None) {
                 PendingCursor::None => {}
@@ -813,10 +819,18 @@ fn convert_dmabuf(buf: DisplayDmaBuf) -> Option<DmaBufData> {
             stride: p.stride,
         })
         .collect();
+    // A VirtIO primary scanout is an opaque desktop. Some renderers export
+    // alpha-capable storage even though only RGB is defined for presentation.
+    // The separate guest cursor retains its alpha channel.
+    let fourcc = match &buf.fourcc.to_le_bytes() {
+        b"AB24" => u32::from_le_bytes(*b"XB24"),
+        b"AR24" => u32::from_le_bytes(*b"XR24"),
+        _ => buf.fourcc,
+    };
     let mut data = DmaBufData::new(
         buf.width,
         buf.height,
-        buf.fourcc,
+        fourcc,
         buf.modifier,
         buf.y0_top,
         planes,
@@ -885,5 +899,117 @@ mod tests {
             map_viewport_to_guest((100.0, 50.0), rect, (1920, 1080), DisplayScaleMode::Fill)
                 .unwrap();
         assert_eq!(fill_top, (0, 0));
+    }
+}
+
+#[test]
+fn frame_wake_is_bounded_and_damage_preserves_the_binding() {
+    let frames = FrameSlot::default();
+    assert!(frames.publish(DisplayEvent::RgbaReady));
+    for width in 1..100 {
+        assert!(!frames.publish(DisplayEvent::ScanoutDmaBuf(DisplayDmaBuf {
+            width,
+            height: 1,
+            crop: None,
+            fourcc: 1,
+            modifier: 0,
+            y0_top: true,
+            planes: vec![]
+        })));
+    }
+    assert!(!frames.publish(DisplayEvent::DamageDmaBuf {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1
+    }));
+    assert!(matches!(frames.take(),Some(DisplayEvent::ScanoutDmaBuf(buf)) if buf.width==99));
+    assert!(frames.publish(DisplayEvent::RgbaReady));
+}
+
+/// Run against a disposable accelerated guest with CRUCIBLE_TEST_DISPLAY
+/// pointing to display.sock. Exercises the real fd transfer, fences and EGL
+/// texture path, including a guest modeset. No compositor or guest agent needed.
+#[test]
+#[ignore = "requires a running disposable accelerated VM and hardware EGL"]
+fn accelerated_display_roundtrip() {
+    use std::time::{Duration, Instant};
+    use triton_engine::{HeadlessRenderer, HeadlessSession, ImageStyle, image};
+    let path = std::path::PathBuf::from(std::env::var_os("CRUCIBLE_TEST_DISPLAY").unwrap());
+    let mut renderer = HeadlessRenderer::new().unwrap();
+    let mut scene = HeadlessSession::<()>::new((960., 540.), 1.);
+    let slot = FrameSlot::default();
+    let producer = slot.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let display = DisplaySession::connect(path, move |event| {
+        if matches!(
+            event,
+            DisplayEvent::ScanoutDmaBuf(_) | DisplayEvent::DamageDmaBuf { .. }
+        ) && producer.publish(event)
+        {
+            let _ = tx.send(());
+        }
+    })
+    .unwrap();
+    let mut current = None;
+    for (width, height) in [(2880, 1733), (1920, 1080)] {
+        display.send(DisplayCommand::Resize { width, height });
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut frames = 0;
+        let mut size = None;
+        let mut colorful = false;
+        while Instant::now() < deadline {
+            if rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_err()
+            {
+                break;
+            }
+            match slot.take() {
+                Some(DisplayEvent::ScanoutDmaBuf(buf)) => {
+                    let data = convert_dmabuf(buf).unwrap();
+                    size = Some(data.visible_dimensions());
+                    if let Some(id) = current {
+                        scene.images_mut().update_dmabuf(id, data);
+                    } else {
+                        current = Some(scene.images_mut().insert_dmabuf(data));
+                    }
+                }
+                Some(DisplayEvent::DamageDmaBuf { .. }) => {
+                    if let Some(id) = current {
+                        scene.images_mut().mark_updated(id);
+                    }
+                }
+                _ => continue,
+            }
+            let Some(id) = current else { continue };
+            scene.render(|_| image(id, ImageStyle::default()).w_full().h_full());
+            let (_, _, rgba) = renderer.render_rgba(&mut scene).unwrap();
+            frames += 1;
+            if size == Some((width, height))
+                && rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|px| px[0].abs_diff(px[2]) > 20)
+                    .count()
+                    > 10000
+            {
+                colorful = true;
+                if frames >= 4 {
+                    break;
+                }
+            }
+        }
+        eprintln!("received {frames} frames, size {size:?}, colorful {colorful}");
+        assert!(colorful);
+        if let Some(dir) = std::env::var_os("CRUCIBLE_TEST_CAPTURE") {
+            renderer
+                .snap_png(
+                    &mut scene,
+                    std::path::PathBuf::from(dir).join(format!("triton-{width}.png")),
+                )
+                .unwrap();
+        }
     }
 }

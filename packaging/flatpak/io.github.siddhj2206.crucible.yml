@@ -197,6 +197,7 @@ modules:
       - install -Dm755 target/release/crucible /app/bin/crucible
       - install -Dm755 target/release/crucible-guestd /app/libexec/crucible-guestd
       - install -Dm644 packaging/flatpak/io.github.siddhj2206.crucible.desktop /app/share/applications/io.github.siddhj2206.crucible.desktop
+      - install -Dm644 packaging/flatpak/io.github.siddhj2206.crucible.service /app/share/dbus-1/services/io.github.siddhj2206.crucible.service
       - install -Dm644 packaging/flatpak/io.github.siddhj2206.crucible.metainfo.xml /app/share/metainfo/io.github.siddhj2206.crucible.metainfo.xml
       - install -Dm644 packaging/flatpak/io.github.siddhj2206.crucible.svg /app/share/icons/hicolor/scalable/apps/io.github.siddhj2206.crucible.svg
     sources:
@@ -209,4 +210,5 @@ modules:
           - flatpak-repo
           - dist-out
           - dev/lib
+          - .cargo
           - .git

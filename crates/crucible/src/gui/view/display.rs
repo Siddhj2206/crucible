@@ -1,11 +1,4 @@
-//! Edge-to-edge VM Display workspace (Libadwaita GNOME Boxes `libmks` / UTM style).
-//!
-//! Composes [`triton_kit::NavigationView`] (automatic Back button, `Alt+Left` /
-//! mouse-back navigation, directional spring transition, true-centered
-//! `HeaderBar`, and `ToolbarStyle::FloatingHud` + `FullscreenChrome::AutoHide`
-//! in fullscreen) with engine-anchored popover menus and `Material::Glass`
-//! [`triton_kit::Tooltip`]s.
-
+//! Guest viewport, serial output and a single anchored machine menu.
 use triton_design::color::Scheme;
 use triton_design::icon::{Icon, IconStyle};
 use triton_design::shape::{Density, SIZE, SPACE};
@@ -15,27 +8,26 @@ use triton_engine::{
     image, row, text,
 };
 use triton_kit::{
-    Button, ButtonSize, ButtonTone, ConsoleView, FullscreenChrome, IconButton, Menu,
-    NavigationView, Orientation, PillStatus, StatusPage, StatusTone, TagSize, Theme, ToolbarStyle,
-    Tooltip, button, console_view, divider, icon_button, keycap, loading_state, navigation_view,
-    status_page, tag, with_popover_menu, with_tooltip,
+    Button, ButtonSize, ButtonTone, ConsoleView, FullscreenChrome, IconButton, Menu, MenuEntry,
+    MenuItem, NavigationView, Orientation, PillStatus, StatusPage, StatusTone, TagSize, Theme,
+    ToolbarStyle, Tooltip, button, console_view, divider, icon_button, keycap, loading_state,
+    navigation_view, status_page, tag, with_popover_menu, with_tooltip,
 };
 
 use super::dialogs::{
-    build_checkpoints_menu_entries, build_display_menu_entries, build_power_menu_entries,
-    build_send_keys_menu_entries,
+    build_display_menu_entries, build_power_menu_entries, build_send_keys_menu_entries,
 };
 use super::{
-    checkpoints_menu_trigger_key, display_menu_trigger_key, format_gib, power_menu_trigger_key,
-    send_keys_trigger_key, serial_console_key, viewport_surface_key, vm_mode_icon, vm_mode_label,
+    format_gib, serial_console_key, viewport_surface_key, vm_mode_icon, vm_mode_label,
     vm_status_badge,
 };
 use crate::gui::state::{ActiveMenu, CrucibleApp, Msg, PrefsTab};
 use crate::gui::viewport::DisplayScaleMode;
 use crate::gui::watcher::VmSnapshot;
 
-/// Collapsible serial console drawer height in logical px.
-const SERIAL_DRAWER_HEIGHT: f32 = 220.0;
+fn serial_height(height: f32, window: u32) -> f32 {
+    height.clamp(120., (window as f32 - 140.).max(120.))
+}
 
 pub(super) fn build_vm_display_page(
     app: &CrucibleApp,
@@ -56,13 +48,34 @@ pub(super) fn build_vm_display_page(
         .child(build_display_canvas(app, vm, theme, ctx));
 
     if app.serial_open {
+        let height = ctx.logical_size.1;
+        let handle = box_()
+            .id(NodeKey::named("serial-resize"))
+            .w_full()
+            .h(24.)
+            .flex_shrink(0.)
+            .cursor(triton_engine::ui::CursorShape::NsResize)
+            .items_center()
+            .justify_center()
+            .bg(theme.scheme.surface_container_low)
+            .child(
+                box_()
+                    .w(44.)
+                    .h(4.)
+                    .rounded(2.)
+                    .bg(theme.scheme.on_surface_variant),
+            )
+            .on_drag_gesture(move |event| {
+                Some(Msg::ResizeSerial(serial_height(
+                    height as f32 - event.pos.1 - 12.,
+                    height,
+                )))
+            });
         content = content
             .child(divider(Orientation::Horizontal, theme))
+            .child(handle)
             .child(build_serial_drawer(app, vm, theme, ctx));
     }
-
-    let is_fullscreen = app.fullscreen || ctx.window_fullscreen;
-    let bar_pinned = app.active_menu.is_some() || app.prefs_dialog.is_some();
 
     let mut nav = NavigationView::new(
         NodeKey::named("crucible-nav-view"),
@@ -74,16 +87,8 @@ pub(super) fn build_vm_display_page(
     .density(Density::Compact)
     .pop_on_escape(false)
     .show_window_controls(true)
-    .toolbar_style(if is_fullscreen {
-        ToolbarStyle::FloatingHud
-    } else {
-        ToolbarStyle::Flat
-    })
-    .fullscreen_chrome(if bar_pinned {
-        FullscreenChrome::AlwaysShow
-    } else {
-        FullscreenChrome::AutoHide
-    });
+    .toolbar_style(ToolbarStyle::Flat)
+    .fullscreen_chrome(FullscreenChrome::AlwaysShow);
 
     // Leading status & input-grab indicators (after NavigationView's automatic Back button).
     if vm.status.state != "running" {
@@ -96,13 +101,27 @@ pub(super) fn build_vm_display_page(
         };
         nav = nav.header_start(tag(label, None, tone, TagSize::S, theme));
     }
-    if is_active && vm.status.ephemeral {
+    if is_active && vm.status.ephemeral && !grabbed && !vm.graphics_error {
         nav = nav.header_start(tag(
             "Ephemeral",
             None,
             PillStatus::Neutral,
             TagSize::S,
             theme,
+        ));
+    }
+    if vm.graphics_error && !grabbed {
+        let name = vm.config.name.clone();
+        nav = nav.header_start(button(
+            theme,
+            ctx.widgets(),
+            Button::new("graphics-warning", "Graphics error")
+                .tone(ButtonTone::Tonal)
+                .size(ButtonSize::S)
+                .on_click(move || Msg::OpenPrefs {
+                    vm: name.clone(),
+                    tab: PrefsTab::Session,
+                }),
         ));
     }
     if grabbed {
@@ -123,197 +142,121 @@ pub(super) fn build_vm_display_page(
         );
     }
 
-    // Trailing icon toolbar with engine-anchored popovers and Glass tooltips.
-    if has_display {
-        let fs_key = NodeKey::named("display-fullscreen-toggle");
-        nav = nav.header_end(with_tooltip(
-            icon_button(
-                theme,
-                ctx.widgets(),
-                IconButton::new(
-                    fs_key,
-                    if is_fullscreen {
-                        Icon::CloseFullscreen
-                    } else {
-                        Icon::OpenInFull
-                    },
-                )
-                .toggled(is_fullscreen)
-                .tone(ButtonTone::Text)
-                .size(ButtonSize::S)
-                .on_click(|| Msg::ToggleFullscreen),
-            ),
-            fs_key,
-            Tooltip::new(if is_fullscreen {
-                "Exit fullscreen"
-            } else {
-                "Fullscreen"
-            })
-            .placement(OverlayPlacement::BottomCenter),
-            theme,
-            ctx,
-        ));
-
-        let display_open = app.active_menu == Some(ActiveMenu::Display);
-        let display_btn = with_popover_menu(
-            with_tooltip(
-                icon_button(
-                    theme,
-                    ctx.widgets(),
-                    IconButton::new(display_menu_trigger_key(), Icon::Monitor)
-                        .toggled(display_open)
-                        .tone(ButtonTone::Text)
-                        .size(ButtonSize::S)
-                        .on_click(|| Msg::ToggleMenu(ActiveMenu::Display)),
-                ),
-                display_menu_trigger_key(),
-                Tooltip::new("Display & scaling").placement(OverlayPlacement::BottomCenter),
-                theme,
-                ctx,
-            ),
-            display_open,
-            OverlayPlacement::BottomEnd,
-            Menu {
-                key: NodeKey::named("menu-display"),
-                width: 252.0,
-                entries: build_display_menu_entries(app, vm),
-            },
-            || Msg::CloseMenu,
-            theme,
-        );
-        nav = nav.header_end(display_btn);
-
-        let keys_open = app.active_menu == Some(ActiveMenu::SendKeys);
-        let keys_btn = with_popover_menu(
-            with_tooltip(
-                icon_button(
-                    theme,
-                    ctx.widgets(),
-                    IconButton::new(send_keys_trigger_key(), Icon::Keyboard)
-                        .toggled(keys_open)
-                        .tone(ButtonTone::Text)
-                        .size(ButtonSize::S)
-                        .on_click(|| Msg::ToggleMenu(ActiveMenu::SendKeys)),
-                ),
-                send_keys_trigger_key(),
-                Tooltip::new("Send key combination").placement(OverlayPlacement::BottomCenter),
-                theme,
-                ctx,
-            ),
-            keys_open,
-            OverlayPlacement::BottomEnd,
-            Menu {
-                key: NodeKey::named("menu-send-keys"),
-                width: 232.0,
-                entries: build_send_keys_menu_entries(),
-            },
-            || Msg::CloseMenu,
-            theme,
-        );
-        nav = nav.header_end(keys_btn);
-    }
-
-    if is_active && vm.cua_ready {
-        let cp_open = app.active_menu == Some(ActiveMenu::Checkpoints);
-        let cp_btn = with_popover_menu(
-            with_tooltip(
-                icon_button(
-                    theme,
-                    ctx.widgets(),
-                    IconButton::new(checkpoints_menu_trigger_key(), Icon::Sync)
-                        .toggled(cp_open)
-                        .tone(ButtonTone::Text)
-                        .size(ButtonSize::S)
-                        .on_click(|| Msg::ToggleMenu(ActiveMenu::Checkpoints)),
-                ),
-                checkpoints_menu_trigger_key(),
-                Tooltip::new("Checkpoints & CUA").placement(OverlayPlacement::BottomCenter),
-                theme,
-                ctx,
-            ),
-            cp_open,
-            OverlayPlacement::BottomEnd,
-            Menu {
-                key: NodeKey::named("menu-checkpoints"),
-                width: 256.0,
-                entries: build_checkpoints_menu_entries(vm),
-            },
-            || Msg::CloseMenu,
-            theme,
-        );
-        nav = nav.header_end(cp_btn);
-    }
-
-    let serial_key = NodeKey::named("display-serial-toggle");
-    nav = nav.header_end(with_tooltip(
-        icon_button(
-            theme,
-            ctx.widgets(),
-            IconButton::new(serial_key, Icon::Terminal)
-                .toggled(app.serial_open)
-                .tone(ButtonTone::Text)
-                .size(ButtonSize::S)
-                .on_click(|| Msg::ToggleSerialDrawer),
-        ),
-        serial_key,
-        Tooltip::new("Serial console").placement(OverlayPlacement::BottomCenter),
+    let key = NodeKey::named("machine-menu-trigger");
+    let open = app.active_menu.is_some();
+    let trigger = icon_button(
+        theme,
+        ctx.widgets(),
+        IconButton::new(key, Icon::MoreHoriz)
+            .toggled(open)
+            .tone(ButtonTone::Text)
+            .size(ButtonSize::S)
+            .on_click(|| Msg::ToggleMenu(ActiveMenu::Machine)),
+    );
+    let trigger = with_tooltip(
+        trigger,
+        key,
+        Tooltip::new("Machine controls").placement(OverlayPlacement::BottomEnd),
         theme,
         ctx,
-    ));
-
-    let power_open = app.active_menu == Some(ActiveMenu::Power);
-    let power_btn = with_popover_menu(
-        with_tooltip(
-            icon_button(
-                theme,
-                ctx.widgets(),
-                IconButton::new(power_menu_trigger_key(), Icon::PowerSettingsNew)
-                    .toggled(power_open)
-                    .tone(ButtonTone::Text)
-                    .size(ButtonSize::S)
-                    .on_click(|| Msg::ToggleMenu(ActiveMenu::Power)),
-            ),
-            power_menu_trigger_key(),
-            Tooltip::new("Power & lifecycle").placement(OverlayPlacement::BottomCenter),
-            theme,
-            ctx,
-        ),
-        power_open,
-        OverlayPlacement::BottomEnd,
-        Menu {
-            key: NodeKey::named("menu-power"),
-            width: 232.0,
-            entries: build_power_menu_entries(vm),
+    );
+    let menu = Menu {
+        key: NodeKey::named("machine-menu"),
+        width: 248.,
+        entries: if open {
+            machine_menu(app, vm, has_display)
+        } else {
+            Vec::new()
         },
+    };
+    nav = nav.header_end(with_popover_menu(
+        trigger,
+        open,
+        OverlayPlacement::BottomEnd,
+        menu,
         || Msg::CloseMenu,
         theme,
-    );
-    nav = nav.header_end(power_btn);
-
-    let prefs_vm = vm.config.name.clone();
-    let prefs_key = NodeKey::named("display-prefs-open");
-    nav = nav.header_end(with_tooltip(
-        icon_button(
-            theme,
-            ctx.widgets(),
-            IconButton::new(prefs_key, Icon::Settings)
-                .toggled(app.prefs_dialog.is_some())
-                .tone(ButtonTone::Text)
-                .size(ButtonSize::S)
-                .on_click(move || Msg::OpenPrefs {
-                    vm: prefs_vm.clone(),
-                    tab: PrefsTab::Resources,
-                }),
-        ),
-        prefs_key,
-        Tooltip::new("VM Preferences")
-            .shortcut("Ctrl+,")
-            .placement(OverlayPlacement::BottomCenter),
-        theme,
-        ctx,
     ));
-
     navigation_view(theme, ctx, nav)
+}
+
+fn machine_menu(app: &CrucibleApp, vm: &VmSnapshot, has_display: bool) -> Vec<MenuEntry<Msg>> {
+    let item = |label: &'static str, glyph: Icon, msg: Msg| {
+        MenuEntry::Item(MenuItem {
+            key: NodeKey::named("guest-command").child(label),
+            label: label.into(),
+            icon: Some(glyph),
+            leads_on: matches!(msg, Msg::ToggleMenu(_)) && glyph != Icon::ArrowBack,
+            on_click: Some((move || msg.clone()).into()),
+            ..Default::default()
+        })
+    };
+    let mut entries = Vec::new();
+    let name = &vm.config.name;
+    match app.active_menu {
+        Some(ActiveMenu::Display | ActiveMenu::SendKeys | ActiveMenu::Power) => {
+            entries.push(item(
+                "Back",
+                Icon::ArrowBack,
+                Msg::ToggleMenu(ActiveMenu::Machine),
+            ));
+            entries.push(MenuEntry::Separator);
+            entries.extend(match app.active_menu {
+                Some(ActiveMenu::Display) => build_display_menu_entries(app, vm),
+                Some(ActiveMenu::SendKeys) => build_send_keys_menu_entries(),
+                _ => build_power_menu_entries(vm),
+            });
+        }
+        _ => {
+            if has_display {
+                entries.push(item(
+                    "Display",
+                    Icon::Monitor,
+                    Msg::ToggleMenu(ActiveMenu::Display),
+                ));
+                entries.push(item(
+                    "Send keys",
+                    Icon::Keyboard,
+                    Msg::ToggleMenu(ActiveMenu::SendKeys),
+                ));
+            }
+            entries.push(item(
+                if app.serial_open {
+                    "Hide serial console"
+                } else {
+                    "Serial console"
+                },
+                Icon::Terminal,
+                Msg::ToggleSerialDrawer,
+            ));
+            if vm.cua_ready {
+                entries.push(item(
+                    "Take screenshot",
+                    Icon::Crop,
+                    Msg::TakeScreenshot(name.clone()),
+                ));
+            }
+            entries.push(MenuEntry::Separator);
+            entries.push(item(
+                if vm.cua_ready {
+                    "Session and checkpoints"
+                } else {
+                    "Properties"
+                },
+                Icon::Settings,
+                Msg::OpenPrefs {
+                    vm: name.clone(),
+                    tab: PrefsTab::Session,
+                },
+            ));
+            entries.push(item(
+                "Power",
+                Icon::PowerSettingsNew,
+                Msg::ToggleMenu(ActiveMenu::Power),
+            ));
+        }
+    }
+    entries
 }
 
 fn build_display_canvas(
@@ -324,7 +267,7 @@ fn build_display_canvas(
 ) -> Element<Msg> {
     let is_active = vm.status.state == "running" || vm.status.state == "paused";
 
-    // Running with embedded zero-copy D-Bus display: edge-to-edge GPU surface.
+    // Running with embedded native display socket: edge-to-edge GPU surface.
     if is_active && !vm.status.headless && vm.status.embedded_display {
         let vm_drag = vm.config.name.clone();
         let fit = match app.viewports.scale_mode {
@@ -376,19 +319,41 @@ fn build_display_canvas(
                 );
             }
         } else {
-            let dark_screen = Theme::dark();
-            frame = frame.items_center().justify_center().child(loading_state(
-                "Connecting…",
-                &dark_screen,
-                ctx.anim,
-            ));
+            return status_page(
+                theme,
+                StatusPage::new(if vm.cua_ready {
+                    "Waiting for guest display"
+                } else {
+                    "Waiting for the virtual machine"
+                })
+                .icon(Icon::Monitor)
+                .description(if vm.cua_ready {
+                    "The machine is running but has not sent a frame yet."
+                } else {
+                    "The display and session controls are not ready."
+                })
+                .action(button(
+                    theme,
+                    ctx.widgets(),
+                    Button::new(
+                        "wait-serial",
+                        if app.serial_open {
+                            "Hide serial log"
+                        } else {
+                            "Show serial log"
+                        },
+                    )
+                    .tone(ButtonTone::Tonal)
+                    .on_click(|| Msg::ToggleSerialDrawer),
+                )),
+            );
         }
 
         return frame;
     }
 
     // Running headless: calm centered StatusPage with Serial shortcut.
-    if is_active && vm.status.headless {
+    if is_active && (vm.status.headless || !vm.status.embedded_display) {
         return status_page(
             theme,
             StatusPage::new("Headless")
@@ -413,7 +378,7 @@ fn build_display_canvas(
         );
     }
 
-    // Starting: calm loading canvas so clicking a VM card never flashes a redundant Start CTA.
+    // Show progress as soon as the launch worker starts.
     if !is_active && (vm.status.state == "starting" || app.launching_vms.contains(&vm.config.name))
     {
         let dark_screen = Theme::dark();
@@ -502,7 +467,15 @@ fn build_serial_drawer(
                     SIZE.icon_s,
                     s.on_surface_variant,
                 ))
-                .child(text("Serial", TypeStyle::LABEL_L, s.on_surface)),
+                .child(text(
+                    if app.serial_connected {
+                        "Serial · Live"
+                    } else {
+                        "Serial log"
+                    },
+                    TypeStyle::LABEL_L,
+                    s.on_surface,
+                )),
         )
         .child(
             row()
@@ -552,7 +525,7 @@ fn build_serial_drawer(
 
     col()
         .w_full()
-        .h(SERIAL_DRAWER_HEIGHT)
+        .h(serial_height(app.serial_height, ctx.logical_size.1))
         .flex_shrink(0.0)
         .bg(s.surface_container_low)
         .p(Edges::all(SPACE[2]))
